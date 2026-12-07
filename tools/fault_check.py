@@ -57,7 +57,9 @@ F = [
  ("c5 rotate not tolerant", "agent_bus/sweep.py", "    except FileNotFoundError:\n        pass", "    except ZeroDivisionError:\n        pass", "test_c5_log"),
  ("c5 tmp cleanup not tolerant", "agent_bus/sweep.py", "        except FileNotFoundError:  # another sweep", "        except ZeroDivisionError:  # another sweep", "test_c5_tmp"),
  ("l1 tasks mode not set", "agent_bus/store.py", "        os.chmod(self.root / \"tasks\", 0o700)", "        pass", "test_l1_bus"),
- ("l1 agy token mode not set", "agent_bus/deliver.py", "        os.fchmod(fd, 0o600)  # before", "        pass  # before", "test_l1_agy"),
+ # Both lines: under a default ACL, the open mode 0o600 alone sets the ACL mask to --- (fchmod alone is an equivalent fault).
+ ("l1 agy token mode not set", [("agent_bus/deliver.py", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)"),
+                                ("agent_bus/deliver.py", "        os.fchmod(fd, 0o600)  # before", "        pass  # before")], "test_l1_agy"),
  ("cap vars not checked", "agent_bus/deliver.py", "    if missing:\n        raise BusError(f\"{', '.join(missing)} not set", "    if False:\n        raise BusError(f\"{', '.join(missing)} not set", "test_cap2_missing"),
  ("cap conv not checked", "agent_bus/deliver.py", "    f = agy_token_file(root, conv)  # checks", "    f = Path(root) / \"agy\" / f\"{conv}.env\"  # checks", "test_cap2_bad"),
  ("cap any parent", "agent_bus/deliver.py", "    if agy_pid is None:\n        raise BusError(\"no agy parent", "    if False:\n        raise BusError(\"no agy parent", "test_cap2_no_agy"),
