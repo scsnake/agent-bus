@@ -153,27 +153,70 @@ def test_h2_stop_blocks_task_with_last_text(bus, outbox, session, tmp_path):
     assert outbox.sent[-1][0] == ORCH and f"task {tid} blocked" in outbox.sent[-1][1]
 
 
-def test_h2_stop_keeps_task_reported_last(bus, outbox, session, tmp_path):
+def test_h8_running_update_then_question_blocks(bus, outbox, session, tmp_path):
+    """agy review W3: a running update tells the task giver nothing, so a question after it still blocks."""
     tid = claimed(bus, outbox, "running")
     update = assistant({"type": "tool_use", "name": "mcp__agent-bus__task_update",
                         "input": {"task_id": tid, "state": "running", "note": "waiting for the build"}})
     result = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}
     data = {"session_id": session, "transcript_path": transcript(tmp_path, update, result, QUESTION)}
-    assert hooks.stop(bus, data, deliver=outbox) == []
-    assert bus.task(tid)["state"] == "running"
-
-
-def test_h2_stop_update_in_earlier_turn_does_not_count(bus, outbox, session, tmp_path):
-    tid = claimed(bus, outbox, "running")
-    update = assistant({"type": "tool_use", "name": "mcp__agent-bus__task_update", "input": {"task_id": tid}})
-    result = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}
-    prompt = {"type": "user", "message": {"content": "[bus from agy:orch-1, task 1] use JSON"}}
-    data = {"session_id": session, "transcript_path": transcript(tmp_path, update, result, prompt, QUESTION)}
     assert hooks.stop(bus, data, deliver=outbox) == [tid]
-    # the tool result inside the same turn is not a turn start
-    data = {"session_id": session, "transcript_path": transcript(tmp_path, prompt, update, result, QUESTION)}
-    tid2 = claimed(bus, outbox, "running")
-    assert hooks.stop(bus, data, deliver=outbox) == [tid2]  # tid is blocked now; the update named tid, not tid2
+
+
+def test_h8_question_before_a_tool_result_in_same_turn(bus, outbox, session, tmp_path):
+    """A tool result is not a turn start: the question before it in the same turn still counts."""
+    tid = claimed(bus, outbox, "running")
+    prompt = {"type": "user", "message": {"content": "go"}}
+    ask_then_tool = assistant({"type": "text", "text": "Should I use JSON or YAML?"},
+                              {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}})
+    result = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, prompt, ask_then_tool, result)}
+    assert hooks.stop(bus, data, deliver=outbox) == [tid]
+
+
+def test_h8_fenced_code_is_no_question(bus):
+    """agy review W1: a ? inside a fenced block (SQL, ternary, TypeScript) is code, not a question."""
+    assert not hooks.asks("Done. The query is:\n```sql\nSELECT * FROM t WHERE id = ?\n```")
+    assert not hooks.asks("Patched:\n```ts\nconst x = a ? b : c;\nlet y?: number;\n")  # unclosed fence
+    assert hooks.asks("```\ncode\n```\nShould I keep this?")
+
+
+def test_h8_pretool_prefers_open_work_over_blocked(bus, outbox, session):
+    """agy review S1: name the running task, not an older blocked one, and list the others."""
+    old = claimed(bus, outbox, "blocked")
+    new = claimed(bus, outbox, "running")
+    reason = hooks.pretool(bus, {"session_id": session, "tool_name": "AskUserQuestion"})[
+        "hookSpecificOutput"]["permissionDecisionReason"]
+    assert f'task_update({new}, "blocked"' in reason and f"open tasks {old}" in reason
+
+
+def test_h8_non_object_json_is_skipped(bus, outbox, session, tmp_path):
+    """agy review S2: a registry file or a transcript line that is valid JSON but no object."""
+    (tmp_path / "claude" / "sessions" / "1.json").write_text("null")
+    (tmp_path / "claude" / "sessions" / "2.json").write_text("[]")
+    tid = claimed(bus, outbox, "running")
+    f = tmp_path / "t.jsonl"
+    f.write_text(json.dumps(QUESTION) + "\nnull\n[1]\n")  # read from the end: the bad lines come first
+    assert hooks.session_address(session) == WORKER
+    assert hooks.session_address("no-such-session") is None  # this scan reads every registry file
+    assert hooks.stop(bus, {"session_id": session, "transcript_path": str(f)}, deliver=outbox) == [tid]
+
+
+def test_h8_hook_opens_no_bus_when_it_cannot_act(monkeypatch, session, tmp_path, capsys):
+    """agy review W4: every Claude session runs the hooks; only a possible action opens the bus."""
+    opened = []
+    monkeypatch.setattr(hooks, "Bus", lambda *a, **k: opened.append(1) or (_ for _ in ()).throw(RuntimeError("opened")))
+    status = {"session_id": session, "last_assistant_message": "Now I wait for the build."}
+    cases = [("stop", {"session_id": "other-session", "last_assistant_message": "Which one?"}),
+             ("stop", status),
+             ("stop", {**status, "last_assistant_message": "Which one?", "background_tasks": [{"id": "b"}]}),
+             ("pretool", {"session_id": "other-session", "tool_name": "AskUserQuestion"}),
+             ("pretool", {"session_id": session, "tool_name": "Bash"})]
+    for kind, data in cases:
+        assert hooks.run(kind, io.StringIO(json.dumps(data)), io.StringIO()) == 0
+    assert opened == []
+    hooks.run("stop", io.StringIO(json.dumps({**status, "last_assistant_message": "Which one?"})), io.StringIO())
+    assert opened  # a question in a known session: now it opens the bus
 
 
 def test_h5_stop_no_question_leaves_task(bus, outbox, session, tmp_path):
@@ -223,30 +266,18 @@ def test_h6_stop_with_background_work_leaves_task(bus, outbox, session, tmp_path
 def test_h7_stop_does_not_overwrite_a_newer_update(bus, outbox, session, tmp_path, monkeypatch, clock):
     """A worker update between the hook's read and its write wins (review finding 1)."""
     tid = claimed(bus, outbox, "running")
-    real = hooks.read_transcript
+    real = hooks.owned_tasks
 
-    def read_and_update(path):
+    def read_and_update(*args):
+        rows = real(*args)
         clock.advance(1)
         ops.update_task(bus, WORKER, tid, "running", "build started in the background", deliver=outbox)
-        return real(path)
+        return rows
 
-    monkeypatch.setattr(hooks, "read_transcript", read_and_update)
+    monkeypatch.setattr(hooks, "owned_tasks", read_and_update)
     assert hooks.stop(bus, {"session_id": session, "transcript_path": transcript(tmp_path, QUESTION)}, deliver=outbox) == []
     t = bus.task(tid)
     assert t["state"] == "running" and t["note"] == "build started in the background"
-
-
-def test_h7_cli_match_needs_bus_and_exact_id(bus, outbox, session, tmp_path):
-    """Review finding 2: `task update 10` is no report for task 1, and a non-bus command is none."""
-    def bash(cmd):
-        return {"name": "Bash", "input": {"command": cmd}}
-    assert hooks.reported(bash("bus task update 1 running"), 1)
-    assert hooks.reported(bash("~/.local/bin/bus --as claude:coder task  update 1 done --note x"), 1)
-    assert hooks.reported(bash("cd /x && bus task update 1 blocked"), 1)
-    assert not hooks.reported(bash("bus task update 10 running"), 1)
-    assert not hooks.reported(bash("bus task update 1.5 running"), 1)
-    assert not hooks.reported(bash("echo task update 1"), 1)
-    assert not hooks.reported(bash("busybox task update 1"), 1)
 
 
 def test_h7_question_after_url(bus):
@@ -255,14 +286,6 @@ def test_h7_question_after_url(bus):
     assert hooks.asks("Use https://example.org/a\uff1f")
     assert hooks.asks("Is (https://example.org/x) right?")
     assert not hooks.asks("See https://example.org/a?b=1 for the log.")
-
-
-def test_h2_stop_keeps_task_reported_by_cli(bus, outbox, session, tmp_path):
-    tid = claimed(bus, outbox, "running")
-    bash = assistant({"type": "tool_use", "name": "Bash",
-                      "input": {"command": f'bus --as claude:coder task update {tid} running --note "wait"'}})
-    data = {"session_id": session, "transcript_path": transcript(tmp_path, bash, QUESTION)}
-    assert hooks.stop(bus, data, deliver=outbox) == []
 
 
 def test_h2_stop_other_tool_last_still_blocks(bus, outbox, session, tmp_path):
@@ -284,7 +307,9 @@ def test_h2_stop_long_text_is_cut(bus, outbox, session, tmp_path):
     tid = claimed(bus, outbox, "running")
     long = assistant({"type": "text", "text": "q" * 10_000 + "?"})
     hooks.stop(bus, {"session_id": session, "transcript_path": transcript(tmp_path, long)}, deliver=outbox)
-    assert bus.task(tid)["state"] == "blocked" and bus.task(tid)["note"].endswith("[... cut]")
+    note = bus.task(tid)["note"]
+    assert bus.task(tid)["state"] == "blocked" and note.startswith(hooks.AUTO_PREFIX + hooks.CUT)
+    assert note.endswith("q?") and len(note) <= 4096  # agy review W2: the end, with the question, is kept
 
 
 def test_h3_cli_hook_never_fails(bus, monkeypatch, capsys):
