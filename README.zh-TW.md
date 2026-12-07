@@ -6,7 +6,7 @@
 
 一個工作階段把任務交給另一個工作階段。接手的一方認領任務、完成工作，再回報結果。有事要做時，匯流排會喚醒該工作階段。你不必切到另一個終端機打字。
 
-> **狀態：早期概念驗證（0.1.0）。** 在 macOS 上測試過，版本為 Claude Code 2.1.337、Codex CLI 0.174.0、agy 1.5.25。在 Linux（Ubuntu，kernel 6.8）上，測試、建置與試執行（dry run）都通過，但尚未測試實際傳送。不支援 Windows。傳送方式用到各 CLI 中新加入、隱藏或內部的功能（見[限制](#限制)），任何一次 CLI 更新都可能讓它失效。
+> **狀態：早期概念驗證（0.1.0）。** 在 macOS 上測試過，版本為 Claude Code 2.1.337、Codex CLI 0.174.0、agy 1.5.25。在 Linux（Ubuntu，kernel 6.8）上，測試、建置、systemd 計時器，以及傳送到 Claude Code 與 agy 都通過，`codex queue` 尚未在 Linux 上測試。不支援 Windows：`bus` 與 `agent-bus-mcp` 在 Windows 上會立即停止（見[需求](#需求)）。傳送方式用到各 CLI 中新加入、隱藏或內部的功能（見[限制](#限制)），任何一次 CLI 更新都可能讓它失效。
 
 ## 快速開始
 
@@ -64,7 +64,8 @@
 
 ## 需求
 
-- macOS（已測試），或 Linux（測試與試執行通過，尚未測試實際傳送）。
+- macOS（已測試），或 Linux（已測試，尚未測試 `codex queue` 傳送）。
+- 不支援 Windows。0.1 版在 Windows 上會立即停止。原因：在 Windows 上，Python 的 `os.kill(pid, 0)` 不是檢查行程；signal 0 是 `CTRL_C_EVENT`，會中斷目標工作階段。之後會支援 Windows。
 - Python 3.11 以上，以及 [uv](https://docs.astral.sh/uv/)。
 - 下列 CLI 至少一個，並已登入：
   - Claude Code 2.1.224 以上（跨工作階段訊息）。

@@ -1,6 +1,6 @@
-"""Fault check for the concurrency fixes (DESIGN.md 7.6, 7.7 and 7.8).
+"""Fault check for the review fixes (DESIGN.md 7.6, 7.7, 7.8) and the platform fixes (7.9).
 
-Sections 7.6, 7.7 and 7.8. For each fix: put the old behavior back in the source, run the tests for that fix, then restore the file.
+Sections 7.6–7.9. For each fix: put the old behavior back in the source, run the tests for that fix, then restore the file.
 Each row must report CAUGHT (its tests fail with the fault). Run from anywhere: uv run python tools/fault_check.py
 
 Bytecode writes are off: two faults of the same size in the same second would otherwise reuse an older .pyc.
@@ -63,6 +63,10 @@ F = [
  ("l2 identity skips start check", "agent_bus/deliver.py", "name = e.get(\"name\") if entry_alive(e) else None", "name = e.get(\"name\")", "test_l2_identity"),
  ("l2 start field wrong", "agent_bus/deliver.py", ".split()[19]", ".split()[20]", "test_l2_proc_start"),
  ("l2 comm not skipped", "agent_bus/deliver.py", "stat[stat.rindex(\")\") + 2:]", "stat[stat.index(\")\") + 2:]", "test_l2_proc_start"),
+ ("w1 pid_alive no guard", "agent_bus/deliver.py", "    if IS_WINDOWS:\n        raise BusError(UNSUPPORTED)", "    if False:\n        raise BusError(UNSUPPORTED)", "test_w1_"),
+ ("w2 cli no guard", "agent_bus/cli.py", "    check_platform()\n    sys.exit(run())", "    sys.exit(run())", "test_w2_cli"),
+ ("w2 mcp no guard", "agent_bus/mcp_server.py", "    check_platform()\n    Server(", "    Server(", "test_w2_mcp"),
+ ("w2 check never exits", "agent_bus/deliver.py", "    if IS_WINDOWS:\n        raise SystemExit(UNSUPPORTED)", "    if False:\n        raise SystemExit(UNSUPPORTED)", "test_w2_"),
  ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),
 ]
 import os

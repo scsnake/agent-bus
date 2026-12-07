@@ -33,7 +33,21 @@ def which(name: str) -> str:
     return shutil.which(name) or shutil.which(name, path=os.pathsep.join(EXTRA_PATH)) or name
 
 
+# Windows is not supported yet. There, os.kill(pid, 0) is not a liveness probe: signal 0 is CTRL_C_EVENT,
+# which interrupts the target's whole console process group. Stop before any code can reach it.
+IS_WINDOWS = os.name == "nt"
+UNSUPPORTED = "agent-bus 0.1 runs on macOS and Linux only; Windows is not supported yet"
+
+
+def check_platform() -> None:
+    """Exit at once on an unsupported system. Called first by every entry point."""
+    if IS_WINDOWS:
+        raise SystemExit(UNSUPPORTED)
+
+
 def pid_alive(pid) -> bool:
+    if IS_WINDOWS:
+        raise BusError(UNSUPPORTED)
     try:
         os.kill(int(pid), 0)
         return True

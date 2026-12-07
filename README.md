@@ -6,7 +6,7 @@ A local task bus between AI coding agent sessions: **Claude Code**, **Codex CLI*
 
 One session gives a task to another session. The worker claims the task, does the work and reports the result. The bus wakes each session when it has something to do. You do not type into the other terminal.
 
-> **Status: early proof of concept (0.1.0).** Tested on macOS, with Claude Code 2.1.337, Codex CLI 0.174.0 and agy 1.5.25. On Linux (Ubuntu, kernel 6.8), the tests, the build and the dry runs pass. Live sends are not tested on Linux yet. Windows is not supported. The send methods use features that are new, hidden or internal in each CLI (see [Limits](#limits)). They can change in any CLI update.
+> **Status: early proof of concept (0.1.0).** Tested on macOS, with Claude Code 2.1.337, Codex CLI 0.174.0 and agy 1.5.25. On Linux (Ubuntu, kernel 6.8), the tests, the build, the systemd timer, and live sends to Claude Code and agy pass. `codex queue` is not tested on Linux yet. Windows is not supported: `bus` and `agent-bus-mcp` stop at once there (see [Requirements](#requirements)). The send methods use features that are new, hidden or internal in each CLI (see [Limits](#limits)). They can change in any CLI update.
 
 ## Quick start
 
@@ -64,7 +64,8 @@ The full design is in [DESIGN.md](DESIGN.md).
 
 ## Requirements
 
-- macOS (tested), or Linux (tests and dry runs pass; live sends not tested yet).
+- macOS (tested), or Linux (tested; `codex queue` sends not tested yet).
+- Not Windows. Version 0.1 stops at once on Windows. There, Python's `os.kill(pid, 0)` does not check a process: signal 0 is `CTRL_C_EVENT`, which would interrupt the target session. Windows support is planned.
 - Python 3.11 or later, and [uv](https://docs.astral.sh/uv/).
 - One or more of these CLIs, logged in:
   - Claude Code 2.1.224 or later (cross-session messaging).

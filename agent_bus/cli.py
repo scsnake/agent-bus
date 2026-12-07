@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from . import ops
-from .deliver import send
+from .deliver import check_platform, send
 from .store import Bus, BusError
 from .sweep import gc, maybe_sweep, run_sweep
 
@@ -115,6 +115,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
 
 
 def main():
+    check_platform()
     sys.exit(run())
 
 

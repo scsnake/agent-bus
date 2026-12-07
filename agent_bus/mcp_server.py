@@ -13,7 +13,7 @@ import sys
 import threading
 
 from . import ops
-from .deliver import detect_identity, send, split_address
+from .deliver import check_platform, detect_identity, send, split_address
 from .store import Bus, BusError
 from .sweep import maybe_sweep
 
@@ -176,6 +176,7 @@ class Server:
 
 
 def main():
+    check_platform()
     Server(timer=os.environ.get("AGENT_BUS_TIMER", "1") != "0").serve()
 
 
