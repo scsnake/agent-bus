@@ -1,0 +1,280 @@
+# agent-bus
+
+[English](README.md) | 繁體中文
+
+在 AI 程式代理（coding agent）的工作階段之間傳遞任務的本機匯流排，支援 **Claude Code**、**Codex CLI** 與 **Antigravity CLI（agy）**。
+
+一個工作階段把任務交給另一個工作階段。接手的一方認領任務、完成工作，再回報結果。有事要做時，匯流排會喚醒該工作階段。你不必切到另一個終端機打字。
+
+> **狀態：早期概念驗證（0.1.0）。** 只在 macOS 上測試過，版本為 Claude Code 2.1.337、Codex CLI 0.174.0、agy 1.5.25。Linux 尚未測試，不支援 Windows。傳送方式用到各 CLI 中新加入、隱藏或內部的功能（見[限制](#限制)），任何一次 CLI 更新都可能讓它失效。
+
+## 快速開始
+
+這個範例從一個 Claude Code 工作階段交一項任務給一個 Codex 工作階段。兩個工作階段在同一台 Mac、同一個測試 repo 中執行。
+
+1. 安裝 agent-bus，並在 Claude Code 與 Codex 註冊：
+
+   ```sh
+   git clone <this repo> ~/agent-bus
+   cd ~/agent-bus && uv sync
+   BUS="$PWD/.venv/bin/agent-bus-mcp"
+   claude mcp add --scope user agent-bus -- "$BUS" --agent claude
+   codex mcp add agent-bus -- "$BUS" --agent codex
+   ```
+
+2. 在測試 repo 中以 `codex` 啟動 Codex，並傳一則短訊息（例如 `hi`），讓 Codex 存下工作階段檔案。
+
+3. 在另一個終端機取得 Codex 的 thread id，也就是最新工作階段檔名結尾的 UUID：
+
+   ```sh
+   ls -t ~/.codex/sessions/*/*/*/rollout-*.jsonl | head -1 \
+     | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+   ```
+
+4. 在同一個測試 repo 中，以工作階段名稱啟動 Claude Code：`claude -n lead`。
+
+5. 對 Claude 下這段提示，並把 `<thread id>` 換成第 3 步的 thread id：
+
+   > 使用 agent-bus 工具。為 `codex:<thread id>` 建立一個任務：替某個檔案中的每個函式加上簡短的 docstring。等回報，再給我看結果。
+
+6. CLI 要求核准匯流排工具呼叫時，予以核准。
+
+結果：Codex 工作階段會收到一則以 `[bus from claude:lead, task 1] New task 1` 開頭的訊息。Codex 認領任務、完成工作並回報。Claude 收到回報後繼續。
+
+要看任務看板，在 `~/agent-bus` 執行 `uv run bus task list`。agy 的設定見[安裝](#安裝)第 5 步。
+
+## 運作方式
+
+- **一個任務看板。** 一個 SQLite 檔案（`~/.agent-bus/bus.db`）保存所有任務與訊息。看板上的資料才是準。
+- **訊息只負責喚醒。** 匯流排用各 CLI 自己的方式，送一則短訊息到接收者的工作階段：
+
+  | 接收者 | 位址 | 傳送方式 |
+  |---|---|---|
+  | Claude Code | `claude:<工作階段名稱>` | 工作階段的收件 socket（Claude Code 跨工作階段訊息） |
+  | Codex CLI | `codex:<thread id 或工作階段名稱>` | `codex queue --thread <id> --message <文字>` |
+  | agy | `agy:<conversation id>` | `agy agentapi send-message`（隱藏的子命令） |
+
+- **任務狀態：** `queued` → `claimed` → `running` / `blocked` → `done` / `failed` / `cancelled` / `orphaned`。
+- **回報會送回建立者。** 執行者把任務設為 `blocked`、`done` 或 `failed` 時，建立者會收到訊息。較長的報告存成檔案，放在 `~/.agent-bus/tasks/<id>/`。
+- **相依關係：** 任務可以等其他任務完成（`after`）。那些任務都 `done` 之後，才會喚醒執行者。
+- **偵測孤兒任務：** 已認領的任務有租期（15 分鐘），執行者每次更新都會延長租期。租期到了、而且執行者的工作階段已結束，任務就變成 `orphaned`，並通知建立者。
+- **不會累積殘檔。** 每筆紀錄都有結束時間。清理程序（sweep）每分鐘執行一次，先結束過期紀錄，之後再刪除。見[清理](#清理)。
+
+完整設計見 [DESIGN.md](DESIGN.md)（英文）。
+
+## 需求
+
+- macOS（已測試）。Linux 可能可用，但尚未測試。
+- Python 3.11 以上，以及 [uv](https://docs.astral.sh/uv/)。
+- 下列 CLI 至少一個，並已登入：
+  - Claude Code 2.1.224 以上（跨工作階段訊息）。
+  - 有 `codex queue` 的 Codex CLI（測試版本：0.174.0）。
+  - 有 `agy agentapi send-message` 的 agy（測試版本：1.5.25）。
+
+套件執行時不需要其他相依套件，只用 Python 標準函式庫。
+
+## 安裝
+
+1. 取得程式碼並建立環境：
+
+   ```sh
+   git clone <this repo> agent-bus
+   cd agent-bus
+   uv sync
+   ```
+
+2. 執行測試：
+
+   ```sh
+   uv run pytest
+   ```
+
+3. 在要用的每個 CLI 註冊 MCP 伺服器。請用你 clone 下來的絕對路徑。
+
+   > **警告：** 修改前先備份每個 CLI 的設定檔。
+
+   ```sh
+   BUS="$PWD/.venv/bin/agent-bus-mcp"
+   claude mcp add --scope user agent-bus -- "$BUS" --agent claude
+   codex mcp add agent-bus -- "$BUS" --agent codex
+   ```
+
+   agy 則在 `~/.gemini/config/mcp_config.json` 的 `mcpServers` 下加入：
+
+   ```json
+   "agent-bus": {
+     "command": "/absolute/path/to/agent-bus/.venv/bin/agent-bus-mcp",
+     "args": ["--agent", "agy"],
+     "disabled": false
+   }
+   ```
+
+4. 開新的工作階段。第 3 步之前就開著的工作階段沒有這些工具。
+
+5. 每個要接任務的 agy 對話，請代理先執行一次：
+
+   ```sh
+   sh /absolute/path/to/agent-bus/scripts/agy_capture.sh
+   ```
+
+   agy 只把傳送用的 token 交給它的代理所執行的命令。這個指令稿把 token 存到 `~/.agent-bus/agy/<conversation id>.env`（權限 600）。該 agy 程序結束後，清理程序會刪除這個檔案。
+
+目前還沒有安裝指令稿。
+
+## 使用
+
+### 查詢位址
+
+- 在任一工作階段請代理呼叫 `bus_whoami`。
+- Claude Code：工作階段名稱。Claude 能自己偵測位址。
+- Codex：thread id 或完整的工作階段名稱。Codex 無法偵測自己的位址（見[限制](#限制)）。喚醒訊息會告訴執行者它的位址，執行者再以 `me` 傳入。
+- agy：conversation id，`agy_capture.sh` 會印出來。
+
+### 從一個工作階段分派任務
+
+對 Claude Code 工作階段下的提示範例：
+
+> 使用 agent-bus 工具。把任務 1 交給 `codex:<thread>`：為 `calc.py` 加測試。把任務 2 交給 `agy:<conversation>`：寫 README，在任務 1 之後。等回報，再檢查結果。
+
+每個執行者會收到喚醒訊息，接著呼叫 `task_claim`、完成工作、再呼叫 `task_update`。
+
+### MCP 工具
+
+| 工具 | 用途 |
+|---|---|
+| `bus_whoami` | 顯示此工作階段的匯流排位址 |
+| `bus_send` | 傳一則短訊息（最多 4096 字元）給另一個工作階段 |
+| `bus_inbox` | 列出給此工作階段、尚未確認的訊息 |
+| `bus_ack` | 把訊息標為已讀 |
+| `task_create` | 為另一個工作階段建立任務並喚醒它。可選 `after`：須先完成的任務 id |
+| `task_get` | 讀取一個任務。建立者讀取時，相關回報會標為已讀 |
+| `task_list` | 列出任務。`mine=true`：只列你建立、被指派或持有的任務 |
+| `task_claim` | 認領一個指派給你、尚在佇列中的任務 |
+| `task_update` | 回報 `running`、`blocked`、`done` 或 `failed`，附註記與可選的長報告 |
+| `task_cancel` | 取消你建立的任務，並通知執行者停止 |
+
+每個工具也接受 `me`。只有伺服器無法偵測工作階段位址時才會用它。
+
+### 命令列
+
+同樣的功能也在 `bus` 命令中（`uv run bus ...`）。預設寄件者是 `user:cli`，可用 `--as` 改。
+
+```sh
+uv run bus status                      # 各狀態的數量，以及各狀態最舊的紀錄
+uv run bus task list
+uv run bus task create codex:<thread> "Add tests" --body-file task.md
+uv run bus send claude:<name> "Please check task 3"
+uv run bus sweep --dry-run             # 顯示清理程序會做什麼
+uv run bus gc                          # 沒有對應任務的報告資料夾（試跑）
+```
+
+## 清理
+
+清理程序在紀錄到期後結束並刪除它：
+
+| 紀錄 | 結束方式 |
+|---|---|
+| 未送達的訊息 | 每 2 分鐘重試，最多 5 次。1 小時後退回，並通知寄件者 |
+| 已送達但未確認的訊息 | 1 小時後過期 |
+| 已確認的訊息 | 7 天後刪除 |
+| 沒人認領的任務 | 7 天後取消 |
+| 已認領、但執行者已不在的任務 | 租期結束時（最後一次更新後 15 分鐘）變成 `orphaned` |
+| 已結束的任務 | 14 天後在 `archive.jsonl` 寫一行，再刪除該列與其資料夾 |
+| agy token 檔 | 對應的 agy 程序結束後刪除 |
+| 日誌 | 5 MB 時輪替，保留一個舊檔 |
+
+**由誰執行清理程序：**
+
+1. **預設：** 工作階段開著時，它的 MCP 伺服器每分鐘執行一次，不必另外安裝。同一時間只有一個程序在清理。設定 `AGENT_BUS_TIMER=0` 可關閉。
+2. **可選：** 沒有工作階段開著時，由作業系統的計時器每分鐘執行：
+
+   ```sh
+   uv run bus timer install           # 只顯示會做的事，不做任何變更
+   uv run bus timer install --apply   # macOS：launchd agent；Linux：systemd user timer
+   uv run bus timer uninstall --apply
+   ```
+
+   在其他系統上，`bus timer install` 會印出 cron 或工作排程器的設定步驟。
+
+## 設定
+
+變更寫在 `~/.agent-bus/config.json`。不認得的鍵會被拒絕。時間單位是秒。
+
+```json
+{"settings": {"lease": 1800, "keep_final_tasks": 2592000}}
+```
+
+| 鍵 | 預設值 | 意義 |
+|---|---|---|
+| `message_ttl` | 3600 | 新訊息的結束時間 |
+| `lease` | 900 | 任務租期，執行者每次更新都會延長 |
+| `orphan_hard` | 3600 | 無法得知是否存活時（Codex）：租期結束後多久變成孤兒任務 |
+| `keep_acked` | 604800 | 已確認訊息的保留時間 |
+| `keep_expired` | 86400 | 過期與退回訊息的保留時間 |
+| `keep_final_tasks` | 1209600 | 已結束任務在歸檔前的保留時間 |
+| `keep_queued` | 604800 | 沒人認領的任務在多久後取消 |
+| `keep_tmp` | 3600 | 刪除殘留暫存檔的時間 |
+| `log_max_bytes` | 5242880 | 日誌輪替前的大小 |
+| `sweep_every` | 60 | 自動清理的間隔 |
+| `retry_after` | 120 | 傳送失敗後多久重試（最小 80） |
+| `max_attempts` | 5 | 訊息改為等待到期前的傳送次數 |
+| `lock_ttl` | 120 | 清理鎖在最後一次續約後的有效時間（最小 80） |
+
+環境變數：`AGENT_BUS_DIR`（匯流排資料夾，預設 `~/.agent-bus`）、`AGENT_BUS_TIMER=0`（MCP 伺服器不啟動清理計時器）。
+
+## 安全
+
+- **同一個使用者、同一台電腦。** 匯流排資料夾權限是 700，`bus.db` 與 token 檔是 600。你這個使用者的任何程序都能讀取匯流排，也能送訊息到你的工作階段。
+- **一則訊息會在接收端開始一輪對話。** 接收端可以執行工具。只把任務交給權限設定適合這項工作的工作階段。
+- > **警告：共用電腦。** `codex queue` 與 `agy agentapi send-message` 把訊息文字當成命令參數。命令執行期間，同一台電腦的其他使用者可以用 `ps` 看到參數，除非 `/proc` 以 `hidepid` 掛載（Linux）。在共用電腦上不要用匯流排訊息傳送機密。
+- agy token 檔存有一個對話的 agy 傳送 token。該 agy 程序結束後，清理程序會刪除它。
+- 只有伺服器無法偵測工作階段位址時，才採用 `me` 參數，日誌會標記為自行宣告。
+
+## 限制
+
+- **只限本機。** 所有工作階段必須在同一台電腦、同一個使用者下執行。跨裝置是之後的設計（DESIGN.md 第 9 節）。
+- **內部介面。** Claude socket 的訊息格式、agy 的 `agentapi` 子命令與 agy token 的取得方式都不是公開 API，CLI 更新可能讓它們失效。
+- **Codex 身分。** Codex 的 MCP 伺服器在共用的 `codex app-server` 底下執行，無法得知是哪個 thread 呼叫它。Codex 執行者會以 `me` 傳入自己的位址。
+- **無法得知 Codex 是否存活。** Codex 的任務要在租期結束後再過 `orphan_hard`（1 小時）才會變成孤兒任務。
+- **核准。** 在預設權限模式下，每次呼叫匯流排工具都可能要求核准。無人看管的團隊需要為 `agent-bus` 工具設定允許清單。
+- **尚未實作：** 安裝與解除安裝指令稿、團隊啟動命令（DESIGN.md 第 8 節）、stop hook、平行編輯用的 worktree，以及迴圈上限。
+
+## 解除安裝
+
+1. 移除 MCP 設定：
+
+   ```sh
+   claude mcp remove agent-bus -s user
+   codex mcp remove agent-bus
+   ```
+
+   agy 則從 `~/.gemini/config/mcp_config.json` 刪除 `agent-bus` 項目。
+
+2. 如果裝了作業系統計時器，將它移除：
+
+   ```sh
+   uv run bus timer uninstall --apply
+   ```
+
+3. > **警告：** 下一步會刪除所有任務、訊息與報告。
+
+   刪除匯流排資料夾：`~/.agent-bus`（或你設定的 `AGENT_BUS_DIR`）。
+
+## 開發
+
+```sh
+uv run pytest                          # 123 項測試
+uv run python tools/fault_check.py     # 把舊錯誤放回去；每一個都必須讓對應測試失敗
+```
+
+競態測試會對同一個資料庫開兩個連線，並在固定位置強制產生錯誤的執行順序。DESIGN.md 第 7.6–7.8 節列出審查發現與修正。
+
+## 致謝
+
+- [agent-intercom](https://github.com/iambashar/agent-intercom)：如何把訊息送進 Claude Code 工作階段與 agy。
+- [mcp_agent_mail](https://github.com/Dicklesworthstone/mcp_agent_mail) 與 [Ahmed/agentbus](https://github.com/Ahmed/agentbus)：代理郵件與共用看板的構想。
+- [agent-hover](https://github.com/scsnake/agent-hover)：三種 CLI 的工作階段狀態（可選）。
+
+## 授權
+
+[MIT](LICENSE)

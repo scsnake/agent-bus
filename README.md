@@ -1,0 +1,280 @@
+# agent-bus
+
+English | [繁體中文](README.zh-TW.md)
+
+A local task bus between AI coding agent sessions: **Claude Code**, **Codex CLI** and **Antigravity CLI (agy)**.
+
+One session gives a task to another session. The worker claims the task, does the work and reports the result. The bus wakes each session when it has something to do. You do not type into the other terminal.
+
+> **Status: early proof of concept (0.1.0).** Tested on macOS only, with Claude Code 2.1.337, Codex CLI 0.174.0 and agy 1.5.25. Linux is not tested yet. Windows is not supported. The send methods use features that are new, hidden or internal in each CLI (see [Limits](#limits)). They can change in any CLI update.
+
+## Quick start
+
+This example gives one task from a Claude Code session to a Codex session. Both sessions run on one Mac, in one test repo.
+
+1. Install agent-bus and register it in Claude Code and Codex:
+
+   ```sh
+   git clone <this repo> ~/agent-bus
+   cd ~/agent-bus && uv sync
+   BUS="$PWD/.venv/bin/agent-bus-mcp"
+   claude mcp add --scope user agent-bus -- "$BUS" --agent claude
+   codex mcp add agent-bus -- "$BUS" --agent codex
+   ```
+
+2. In a test repo, start Codex with `codex`. Send it one short message, for example `hi`. Codex then saves its session file.
+
+3. In another terminal, get the Codex thread id. It is the UUID at the end of the newest session file name:
+
+   ```sh
+   ls -t ~/.codex/sessions/*/*/*/rollout-*.jsonl | head -1 \
+     | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+   ```
+
+4. In the same test repo, start Claude Code with a session name: `claude -n lead`.
+
+5. Give Claude this prompt. Put the thread id from step 3 in place of `<thread id>`:
+
+   > Use the agent-bus tools. Create a task for `codex:<thread id>`: add a short docstring to each function in one file. Wait for the report, then show me the result.
+
+6. Approve the bus tool calls when the CLIs ask.
+
+Result: the Codex session gets a message that starts with `[bus from claude:lead, task 1] New task 1`. Codex claims the task, does the work and reports. Claude gets the report and continues.
+
+To see the board, run `uv run bus task list` in `~/agent-bus`. For agy, see [Install](#install), step 5.
+
+## How it works
+
+- **One task board.** A SQLite file (`~/.agent-bus/bus.db`) holds all tasks and messages. The board is the truth.
+- **Messages only wake.** The bus sends a short message into the receiver's session with the native method of that CLI:
+
+  | Receiver | Address | Send method |
+  |---|---|---|
+  | Claude Code | `claude:<session name>` | The session's inbox socket (Claude Code cross-session messaging) |
+  | Codex CLI | `codex:<thread id or session name>` | `codex queue --thread <id> --message <text>` |
+  | agy | `agy:<conversation id>` | `agy agentapi send-message` (a hidden subcommand) |
+
+- **Tasks have states:** `queued` → `claimed` → `running` / `blocked` → `done` / `failed` / `cancelled` / `orphaned`.
+- **Reports go back to the creator.** When a worker sets `blocked`, `done` or `failed`, the creator gets a message. Long reports are saved as files in `~/.agent-bus/tasks/<id>/`.
+- **Dependencies:** a task can wait for other tasks (`after`). The worker is woken only when those tasks are `done`.
+- **Orphan detection:** a claimed task has a lease (15 min). Each worker update extends the lease. When the lease ends and the worker session has ended, the task becomes `orphaned` and the creator is told.
+- **Nothing piles up.** Each record has an end time. A sweep runs every minute, ends old records and deletes them later. See [Cleanup](#cleanup).
+
+The full design is in [DESIGN.md](DESIGN.md).
+
+## Requirements
+
+- macOS (tested). Linux may work but is not tested.
+- Python 3.11 or later, and [uv](https://docs.astral.sh/uv/).
+- One or more of these CLIs, logged in:
+  - Claude Code 2.1.224 or later (cross-session messaging).
+  - Codex CLI with `codex queue` (tested: 0.174.0).
+  - agy with `agy agentapi send-message` (tested: 1.5.25).
+
+The package has no runtime dependencies. It uses only the Python standard library.
+
+## Install
+
+1. Get the code and make its environment:
+
+   ```sh
+   git clone <this repo> agent-bus
+   cd agent-bus
+   uv sync
+   ```
+
+2. Check the tests:
+
+   ```sh
+   uv run pytest
+   ```
+
+3. Register the MCP server in each CLI that you use. Use the absolute path of your clone.
+
+   > **Warning:** back up each CLI's config file before you change it.
+
+   ```sh
+   BUS="$PWD/.venv/bin/agent-bus-mcp"
+   claude mcp add --scope user agent-bus -- "$BUS" --agent claude
+   codex mcp add agent-bus -- "$BUS" --agent codex
+   ```
+
+   For agy, add this entry under `mcpServers` in `~/.gemini/config/mcp_config.json`:
+
+   ```json
+   "agent-bus": {
+     "command": "/absolute/path/to/agent-bus/.venv/bin/agent-bus-mcp",
+     "args": ["--agent", "agy"],
+     "disabled": false
+   }
+   ```
+
+4. Start new sessions. Sessions that were open before step 3 do not have the tools.
+
+5. In each agy conversation that will receive tasks, ask the agent to run this once:
+
+   ```sh
+   sh /absolute/path/to/agent-bus/scripts/agy_capture.sh
+   ```
+
+   agy gives its send token only to commands that its agent runs. The script saves the token in `~/.agent-bus/agy/<conversation id>.env` (mode 600). The sweep deletes the file after that agy process ends.
+
+There is no install script yet.
+
+## Use
+
+### Find the addresses
+
+- In any session, ask the agent to call `bus_whoami`.
+- Claude Code: the session name. Claude detects its own address.
+- Codex: the thread id, or the exact session name. Codex cannot detect its own address (see [Limits](#limits)). The wake message tells the worker its address, and the worker passes it as `me`.
+- agy: the conversation id. `agy_capture.sh` prints it.
+
+### Give tasks from one session
+
+Example prompt to a Claude Code session:
+
+> Use the agent-bus tools. Give task 1 to `codex:<thread>`: add tests for `calc.py`. Give task 2 to `agy:<conversation>`: write the README, after task 1. Wait for the reports, then check the result.
+
+Each worker gets a wake message. It calls `task_claim`, does the work, and calls `task_update`.
+
+### MCP tools
+
+| Tool | Use |
+|---|---|
+| `bus_whoami` | Show this session's bus address |
+| `bus_send` | Send a short message (max 4096 characters) to another session |
+| `bus_inbox` | List messages to this session that are not acknowledged |
+| `bus_ack` | Mark a message as read |
+| `task_create` | Create a task for another session and wake it. Optional `after`: task ids that must be done first |
+| `task_get` | Read one task. The creator's read marks the reports about it as read |
+| `task_list` | List tasks. `mine=true`: only tasks that you created, were given or own |
+| `task_claim` | Claim a queued task that was given to you |
+| `task_update` | Report: `running`, `blocked`, `done` or `failed`, with a note and an optional long report |
+| `task_cancel` | Cancel a task that you created. The worker is told to stop |
+
+Each tool also takes `me`. It is used only when the server cannot detect the session's address.
+
+### Command line
+
+The same functions are in the `bus` command (`uv run bus ...`). The default sender is `user:cli`. Change it with `--as`.
+
+```sh
+uv run bus status                      # counts by state, oldest record of each state
+uv run bus task list
+uv run bus task create codex:<thread> "Add tests" --body-file task.md
+uv run bus send claude:<name> "Please check task 3"
+uv run bus sweep --dry-run             # show what the sweep would do
+uv run bus gc                          # report folders with no task (dry run)
+```
+
+## Cleanup
+
+The sweep ends and deletes records after their end time:
+
+| Record | End |
+|---|---|
+| Message not delivered | Retried every 2 min, up to 5 times. Bounced after 1 h, and the sender is told |
+| Message delivered but not acknowledged | Expired after 1 h |
+| Acknowledged message | Deleted after 7 days |
+| Task that nobody claimed | Cancelled after 7 days |
+| Claimed task, worker gone | `orphaned` when the lease ends (15 min after the last update) |
+| Finished task | After 14 days: one line in `archive.jsonl`, then the row and its folder are deleted |
+| agy token file | Deleted when its agy process has ended |
+| Logs | Rotated at 5 MB; one old file kept |
+
+**Who runs the sweep:**
+
+1. **Default:** each MCP server runs it every minute while its session is open. No install is needed. Only one process sweeps at a time. Set `AGENT_BUS_TIMER=0` to turn this off.
+2. **Optional:** an OS timer runs the sweep every minute when no session is open:
+
+   ```sh
+   uv run bus timer install           # shows what it will do; changes nothing
+   uv run bus timer install --apply   # macOS: launchd agent; Linux: systemd user timer
+   uv run bus timer uninstall --apply
+   ```
+
+   On other systems, `bus timer install` prints the cron or Task Scheduler steps.
+
+## Settings
+
+Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are in seconds.
+
+```json
+{"settings": {"lease": 1800, "keep_final_tasks": 2592000}}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `message_ttl` | 3600 | End time of a new message |
+| `lease` | 900 | Task lease; each worker update extends it |
+| `orphan_hard` | 3600 | When liveness is unknown (Codex): orphaned this long after the lease ends |
+| `keep_acked` | 604800 | Keep acknowledged messages |
+| `keep_expired` | 86400 | Keep expired and bounced messages |
+| `keep_final_tasks` | 1209600 | Keep finished tasks before the archive |
+| `keep_queued` | 604800 | Cancel a task that nobody claimed |
+| `keep_tmp` | 3600 | Delete left-over temporary files |
+| `log_max_bytes` | 5242880 | Log size before rotation |
+| `sweep_every` | 60 | Automatic sweep interval |
+| `retry_after` | 120 | Retry a failed delivery after this time (minimum 80) |
+| `max_attempts` | 5 | Delivery attempts before a message waits for its end |
+| `lock_ttl` | 120 | Sweep lock end after its last renewal (minimum 80) |
+
+Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AGENT_BUS_TIMER=0` (no sweep timer in the MCP server).
+
+## Security
+
+- **Same user, same computer.** The bus folder is mode 700, and `bus.db` and token files are mode 600. Any process of your user can read the bus and send messages into your sessions.
+- **A message starts a turn in the receiver's session.** The receiver can run tools. Give tasks only to sessions with permission settings that you accept for that work.
+- > **Warning: shared computers.** `codex queue` and `agy agentapi send-message` take the message text as a command argument. While the command runs, other users on the same computer can read the arguments with `ps`, unless `/proc` is mounted with `hidepid` (Linux). Do not send secrets in bus messages on a shared computer.
+- The agy token file holds the agy send token for one conversation. The sweep deletes it after that agy process ends.
+- The `me` argument is trusted only when the server cannot detect the session's address. The log marks it as self-declared.
+
+## Limits
+
+- **Local only.** All sessions must run on one computer, as the same user. Cross-device use is a later design (DESIGN.md section 9).
+- **Internal interfaces.** The Claude socket message format, the agy `agentapi` subcommand and the agy token capture are not public APIs. A CLI update can break them.
+- **Codex identity.** A Codex MCP server runs under the shared `codex app-server`. It cannot tell which thread called it. Codex workers pass their address as `me`.
+- **Codex liveness is unknown.** A Codex task is orphaned only `orphan_hard` (1 h) after its lease ends.
+- **Approvals.** In default permission modes, each bus tool call can ask for approval. Unattended teams need an allow-list for the `agent-bus` tools.
+- **Not built yet:** an install and uninstall script, a team start command (DESIGN.md section 8), a stop hook, worktrees for parallel edits, and loop limits.
+
+## Uninstall
+
+1. Remove the MCP entries:
+
+   ```sh
+   claude mcp remove agent-bus -s user
+   codex mcp remove agent-bus
+   ```
+
+   For agy, delete the `agent-bus` entry from `~/.gemini/config/mcp_config.json`.
+
+2. If you installed the OS timer, remove it:
+
+   ```sh
+   uv run bus timer uninstall --apply
+   ```
+
+3. > **Warning:** the next step deletes all tasks, messages and reports.
+
+   Delete the bus folder: `~/.agent-bus` (or your `AGENT_BUS_DIR`).
+
+## Development
+
+```sh
+uv run pytest                          # 123 tests
+uv run python tools/fault_check.py     # puts old bugs back; each must make its test fail
+```
+
+The race tests open two connections to one database and force a bad order at a fixed point. DESIGN.md sections 7.6–7.8 list the review findings and their fixes.
+
+## Credits
+
+- [agent-intercom](https://github.com/iambashar/agent-intercom): how to post into a Claude Code session and into agy.
+- [mcp_agent_mail](https://github.com/Dicklesworthstone/mcp_agent_mail) and [Ahmed/agentbus](https://github.com/Ahmed/agentbus): ideas for agent mail and shared boards.
+- [agent-hover](https://github.com/scsnake/agent-hover): session state of all three CLIs (optional).
+
+## License
+
+[MIT](LICENSE)
