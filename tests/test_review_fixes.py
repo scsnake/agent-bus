@@ -890,3 +890,70 @@ def test_l4_timer_path_without_tool_dir_on_path(tmp_path, monkeypatch):
     service = timer.plan("install", home=tmp_path, platform="linux")["write"]
     text = next(v for k, v in service.items() if k.endswith(".service"))
     assert f'Environment="PATH={tools}:/usr/bin:/bin:/usr/sbin:/sbin"' in text
+
+
+# ---------- Claude registry entry for a reused PID (procStart check) ----------
+
+def claude_registry(tmp_path, monkeypatch, **fields):
+    """One registry entry for this test process, named w1, in a private CLAUDE_CONFIG_DIR."""
+    import json
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    d = tmp_path / "claude" / "sessions"
+    d.mkdir(parents=True, exist_ok=True)
+    e = {"pid": os.getpid(), "name": "w1", "messagingSocketPath": str(tmp_path / "w1.sock"), **fields}
+    (d / f"{os.getpid()}.json").write_text(json.dumps(e))
+
+
+def needs_proc():
+    from agent_bus.deliver import proc_start
+    if proc_start(os.getpid()) is None:
+        pytest.skip("no /proc start time on this system")
+    return proc_start(os.getpid())
+
+
+def test_l2_stale_entry_for_reused_pid_is_not_live(bus, tmp_path, monkeypatch):
+    start = needs_proc()
+    claude_registry(tmp_path, monkeypatch, procStart=str(int(start) + 1))  # the PID now runs another process
+    assert liveness(bus, "claude:w1") is False
+    claude_registry(tmp_path, monkeypatch, procStart=start)
+    assert liveness(bus, "claude:w1") is True
+
+
+def test_l2_entry_without_start_time_uses_pid_only(bus, tmp_path, monkeypatch):
+    from agent_bus import deliver
+    claude_registry(tmp_path, monkeypatch)  # no procStart field
+    assert liveness(bus, "claude:w1") is True
+    claude_registry(tmp_path, monkeypatch, procStart="999")
+    monkeypatch.setattr(deliver, "proc_start", lambda pid: None)  # a system without /proc: no check
+    assert liveness(bus, "claude:w1") is True
+
+
+def test_l2_identity_skips_stale_entry(tmp_path, monkeypatch):
+    from agent_bus import deliver
+    start = needs_proc()
+    monkeypatch.setattr(deliver, "parent_chain", lambda: [(os.getpid(), "claude")])
+    claude_registry(tmp_path, monkeypatch, procStart=str(int(start) + 1))
+    assert deliver.detect_identity("claude") is None
+    claude_registry(tmp_path, monkeypatch, procStart=start)
+    assert deliver.detect_identity("claude") == "claude:w1"
+
+
+def test_l2_proc_start_is_the_start_time(tmp_path):
+    """Checked against the uptime, not against proc_start itself. The program name holds ') ' (comm parsing)."""
+    import shutil
+    import subprocess
+    import time
+    from agent_bus.deliver import proc_start
+    needs_proc()
+    prog = tmp_path / "a) b c"
+    shutil.copy(shutil.which("sleep"), prog)
+    p = subprocess.Popen([str(prog), "5"])
+    try:
+        up = float(open("/proc/uptime").read().split()[0])
+        tick = os.sysconf("SC_CLK_TCK")
+        start = proc_start(p.pid)
+        assert start is not None and start.isdigit()
+        assert abs(int(start) - up * tick) < 2 * tick  # the child started less than 2 s ago
+    finally:
+        p.kill()
+        p.wait()

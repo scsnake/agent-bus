@@ -59,6 +59,10 @@ F = [
  ("l1 tasks mode not set", "agent_bus/store.py", "        os.chmod(self.root / \"tasks\", 0o700)", "        pass", "test_l1_bus"),
  ("l1 agy token mode not set", "scripts/agy_capture.sh", "chmod 600 \"$tmp\"", "# chmod 600 \"$tmp\"", "test_l1_agy"),
  ("l4 timer PATH no fallback", "agent_bus/timer.py", "    found = (deliver.which(n) for n", "    found = (__import__('shutil').which(n) or n for n", "test_l4_"),
+ ("l2 procStart not compared", "agent_bus/deliver.py", "    return want is None or now is None or str(want) == now", "    return True", "test_l2_stale"),
+ ("l2 identity skips start check", "agent_bus/deliver.py", "name = e.get(\"name\") if entry_alive(e) else None", "name = e.get(\"name\")", "test_l2_identity"),
+ ("l2 start field wrong", "agent_bus/deliver.py", ".split()[19]", ".split()[20]", "test_l2_proc_start"),
+ ("l2 comm not skipped", "agent_bus/deliver.py", "stat[stat.rindex(\")\") + 2:]", "stat[stat.index(\")\") + 2:]", "test_l2_proc_start"),
  ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),
 ]
 import os

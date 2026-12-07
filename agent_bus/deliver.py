@@ -41,6 +41,26 @@ def pid_alive(pid) -> bool:
         return False
 
 
+def proc_start(pid) -> str | None:
+    """The process start time as Claude Code writes it in procStart, or None when it cannot be read.
+
+    Linux: field 22 of /proc/<pid>/stat (clock ticks after boot). Other systems: None (no check).
+    """
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text()
+        return stat[stat.rindex(")") + 2:].split()[19]  # comm can hold spaces and ')': split after the last ')'
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+
+
+def entry_alive(e: dict) -> bool:
+    """A Claude registry entry whose process still runs. A stale entry for a reused PID has another start time."""
+    if not pid_alive(e.get("pid")):
+        return False
+    want, now = e.get("procStart"), proc_start(e.get("pid"))
+    return want is None or now is None or str(want) == now
+
+
 # Targets go into file names (agy token files) and command arguments, so they are checked before
 # anything is stored. No path parts, no control characters, no leading '-' (an option) or '.'.
 TARGET_RE = {
@@ -67,7 +87,7 @@ def claude_entry(name: str) -> dict | None:
             e = json.load(open(path))
         except (OSError, ValueError):
             continue
-        if e.get("name") == name and pid_alive(e.get("pid")) and e.get("messagingSocketPath"):
+        if e.get("name") == name and entry_alive(e) and e.get("messagingSocketPath"):
             hits.append(e)
     if len(hits) > 1:
         raise BusError(f"{len(hits)} live Claude sessions are named {name!r}: rename one")
@@ -248,7 +268,8 @@ def detect_identity(agent: str, bus: Bus | None = None) -> str | None:
             f = claude_sessions_dir() / f"{pid}.json"
             if f.exists():
                 try:
-                    name = json.load(open(f)).get("name")
+                    e = json.load(open(f))
+                    name = e.get("name") if entry_alive(e) else None
                 except (OSError, ValueError):
                     name = None
                 if name:
