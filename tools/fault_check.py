@@ -75,6 +75,7 @@ F = [
  ("w2 check never exits", "agent_bus/deliver.py", "    if IS_WINDOWS:\n        raise SystemExit(UNSUPPORTED)", "    if False:\n        raise SystemExit(UNSUPPORTED)", "test_w2_"),
  ("p1 pointer off", "agent_bus/deliver.py", "    if bus.settings.argv_text == \"pointer\":  # codex and agy", "    if False:  # codex and agy", "test_p1_pointer or test_p2_task or test_p3_retry"),
  ("p1 message id not passed", "agent_bus/deliver.py", "deliver_raw(bus, r, b, s, msg_id=m[\"id\"], task_id=m[\"task_id\"])", "deliver_raw(bus, r, b, s, msg_id=None, task_id=m[\"task_id\"])", "test_p1_pointer"),
+ ("p1 pointer only read+ack", "agent_bus/deliver.py", "then do what it asks (a new task: follow its steps to the end) and bus_ack it.", "then bus_ack it.", "test_p1_pointer"),
  ("p4 any argv_text accepted", "agent_bus/store.py", "        if self.argv_text not in (\"pointer\", \"full\"):", "        if False:", "test_p4_"),
  ("p4 default full", "agent_bus/store.py", "    argv_text: str = \"pointer\"", "    argv_text: str = \"full\"", "test_p4_"),
  ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),

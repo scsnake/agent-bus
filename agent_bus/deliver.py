@@ -204,8 +204,11 @@ def send_agy(conv: str, text: str, sender: str, root: Path) -> str:
 
 def pointer_text(sender: str, recipient: str, msg_id: str, task_id=None) -> str:
     """The wake text when argv_text is "pointer": ids and addresses only, never the message text."""
-    return (f"{header(sender, task_id)} Message {msg_id} waits for you on agent-bus. Call bus_inbox to read it "
-            f"(your address is {recipient}: pass it as `me` if a tool shows you as unknown), then bus_ack it.")
+    # "do what it asks" matters: with only "read it, then ack it", a small model (gpt-6-luna, low) acked a task
+    # message and stopped (live test, DESIGN.md 7.11).
+    return (f"{header(sender, task_id)} Message {msg_id} waits for you on agent-bus. Call bus_inbox to read it, "
+            f"then do what it asks (a new task: follow its steps to the end) and bus_ack it. Your address is "
+            f"{recipient}: pass it as `me` if a tool shows you as unknown.")
 
 
 def deliver_raw(bus: Bus, recipient: str, text: str, sender: str, msg_id: str | None = None, task_id=None) -> str:

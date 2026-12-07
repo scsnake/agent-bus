@@ -46,6 +46,7 @@ def test_p1_pointer_keeps_text_out_of_argv(tmp_path, fake_clis, to):
     assert SECRET not in argv
     assert f"[bus from claude:lead, task 7] Message {m['id']} waits for you on agent-bus" in argv
     assert to in argv  # the recipient learns its own address (Codex cannot detect it)
+    assert "then do what it asks" in argv  # not only "read and ack": a small model stopped after the ack
 
 
 @pytest.mark.parametrize("to", ["codex:t1", "agy:conv1"])
