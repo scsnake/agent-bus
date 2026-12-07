@@ -17,10 +17,15 @@ TMP_MARK = ".tmp"
 
 
 def _rotate(bus: Bus, path: Path, actions: list, dry_run: bool):
-    if path.exists() and path.stat().st_size > bus.settings.log_max_bytes:
-        actions.append(("rotate", path.name))
+    # Two sweeps can overlap when one outlived its lock: a file that just went is not an error.
+    try:
+        if path.stat().st_size <= bus.settings.log_max_bytes:
+            return
         if not dry_run:
             os.replace(path, path.with_name(path.name + ".1"))
+        actions.append(("rotate", path.name))
+    except FileNotFoundError:
+        pass
 
 
 def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=None) -> list[tuple]:
@@ -161,10 +166,14 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
 
     # Rule 6: tmp files older than keep_tmp, anywhere under the bus dir.
     for f in bus.root.rglob(f"*{TMP_MARK}*"):
-        if f.is_file() and f.name.startswith(".") and now - f.stat().st_mtime > s.keep_tmp:
-            actions.append(("delete_tmp", str(f.relative_to(bus.root))))
-            if not dry_run:
-                f.unlink(missing_ok=True)
+        try:
+            if not (f.name.startswith(".") and f.is_file() and now - f.stat().st_mtime > s.keep_tmp):
+                continue
+        except FileNotFoundError:  # another sweep (or its writer) removed it
+            continue
+        actions.append(("delete_tmp", str(f.relative_to(bus.root))))
+        if not dry_run:
+            f.unlink(missing_ok=True)
 
     # Rule 3: logs with a size limit, one old file kept.
     for name in ("bus.log", "archive.jsonl", "timer.log"):

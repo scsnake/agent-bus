@@ -59,7 +59,7 @@ def test_done_blocked_failed_notify_creator(bus, outbox):
     assert len(outbox.sent) == 1  # running: no notice
     r = ops.update_task(bus, W1, tid, "done", "all green", report="long text", deliver=outbox)
     to, body, sender = outbox.sent[-1]
-    assert to == ORCH and sender == W1 and f"task {tid} done: all green" in body and "report.md" in body
+    assert to == ORCH and sender == W1 and f"task {tid} done: all green" in body and "/report-" in body
     assert r["notice"]["state"] == "delivered"
 
 

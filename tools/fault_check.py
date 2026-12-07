@@ -1,6 +1,6 @@
-"""Fault check for the concurrency fixes (DESIGN.md 7.6 and 7.7).
+"""Fault check for the concurrency fixes (DESIGN.md 7.6, 7.7 and 7.8).
 
-For each fix: put the old behavior back in the source, run the tests for that fix, then restore the file.
+Sections 7.6, 7.7 and 7.8. For each fix: put the old behavior back in the source, run the tests for that fix, then restore the file.
 Each row must report CAUGHT (its tests fail with the fault). Run from anywhere: uv run python tools/fault_check.py
 
 Bytecode writes are off: two faults of the same size in the same second would otherwise reuse an older .pyc.
@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 NULL = '__import__("contextlib").nullcontext()'
 F = [
- ("1 update conditional", "agent_bus/store.py", "        if cur.rowcount != 1:\n            if staged:", "        if False:\n            if staged:", "test_1_update_loses"),
+ ("1 update conditional", "agent_bus/store.py", "        if cur.rowcount != 1:\n            if new:", "        if False:\n            if new:", "test_1_update_loses"),
  ("1 cancel conditional", "agent_bus/store.py", "\" WHERE id=? AND state=?\", (note, now, now, int(task_id), t[\"state\"]))\n        if cur.rowcount != 1:", "\" WHERE id=? AND state=?\", (note, now, now, int(task_id), t[\"state\"]))\n        if False:", "test_1_cancel_loses"),
  ("1 read not in tx (ops + store)", [("agent_bus/ops.py", "    with bus.tx():  # the state change and the notice row commit together", f"    with {NULL}:"),
                                      ("agent_bus/store.py", "        with self.tx():\n            return self._update_task(", f"        with {NULL}:\n            return self._update_task(")], "test_1_ops_read_is_locked"),
@@ -24,7 +24,7 @@ F = [
  ("7 notice not cut", "agent_bus/deliver.py", "    if cut and len(head)", "    if False and len(head)", "test_7_full_length_cancel"),
  ("7 ops note not cut", "agent_bus/ops.py", "                short = note if len(note) <= room else note[:room] + CUT_MARK", "                short = note", "test_7_full_length_note"),
  ("7 title not limited", "agent_bus/store.py", "        if len(title.strip()) > MAX_TITLE_CHARS:", "        if False:", "test_7_long_title"),
- ("8 retry not claimed", "agent_bus/store.py", "\" AND updated_at=?\", (self.now(), m[\"id\"], m[\"attempts\"], m[\"updated_at\"]))\n        return cur.rowcount == 1", "\" AND updated_at=?\", (self.now(), m[\"id\"], m[\"attempts\"], m[\"updated_at\"]))\n        return True", "test_8_"),
+ ("8 retry not claimed", "agent_bus/store.py", "                                  \" AND attempts=? AND updated_at=?\", (now, m[\"id\"], m[\"attempts\"], m[\"updated_at\"]))\n        return cur.rowcount == 1", "                                  \" AND attempts=? AND updated_at=?\", (now, m[\"id\"], m[\"attempts\"], m[\"updated_at\"]))\n        return True", "test_8_"),
  ("9 bus sweep skips lock", "agent_bus/cli.py", "acts = run_sweep(b, deliver=deliver, dry_run=a.dry_run)", "acts = __import__('agent_bus.sweep').sweep.sweep(b, deliver=deliver, dry_run=a.dry_run)", "test_9_"),
  ("9 lock never busy", "agent_bus/store.py", "            if row is not None and row[\"until\"] >= now and row[\"owner\"] != owner:", "            if False:", "test_9_"),
  ("10 lock not renewed", "agent_bus/store.py", "\"UPDATE locks SET until=? WHERE", "\"UPDATE locks SET until=until+0*? WHERE", "test_10_lock_renewed"),
@@ -40,12 +40,22 @@ F = [
  ("a2 claim+ack not in tx", "agent_bus/store.py", "        with self.tx():\n            return self._claim_task(", f"        with {NULL}:\n            return self._claim_task(", "test_a2_"),
  ("a3 create check not in tx", "agent_bus/store.py", "        with self.tx():\n            return self._create_task(", f"        with {NULL}:\n            return self._create_task(", "test_a3_archive"),
  ("a3 update+notice not in tx", "agent_bus/ops.py", "    with bus.tx():  # the state change and the notice row commit together", f"    with {NULL}:", "test_a3_update_and_notice"),
- ("a4 retry_after not checked", "agent_bus/store.py", "            if getattr(self, k) <= DELIVERY_TIMEOUT:", "            if False:", "test_a4_"),
+ ("a4 retry_after not checked", "agent_bus/store.py", "            if getattr(self, k) < MIN_RETRY_AFTER:", "            if False:", "test_a4_"),
  ("a4 retry_after default 60", "agent_bus/store.py", "    retry_after: float = 120", "    retry_after: float = 60", "test_a4_"),
  ("a5 orphan ignores lease", "agent_bus/sweep.py", " AND lease_until=?\", (now, now, t[\"id\"], t[\"state\"], t[\"lease_until\"])", " AND ?=?\", (now, now, t[\"id\"], t[\"state\"], 1, 1)", "test_a5_"),
  ("a6 list mine not in tx", "agent_bus/ops.py", "    with bus.tx():  # the read and the ack are one transaction (as in read_task)", f"    with {NULL}:", "test_a6_"),
  ("a7 tmp name pid only", "agent_bus/store.py", "return f\".{name}.tmp{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}\"", "return f\".{name}.tmp{os.getpid()}\"", "test_a7_"),
  ("a8 plain list takes lock", "agent_bus/ops.py", "        return bus.list_tasks(state)\n", "        with bus.tx():\n            return bus.list_tasks(state)\n", "test_a8_"),
+ ("c1 save error = failed send", "agent_bus/deliver.py", "        except sqlite3.OperationalError as e:  # the lock wait ran out\n            err = e", "        except sqlite3.OperationalError as e:  # the lock wait ran out\n            bus.mark_failed_attempt(m[\"id\"], str(e))\n            err = e\n            break", "test_c1_"),
+ ("c2 attempt time before wait", "agent_bus/store.py", "        with self.tx():\n            now = self.now()  # after BEGIN IMMEDIATE, which can wait: the time", "        now = self.now()\n        with self.tx():\n            pass  # after BEGIN IMMEDIATE, which can wait: the time", "test_c2_attempt"),
+ ("c2 renew time before wait", "agent_bus/store.py", "        with self.tx():\n            now = self.now()  # after the wait for the write lock", "        now = self.now()\n        with self.tx():\n            pass  # after the wait for the write lock", "test_c2_lock_renewal"),
+ ("c2 minimum without lock wait", "agent_bus/store.py", "MIN_RETRY_AFTER = DELIVERY_TIMEOUT + BUSY_TIMEOUT + 10", "MIN_RETRY_AFTER = DELIVERY_TIMEOUT + 1", "test_c2_retry_after"),
+ ("c3 sqlite error ends server", "agent_bus/mcp_server.py", "            except sqlite3.Error as e:  # for example", "            except ZeroDivisionError as e:  # for example", "test_c3_"),
+ ("c4 one fixed report name", "agent_bus/store.py", "new = self.task_dir(task_id) / f\"report-{uuid.uuid4().hex[:12]}.md\"", "new = self.task_dir(task_id) / \"report-fixed.md\"", "test_c4_rollback"),
+ ("c4 no rollback cleanup", "agent_bus/store.py", "rollback=lambda: new.unlink(missing_ok=True))", "rollback=None)", "test_c4_rollback"),
+ ("c4 old report kept", "agent_bus/store.py", "commit=lambda: self._drop_report(task_id, old_path)", "commit=None", "test_c4_new_report"),
+ ("c5 rotate not tolerant", "agent_bus/sweep.py", "    except FileNotFoundError:\n        pass", "    except ZeroDivisionError:\n        pass", "test_c5_log"),
+ ("c5 tmp cleanup not tolerant", "agent_bus/sweep.py", "        except FileNotFoundError:  # another sweep", "        except ZeroDivisionError:  # another sweep", "test_c5_tmp"),
  ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),
 ]
 import os

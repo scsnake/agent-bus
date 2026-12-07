@@ -123,7 +123,8 @@ def test_worker_update_extends_lease(bus, clock, outbox):
 def test_final_task_archived_after_14_days_with_folder_and_messages(bus, clock, outbox):
     tid = done_task(bus, outbox, report="# result\nall good")
     folder = bus.task_dir(tid)
-    assert (folder / "report.md").read_text().startswith("# result")
+    path = bus.task(tid)["report_path"]
+    assert path.startswith(str(folder)) and open(path).read().startswith("# result")
     clock.advance(14 * DAY - 60)
     assert ("archive_task", tid) not in sweep(bus, liveness=lambda a: True, deliver=outbox)
     clock.advance(120)

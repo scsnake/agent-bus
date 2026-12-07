@@ -539,11 +539,25 @@ Not changed:
 
 - **No lock check before the sweep's changes.** Every sweep change is conditional (section 7.6). Two sweeps that change data at the same time cannot both apply one change. The lock protects deliveries, which cannot be undone.
 - **`maybe_sweep` skips a window when another process holds the lock.** That other sweep covers the window. A lock left by a crashed process ends within `lock_ttl` (120 s).
-- **The report file is moved in place before the `ops` transaction commits.** A rollback after the move needs a database error while the notice is stored. The row then keeps its old `report_path`. Accepted.
+- ~~**The report file is moved in place before the `ops` transaction commits.** A rollback after the move needs a database error while the notice is stored. The row then keeps its old `report_path`. Accepted.~~ Wrong: the old `report_path` was the same file, so the committed report was lost. Fixed in section 7.8.
 
 A test also checks the reason that `ops.update_task` holds one transaction: when storing the notice fails, the task update rolls back (`test_a3_update_and_notice_commit_together`).
 
 Tests: 113 pass (10 runs, no flaky test). The fault check is now `tools/fault_check.py`: 36 faults, all caught. 10 of them are new for this section. The old fault "ops read not in tx" now removes both the `ops` and the store transaction, because either one alone closes that race.
+
+### 7.8 Third review by Codex (2026-12-07)
+
+Codex (`gpt-6.1-sol`, read-only, static) reviewed the package after sections 7.6 and 7.7, with focus on the transactions, `claim_attempt` and the sweep lock. It found 5 items, all P2. All 5 were real and are fixed. The common cause: waits for the SQLite write lock (up to `BUSY_TIMEOUT`, 10 s) were not taken into account.
+
+| Finding | Fix |
+|---|---|
+| The send worked, but saving "delivered" waited more than 10 s for the lock. `attempt` then recorded a failed attempt, so the message stayed queued and was sent again | A send error and a database error are handled separately. After a successful send, `mark_delivered` is tried 3 times. It is never recorded as a failed attempt. If all 3 fail, `delivered_not_saved` goes to the log |
+| `claim_attempt` and `lock_renew` read the time before their wait for the lock. After a 9 s wait, a second sweep could retry while the first delivery still ran (with `retry_after` = 61) | Both read the time inside `tx()`, after `BEGIN IMMEDIATE`. `retry_after` and `lock_ttl` must be at least `DELIVERY_TIMEOUT + BUSY_TIMEOUT + 10` = 80 s |
+| A lock timeout (`sqlite3.OperationalError`) ended the MCP server | SQLite errors become a tool error ("bus database busy ... try the call again"). The server keeps running |
+| A rolled-back update with a report overwrote the committed report (same file name) | A new file `tasks/<id>/report-<random>.md` for each report. The row points to it only when the transaction commits. `Bus.after_tx` runs file work after the result: commit deletes the replaced report, and rollback deletes the new one |
+| Two sweeps can overlap when one outlives its lock. Then log rotation or temp-file cleanup could raise `FileNotFoundError` and stop the sweep before its deliveries | A file that went away during cleanup is skipped |
+
+Tests: 123 pass (10 runs, no flaky test). Two tests hold the write lock in another connection while the fake clock moves 9 s, and check that the stored time is the time after the wait. `tools/fault_check.py`: 46 faults, all caught (10 new).
 
 **POC 0 summary:** all three native methods deliver into an open, idle session and start a turn with no typing into a terminal. A busy agy session reads the message during its turn. A busy Codex session gets it at the next turn. A Claude session with only a background task takes it at once.
 

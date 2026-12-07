@@ -27,6 +27,9 @@ MESSAGE_STATES = ("queued", "delivered", "acked", "expired", "bounced")
 MAX_MESSAGE_CHARS = 4096  # Rule 4
 MAX_TITLE_CHARS = 200
 DELIVERY_TIMEOUT = 60  # seconds: the longest one delivery can take (codex queue, agy agentapi)
+BUSY_TIMEOUT = 10  # seconds: the longest one statement waits for another process's write lock
+# A retry or a new sweep must not start while one delivery can still run, waits for the lock included.
+MIN_RETRY_AFTER = DELIVERY_TIMEOUT + BUSY_TIMEOUT + 10
 MAX_TASK_BODY_CHARS = 16384
 MAX_REPORT_CHARS = 512 * 1024
 
@@ -65,8 +68,9 @@ class Settings:
     def check(self):
         """A retry or a new sweep must never start while one delivery can still be running."""
         for k in ("retry_after", "lock_ttl"):
-            if getattr(self, k) <= DELIVERY_TIMEOUT:
-                raise ValueError(f"setting {k} must be more than the delivery timeout ({DELIVERY_TIMEOUT} s)")
+            if getattr(self, k) < MIN_RETRY_AFTER:
+                raise ValueError(f"setting {k} must be at least {MIN_RETRY_AFTER} s (delivery timeout "
+                                 f"{DELIVERY_TIMEOUT} s + lock wait {BUSY_TIMEOUT} s + 10 s)")
 
 
 def tmp_name(name: str) -> str:
@@ -97,12 +101,13 @@ class Bus:
         (self.root / "tasks").mkdir(exist_ok=True)
         db = self.root / "bus.db"
         new = not db.exists()
-        self.db = sqlite3.connect(db, timeout=10, isolation_level=None)  # autocommit; explicit BEGIN when needed
+        self.db = sqlite3.connect(db, timeout=BUSY_TIMEOUT, isolation_level=None)  # autocommit; explicit BEGIN when needed
         self.db.row_factory = sqlite3.Row
         if new:
             os.chmod(db, 0o600)
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA busy_timeout=10000")
+        self.db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT * 1000}")
+        self._after_tx = {"commit": [], "rollback": []}
         self.db.executescript(SCHEMA)
         self.migrate()
 
@@ -137,8 +142,29 @@ class Bus:
         except BaseException:
             if self.db.in_transaction:  # SQLite may have rolled back already; keep the first error
                 self.db.execute("ROLLBACK")
+            self._run_after("rollback")
             raise
         self.db.execute("COMMIT")
+        self._run_after("commit")
+
+    def after_tx(self, commit=None, rollback=None):
+        """File work that must follow the outermost transaction's result (report files)."""
+        if not self.db.in_transaction:
+            if commit:
+                commit()
+            return
+        if commit:
+            self._after_tx["commit"].append(commit)
+        if rollback:
+            self._after_tx["rollback"].append(rollback)
+
+    def _run_after(self, outcome: str):
+        fns, self._after_tx = self._after_tx[outcome], {"commit": [], "rollback": []}
+        for fn in fns:
+            try:
+                fn()
+            except OSError as e:  # best effort: a left-over file is deleted with its task folder
+                self.log("after_tx_error", outcome=outcome, error=str(e)[:200])
 
     # ---------- files ----------
 
@@ -193,9 +219,10 @@ class Bus:
         The attempt is counted here: attempts always changes, so a second claim of the same copy fails even
         when the clock gives the same time twice.
         """
-        cur = self.db.execute("UPDATE messages SET updated_at=?, attempts=attempts+1 WHERE id=? AND state='queued'"
-                              " AND attempts=?"
-                              " AND updated_at=?", (self.now(), m["id"], m["attempts"], m["updated_at"]))
+        with self.tx():
+            now = self.now()  # after BEGIN IMMEDIATE, which can wait: the time the attempt really starts
+            cur = self.db.execute("UPDATE messages SET updated_at=?, attempts=attempts+1 WHERE id=? AND state='queued'"
+                                  " AND attempts=? AND updated_at=?", (now, m["id"], m["attempts"], m["updated_at"]))
         return cur.rowcount == 1
 
     def ack(self, mid: str, who: str) -> dict:
@@ -327,16 +354,16 @@ class Bus:
             raise BusError(f"task {task_id}: cannot go from {t['state']} to {state} (allowed: {', '.join(allowed) or 'none'})")
         if len(note) > MAX_MESSAGE_CHARS:
             raise BusError(f"note too long ({len(note)} > {MAX_MESSAGE_CHARS} chars): use report")
-        report_path, staged = t["report_path"], None
+        old_path = report_path = t["report_path"]
+        new = None
         if report is not None:
             if len(report) > MAX_REPORT_CHARS:
                 raise BusError(f"report too long ({len(report)} > {MAX_REPORT_CHARS} chars)")
-            path = self.task_dir(task_id) / "report.md"  # Rule 4: inside the bus dir, never the repo
-            staged = path.with_name(tmp_name("report.md"))  # Rule 6; moved in place only on success
-            staged.parent.mkdir(parents=True, exist_ok=True)
-            staged.write_text(report)
-            os.chmod(staged, 0o600)
-            report_path = str(path)
+            # Rule 4: inside the bus dir, never the repo. A new name for each report: the row points to it
+            # only when the transaction commits, so a rollback never changes a report that was committed.
+            new = self.task_dir(task_id) / f"report-{uuid.uuid4().hex[:12]}.md"
+            self.write_atomic(new, report)
+            report_path = str(new)
         now = self.now()
         ended = now if state in FINAL_TASK_STATES else None
         # Conditional on the state and owner that were checked above: a cancel or a sweep that ran in
@@ -346,14 +373,20 @@ class Bus:
             " WHERE id=? AND state=? AND owner=?", (state, note, report_path, None if ended else now + self.settings.lease,
                                                    now, ended, int(task_id), t["state"], who))
         if cur.rowcount != 1:
-            if staged:
-                staged.unlink(missing_ok=True)
+            if new:
+                new.unlink(missing_ok=True)
             raise BusError(f"task {task_id} changed meanwhile (now {self.task(task_id)['state']}): read it again")
-        if staged:
-            os.replace(staged, path)
+        if new:
+            self.after_tx(commit=lambda: self._drop_report(task_id, old_path),
+                          rollback=lambda: new.unlink(missing_ok=True))
         self.ack_task_messages(int(task_id), who)
         self.log("task_update", task=int(task_id), owner=who, state=state)
         return self.task(task_id)
+
+    def _drop_report(self, task_id: int, path: str | None):
+        """Delete a report that a newer one replaced. Only a file in this task's own folder."""
+        if path and Path(path).parent == self.task_dir(task_id):
+            Path(path).unlink(missing_ok=True)
 
     def heartbeat(self, task_id: int, who: str):
         """Extend the lease (for hooks). Silently ignores tasks that are not active or not owned."""
@@ -422,9 +455,10 @@ class Bus:
 
     def lock_renew(self, name: str, owner: str) -> bool:
         """False when the lock ended and another process took it: then stop the locked work."""
-        now = self.now()
-        cur = self.db.execute("UPDATE locks SET until=? WHERE name=? AND owner=? AND until >= ?",
-                              (now + self.settings.lock_ttl, name, owner, now))
+        with self.tx():
+            now = self.now()  # after the wait for the write lock
+            cur = self.db.execute("UPDATE locks SET until=? WHERE name=? AND owner=? AND until >= ?",
+                                  (now + self.settings.lock_ttl, name, owner, now))
         return cur.rowcount == 1
 
     def lock_release(self, name: str, owner: str):

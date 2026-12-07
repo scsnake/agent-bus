@@ -3,6 +3,7 @@
 Race tests use two Bus objects (two connections, as two processes would have) on one bus.db, and force
 the bad interleaving with a hook between the read and the write, so they do not depend on timing.
 """
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -78,7 +79,7 @@ def test_1_update_loses_to_cancel(two, outbox):
     t = b.task(tid)
     assert t["state"] == "cancelled" and t["report_path"] is None
     folder = a.task_dir(tid)
-    assert not (folder / "report.md").exists() and not list(folder.glob(".*tmp*"))  # staged report removed
+    assert not list(folder.glob("report-*")) and not list(folder.glob(".*tmp*"))  # the refused report is removed
 
 
 def test_1_cancel_loses_to_done(two, outbox):
@@ -271,7 +272,7 @@ def test_7_full_length_note_is_cut_not_lost(bus, outbox):
     r = ops.update_task(bus, W1, a, "done", "n" * MAX_MESSAGE_CHARS, report="r", deliver=outbox)
     assert r["notice"]["state"] == "delivered" and r["woken"] == [c]
     body = [b for to, b, _ in outbox.sent if to == ORCH][-1]
-    assert len(body) <= MAX_MESSAGE_CHARS and CUT_MARK in body and "report.md" in body
+    assert len(body) <= MAX_MESSAGE_CHARS and CUT_MARK in body and "/report-" in body
 
 
 def test_7_full_length_cancel_note_is_cut(bus, outbox):
@@ -675,3 +676,145 @@ def test_a7_tmp_names_unique_between_threads():
     [t.join() for t in ts]
     names.add(tmp_name("report.md"))
     assert len(names) == 6 and all(n.startswith(".report.md.tmp") for n in names)
+
+
+# ---------- third review (Codex, 2026-12-07; DESIGN.md 7.8) ----------
+
+def _hold_write_lock(root, clock, seconds=9):
+    """Another process holds the write lock; while it does, the clock moves on `seconds`."""
+    import time as _time
+    held = threading.Event()
+
+    def run():
+        con = sqlite3.connect(root / "bus.db", isolation_level=None)
+        con.execute("BEGIN IMMEDIATE")
+        held.set()
+        _time.sleep(0.3)
+        clock.advance(seconds)
+        con.execute("COMMIT")
+        con.close()
+    t = threading.Thread(target=run)
+    t.start()
+    held.wait(5)
+    return t
+
+
+def test_c1_sent_but_save_waited_is_not_a_failed_attempt(bus, outbox):
+    from agent_bus.deliver import queue_message
+    m = queue_message(bus, ORCH, W1, "hi")
+    real, calls = bus.mark_delivered, []
+
+    def save_waits_once(mid):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        real(mid)
+    bus.mark_delivered = save_waits_once
+    r = attempt(bus, bus.message(m["id"]), outbox)
+    assert r["state"] == "delivered" and r["error"] is None and len(outbox.sent) == 1
+
+
+def test_c1_save_never_possible_is_logged_not_failed(bus, outbox):
+    from agent_bus.deliver import queue_message
+    m = queue_message(bus, ORCH, W1, "hi")
+
+    def locked(mid):
+        raise sqlite3.OperationalError("database is locked")
+    bus.mark_delivered = locked
+    r = attempt(bus, bus.message(m["id"]), outbox)
+    assert r["state"] == "queued" and r["error"] is None  # not recorded as a send error
+    assert "delivered_not_saved" in (bus.root / "bus.log").read_text()
+
+
+def test_c2_attempt_time_is_taken_after_the_lock_wait(two, clock):
+    from agent_bus.deliver import queue_message
+    a, _ = two
+    m = queue_message(a, ORCH, W1, "hi")
+    t0 = clock()
+    holder = _hold_write_lock(a.root, clock)
+    assert a.claim_attempt(a.message(m["id"]))
+    holder.join(5)
+    assert a.message(m["id"])["updated_at"] == t0 + 9
+
+
+def test_c2_lock_renewal_time_is_taken_after_the_lock_wait(two, clock):
+    a, _ = two
+    assert a.lock_acquire(LOCK, "me")
+    t0 = clock()
+    holder = _hold_write_lock(a.root, clock)
+    assert a.lock_renew(LOCK, "me")
+    holder.join(5)
+    until = a.db.execute("SELECT until FROM locks WHERE name=?", (LOCK,)).fetchone()["until"]
+    assert until == t0 + 9 + a.settings.lock_ttl
+
+
+def test_c2_retry_after_covers_delivery_and_lock_wait(tmp_path):
+    (tmp_path / "config.json").write_text('{"settings": {"retry_after": 75}}')
+    with pytest.raises(ValueError, match="retry_after"):
+        Settings.load(tmp_path)
+    (tmp_path / "config.json").write_text('{"settings": {"retry_after": 80, "lock_ttl": 80}}')
+    assert Settings.load(tmp_path).retry_after == 80
+
+
+def test_c3_database_lock_is_a_tool_error_not_a_crash(bus, outbox):
+    s = Server(bus, agent="claude", deliver=outbox)
+    s.detected = ORCH
+
+    def locked(name, args):
+        raise sqlite3.OperationalError("database is locked")
+    s.call = locked
+    r = s.handle({"method": "tools/call", "params": {"name": "task_list", "arguments": {}}})
+    assert r["isError"] is True and "database busy" in r["content"][0]["text"]
+
+
+def test_c4_rollback_keeps_the_committed_report(bus, outbox, monkeypatch):
+    tid = claimed(bus, outbox)
+    ops.update_task(bus, W1, tid, "running", "", report="A", deliver=outbox)
+    path_a = bus.task(tid)["report_path"]
+
+    def broken(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(ops, "queue_message", broken)
+    with pytest.raises(sqlite3.OperationalError):
+        ops.update_task(bus, W1, tid, "done", "", report="B", deliver=outbox)
+    t = bus.task(tid)
+    assert t["state"] == "running" and t["report_path"] == path_a and open(path_a).read() == "A"
+    assert [p.name for p in bus.task_dir(tid).glob("report-*")] == [os.path.basename(path_a)]  # B removed
+
+
+def test_c4_new_report_replaces_the_old_file(bus, outbox):
+    tid = claimed(bus, outbox)
+    ops.update_task(bus, W1, tid, "running", "", report="A", deliver=outbox)
+    ops.update_task(bus, W1, tid, "done", "", report="C", deliver=outbox)
+    path = bus.task(tid)["report_path"]
+    assert open(path).read() == "C" and [p.name for p in bus.task_dir(tid).glob("report-*")] == [os.path.basename(path)]
+
+
+def test_c5_log_that_vanishes_during_rotation(bus, outbox, monkeypatch):
+    bus.settings.log_max_bytes = 10
+    (bus.root / "timer.log").write_text("x" * 50)
+    real = os.replace
+
+    def gone(src, dst):  # another sweep rotated it first
+        if str(src).endswith("timer.log"):
+            raise FileNotFoundError(src)
+        return real(src, dst)
+    monkeypatch.setattr(os, "replace", gone)
+    sweep(bus, liveness=lambda a: True, deliver=outbox)  # no error
+
+
+def test_c5_tmp_file_that_vanishes_during_cleanup(bus, clock, outbox, monkeypatch):
+    import pathlib
+    f = bus.root / "tasks" / ".x.tmp1"
+    f.write_text("x")
+    real, seen = pathlib.Path.stat, []
+
+    def stat(self, *a, **k):
+        if self.name == ".x.tmp1":
+            seen.append(1)
+            if len(seen) > 1:  # it is gone after the existence check
+                raise FileNotFoundError(str(self))
+        return real(self, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "stat", stat)
+    sweep(bus, liveness=lambda a: True, deliver=outbox)  # no error
+    assert len(seen) == 2

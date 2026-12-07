@@ -8,6 +8,7 @@ a tool call may pass `me`; it is used only then, and the log marks it as self-de
 """
 import json
 import os
+import sqlite3
 import sys
 import threading
 
@@ -145,6 +146,10 @@ class Server:
             except (BusError, KeyError, ValueError, TypeError) as e:
                 self.bus.log("tool_error", agent=self.agent, tool=name, error=str(e)[:300])
                 return {"content": [{"type": "text", "text": f"error: {e}"}], "isError": True}
+            except sqlite3.Error as e:  # for example "database is locked": this call fails, the server stays
+                self.bus.log("tool_error", agent=self.agent, tool=name, error=f"sqlite: {e}"[:300])
+                return {"content": [{"type": "text", "text": f"error: bus database busy or failed ({e}); "
+                                                             "try the call again"}], "isError": True}
         raise LookupError(method)
 
     def serve(self, stdin=sys.stdin, stdout=sys.stdout):

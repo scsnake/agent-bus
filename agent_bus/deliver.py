@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -190,11 +191,23 @@ def attempt(bus: Bus, m: dict, deliver=None) -> dict:
     retry = m["attempts"] > 0
     try:
         fn(m["recipient"], m["body"], m["sender"])
-        bus.mark_delivered(m["id"])
-        bus.log("deliver", id=m["id"], to=m["recipient"], ok=True, retry=retry)
-    except Exception as e:  # report, never crash the caller
-        bus.mark_failed_attempt(m["id"], str(e))
+    except Exception as e:  # a send error: report it, never crash the caller
+        try:
+            bus.mark_failed_attempt(m["id"], str(e))
+        except sqlite3.Error:  # the attempt is counted already; the sweep retries it
+            pass
         bus.log("deliver", id=m["id"], to=m["recipient"], ok=False, retry=retry, error=str(e)[:300])
+        return bus.message(m["id"])
+    # Sent. A database error now is not a send error: never record it as a failed attempt.
+    for _ in range(3):
+        try:
+            bus.mark_delivered(m["id"])
+            bus.log("deliver", id=m["id"], to=m["recipient"], ok=True, retry=retry)
+            break
+        except sqlite3.OperationalError as e:  # the lock wait ran out
+            err = e
+    else:
+        bus.log("delivered_not_saved", id=m["id"], to=m["recipient"], error=str(err)[:200])
     return bus.message(m["id"])
 
 
