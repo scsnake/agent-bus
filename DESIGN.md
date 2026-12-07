@@ -594,6 +594,23 @@ Two changes so that the bus can be installed with `uv tool install` and used on 
 
 Cost of pointer mode: one more tool call for the receiver, and the receiver must have the MCP tools. Sender and recipient addresses (session names) stay visible in the arguments.
 
+### 7.11 Live test on Linux after the uv tool install (2026-12-07)
+
+Setup: agent-bus `af2c4b2` installed with `tools/install-agent-bus.sh` of the user's skills repo (uv tool, MCP entries in all three CLIs, allow rules, the shared "agent-bus messages" rule). Real `~/.agent-bus`. Three new sessions in a scratch repo, each on its lowest model: Claude Code `claude-haiku-5-5` (low effort, auto mode, named `bus-lead`), Codex `gpt-6-luna` (low, approvals and sandbox off), agy `Gemini 4 Hydrogen (Low)` (permissions skipped). A `ps` watcher logged every `codex queue` and `agy agentapi` command line. Each task title and body held a marker word.
+
+| Step | Result |
+|---|---|
+| `bus agy-capture` in the agy agent | pass: address printed, token not printed, file `-rw-------`, bus folder `drwx------` |
+| Task to agy | pass: bus_inbox, claim, file written, `done`; the report reached `bus-lead` |
+| Task to Codex (first pointer text) | **fail**: Codex called `bus_inbox` and `bus_ack`, then stopped. The pointer and the rule said "read it, then bus_ack it", and the small model took that as the whole job |
+| Fix (`299b978`, rule fix in the skills repo) | pointer text: "Call bus_inbox to read it, then do what it asks (a new task: follow its steps to the end) and bus_ack it"; the rule: "The ack does not end the work" |
+| Task to Codex (new sessions, new text) | pass: file written, `done`; the report reached `bus-lead` |
+| Approval prompts | none, in any session (allow rules, Codex `approve`, plus the user's usual flags) |
+| `ps` log | the agy command line held only the pointer (sender, task id, message id, address); marker word count 0. The `codex queue` command ran too briefly for a 50 ms poll; the text Codex showed as received is the pointer. `tests/test_pointer.py` checks the real arguments of both commands |
+| Token cleanup | after the agy session ended, `bus sweep` deleted its token file |
+
+Not tested: a Claude worker in default permission mode (allow rule only), the OS timer with the installed tool, and Codex as the task giver.
+
 **POC 0 summary:** all three native methods deliver into an open, idle session and start a turn with no typing into a terminal. A busy agy session reads the message during its turn. A busy Codex session gets it at the next turn. A Claude session with only a background task takes it at once.
 
 ## 8. Later: team init command
