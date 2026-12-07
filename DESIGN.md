@@ -559,6 +559,32 @@ Codex (`gpt-6.1-sol`, read-only, static) reviewed the package after sections 7.6
 
 Tests: 123 pass (10 runs, no flaky test). Two tests hold the write lock in another connection while the fake clock moves 9 s, and check that the stored time is the time after the wait. `tools/fault_check.py`: 46 faults, all caught (10 new).
 
+### 7.9 Linux test (2026-12-07)
+
+Host: Ubuntu with Linux 6.8, Claude Code 2.1.337, codex-cli 0.174.0, agy 1.5.25, uv 0.10.12, Python 3.12.3. A clean clone, tested by a Claude session on that host. The host is shared: several user accounts, and `/proc` has no `hidepid`, so other users can read process arguments.
+
+Rules: a scratch `AGENT_BUS_DIR` for every step; no MCP registration; each live send only after the user's "go", with test text only (`codex queue` and `agy agentapi` put the text in process arguments).
+
+| Phase | What | Result |
+|---|---|---|
+| A. Offline checks | tests (5 runs), fault check, build, `bus status`, `sweep --dry-run`, `timer install` dry run, `parent_chain`, Claude registry and `liveness`, README review | pass: 123 tests in each run, 46 of 46 faults caught, clone clean after the fault check |
+| B1. Claude socket | `bus send claude:<name>` to an idle session | pass: a turn started at once (socket in `$XDG_RUNTIME_DIR/cc-socks/`) |
+| B2. `codex queue` | — | not run (same binary and data layout as on macOS) |
+| B3. agy | `scripts/agy_capture.sh` in the agy agent, then `bus send agy:<conv>` | pass: the Linux build sets the same variables; `comm` is `agy`; token file `-rw-------` |
+| C. MCP and end-to-end | — | not run (no MCP registration on a shared host before the pointer mode) |
+| D. OS timer | `bus timer install --apply`, then `uninstall --apply` | pass: systemd user timer fired each minute, exit 0; uninstall removed both unit files |
+
+Issues found and fixed (`0358bfe`, `d49e798`, each with tests and fault rows):
+
+1. A default ACL on a parent folder replaces the umask. `tasks/` came out `rwxrwx---` and the agy token file `rw-rw----`. Fix: `chmod 700` on `tasks/`, `chmod 600` on the token file before the token is written.
+2. The timer unit took `PATH` from `shutil.which()` only, so a bare install shell gave a unit without `~/.local/bin`. Fix: use `deliver.which()`.
+3. hatchling reads `.gitignore` but not `.git/info/exclude`, so the sdist took untracked files. Fix: an explicit sdist file list.
+4. A Claude registry file can stay after its process ends. If the PID is reused, `os.kill(pid, 0)` succeeds and the stale entry looks live. Fix: `entry_alive()` compares `procStart` with the process start time. Linux: field 22 of `/proc/<pid>/stat`, clock ticks after boot, stored as a string.
+
+macOS `procStart` (checked after the fix): a UTC `asctime` string with second resolution, for example `"Sat Dec  5 15:50:41 2026"`. `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID)` gives `kp_proc.p_starttime` at offset 0 of `kinfo_proc`; `time.asctime(time.gmtime(tv_sec))` matched all 22 live sessions. Not built yet: macOS still uses the PID-only check.
+
+Windows (read on one host, not tested): `messagingSocketPath` is a named pipe (`\\.\pipe\LOCAL\cc-msg-<hex>`), `procStart` is a FILETIME integer, `pidDomain` is `win32:<host>`. Python's `os.kill(pid, 0)` on Windows sends `CTRL_C_EVENT` (value 0) to the process group, so `pid_alive()` must never run there. Version 0.1 refuses to start on Windows.
+
 **POC 0 summary:** all three native methods deliver into an open, idle session and start a turn with no typing into a terminal. A busy agy session reads the message during its turn. A busy Codex session gets it at the next turn. A Claude session with only a background task takes it at once.
 
 ## 8. Later: team init command

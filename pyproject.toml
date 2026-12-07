@@ -6,6 +6,27 @@ requires-python = ">=3.11"
 readme = "README.md"
 dependencies = []
 license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "scsnake" }]
+keywords = ["claude-code", "codex", "antigravity", "agents", "mcp", "task-queue", "sqlite"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+]
+
+[project.urls]
+Homepage = "https://github.com/scsnake/agent-bus"
+Repository = "https://github.com/scsnake/agent-bus"
+Issues = "https://github.com/scsnake/agent-bus/issues"
+Design = "https://github.com/scsnake/agent-bus/blob/main/DESIGN.md"
 
 [project.scripts]
 bus = "agent_bus.cli:main"
