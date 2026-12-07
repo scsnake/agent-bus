@@ -836,7 +836,7 @@ Read-only checks, 2026-12-07:
 | W4 | Claude send | `AF_UNIX` socket | Named pipe: `CreateFileW` and `WriteFile` (ctypes), with `WaitNamedPipeW` for a busy pipe and a time limit. Same NDJSON lines (auth, then user). Check that the protocol is the same |
 | W5 | Codex send | `codex queue ...` | Do not start `codex.cmd`: `cmd.exe` parses the arguments again, and Python cannot quote them safely for it. Find the native Codex binary in the npm package and start it directly. If none is found, use `node` with the package's JS entry (`bin/codex.js`; the package has no top-level `vendor` folder on the checked host). Use pointer mode only on Windows |
 | W6 | agy send and `bus agy-capture` | `agy agentapi send-message` | Same command with `agy.exe`. Check that the agy shell tool on Windows exports the `ANTIGRAVITY_*` variables. W3 finds the agy PID |
-| W7 | File modes | `chmod` 0700/0600, `fchmod` | `chmod` sets only the read-only flag on Windows. Rely on the home folder ACL. At first start, also set an explicit ACL on `~/.agent-bus` (owner and SYSTEM only, no inheritance), and check it in `bus doctor` |
+| W7 | File modes | `chmod` 0700/0600, `fchmod` | `chmod` sets only the read-only flag on Windows. Rely on the home folder ACL. At start, set an explicit ACL on `~/.agent-bus` (owner and SYSTEM only, no inheritance) until the mark file `.acl-set` exists; check it in `bus doctor` |
 | W8 | Rename and rotate | `os.replace` | On Windows, `os.replace` fails while another process has the target open. Retry a few times on `PermissionError` (token file, report file, log rotation). Use `with open` for every read of a Claude session file, so the bus never holds Claude's file open |
 | W9 | Hooks | `'.../bus' hook pretool \|\| true` | Command `"<home>/.local/bin/bus.exe" hook pretool`, with no `\|\| true` (`bus hook` always exits 0, and no old bus exists on a new Windows install). Check which shell Claude Code uses for hook commands on Windows |
 | W10 | `check_platform` | Refuses Windows | Allow Windows when W1–W8 are in. Keep the test that `os.kill` is never called on Windows |
@@ -855,7 +855,7 @@ Results:
 
 | Where | Tests | Fault rows |
 |---|---|---|
-| macOS | 209 passed, 5 skipped (Linux only) | 116 of 122 caught; 6 expected misses (their tests skip on macOS) |
+| macOS | 215 passed, 5 skipped (Linux only) | 123 of 129 caught; 6 expected misses (their tests skip on macOS) |
 | Windows 10 22H2 (uv Python 3.12) | 203 passed, 9 skipped (POSIX file modes, launchd/systemd files, `/proc`); 204 after F1–F2 | 113 of 119 caught before F1–F3; 6 expected misses (POSIX-only rows) |
 
 Real kernel32 calls on the Windows host (read-only, over SSH): `pid_alive`, `proc_start` and `parent_chain` work; `proc_start` of a live Claude session equals its `procStart`; `claude_entry` finds the session by name; `oslayer.command("codex")` gives `node.exe` and `codex.js` (not `codex.cmd`).
@@ -882,6 +882,16 @@ Fixes from the live test:
 - **Upgrade on Windows.** `uv tool install --reinstall` cannot replace `agent-bus-mcp.exe` while a session runs it. Close the sessions that use agent-bus first.
 - **Tests.** The tests now never read the real Claude registry (autouse `CLAUDE_CONFIG_DIR`), and a platform test can no longer start a server on the real bus folder.
 
+Fixes from an agy review of the Windows commit (Gemini 4 Neon Medium, 2026-12-08):
+
+- **ACL mark.** The ACL was set only when `Bus` made the folder. A folder from before Windows support, or one whose `icacls` call failed, kept the inherited ACL. Now the ACL is set at each start until `.acl-set` exists. `agy-capture` sets it before it makes the `agy` folder.
+- **Parent chain.** A process that refuses the start-time query no longer drops the PID-reuse bound for the processes above it.
+- **Pipe write.** A write that moves 0 bytes raises an error, not an endless loop.
+- **Claude identity.** No `claude:None` when the session file goes between two reads. The server also looks for the session again when the file appears after it starts.
+- **Missing argument.** Only a missing tool argument gets the "missing argument" text, not any internal `KeyError`.
+- **node.** A `node` that resolves to a script (a version-manager shim) is refused, like `codex.cmd`.
+- **Installer** (ai-skills): user scope checked, path compared without case, and a failed `chezmoi-apply.ps1` is reported. The Codex template writes the path as a JSON string.
+
 ### 10.3 Risks to test
 
 1. A `\\.\pipe\LOCAL\` pipe may be visible only in the logon session that made it. The MCP server runs inside the CLI, so it is in the same session. A `bus` command from SSH, or a scheduled task, may not reach the pipe. Test both.
@@ -889,6 +899,7 @@ Fixes from the live test:
 3. SQLite WAL works on a local NTFS disk. Never put `~/.agent-bus` on a network share or a synced folder.
 4. Other non-admin users likely cannot read another user's process arguments on Windows (unverified). Keep pointer mode anyway.
 5. The `.key` file read and the pipe post must work while Claude Code also has the files open.
+6. The pipe write is synchronous: the time limit covers only the open. A message fits in the pipe buffer of a live session, so the write returns at once. A hung Claude Code process can block it. Fix if seen: overlapped I/O, or a write thread with `CancelSynchronousIo`.
 
 ### 10.4 Tests
 

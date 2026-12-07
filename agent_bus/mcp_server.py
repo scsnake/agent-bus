@@ -54,6 +54,15 @@ TOOLS = [
 ]
 
 
+
+class MissingArgument(KeyError):
+    """A tool argument the call did not give (not any other KeyError in the code)."""
+
+
+class Args(dict):
+    def __missing__(self, key):
+        raise MissingArgument(key)
+
 class Server:
     def __init__(self, bus: Bus | None = None, agent: str = AGENT, deliver=None, timer: bool = False):
         self.bus = bus or Bus()
@@ -90,6 +99,9 @@ class Server:
         return t
 
     def me(self, args) -> str:
+        if self.agent == "claude" and not self.claude_pid:  # the session file can appear after the server starts
+            self.claude_pid = claude_session_pid()
+            self.detected = self.detected or detect_identity(self.agent, self.bus)
         if self.claude_pid:
             name = claude_session_name(self.claude_pid)
             if name and f"claude:{name}" != self.detected:
@@ -146,14 +158,14 @@ class Server:
         if method == "tools/list":
             return {"tools": TOOLS}
         if method == "tools/call":
-            name, args = params.get("name"), params.get("arguments") or {}
+            name, args = params.get("name"), Args(params.get("arguments") or {})
             try:
                 result = self.call(name, args)
                 return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, default=str)}],
                         "isError": False}
             except (BusError, KeyError, ValueError, TypeError) as e:
-                # A KeyError is a missing argument: str(e) alone is only "'message_id'" (live test on Windows).
-                msg = f"missing argument {e}: see the tool's input schema" if isinstance(e, KeyError) else str(e)
+                # str(KeyError) alone is only "'message_id'" (live test on Windows).
+                msg = f"missing argument {e}: see the tool's input schema" if isinstance(e, MissingArgument) else str(e)
                 self.bus.log("tool_error", agent=self.agent, tool=name, error=msg[:300])
                 return {"content": [{"type": "text", "text": f"error: {msg}"}], "isError": True}
             except sqlite3.Error as e:  # for example "database is locked": this call fails, the server stays

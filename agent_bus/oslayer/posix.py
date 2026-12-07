@@ -45,7 +45,7 @@ def post_local(endpoint: str, data: bytes, timeout: float) -> None:
         s.sendall(data)
 
 
-def private_dir(path, new: bool = False) -> None:
+def private_dir(path, top: bool = False) -> None:
     os.chmod(path, 0o700)  # each time: a default ACL on a parent folder replaces the umask
 
 

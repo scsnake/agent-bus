@@ -35,7 +35,8 @@ def test_cap1_result_has_no_token(tmp_path):
     assert "secret-token" not in json.dumps(agy_capture(tmp_path, env=ENV, chain=AGY))
 
 
-def test_cap1_second_capture_replaces(tmp_path):
+def test_cap1_second_capture_replaces(tmp_path, monkeypatch):
+    monkeypatch.setattr(deliver, "proc_start", lambda pid: None)  # PID 9 is real on Linux (a kernel thread)
     agy_capture(tmp_path, env=ENV, chain=AGY)
     agy_capture(tmp_path, env={**ENV, "ANTIGRAVITY_CSRF_TOKEN": "new"}, chain=[(9, "agy")])
     assert deliver.read_env_file(tmp_path / "agy" / "conv-1.env") == {

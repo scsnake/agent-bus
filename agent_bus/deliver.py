@@ -185,9 +185,9 @@ def agy_capture(root: Path, env=None, chain=None) -> dict:
     agy_pid = next((pid for pid, comm in chain if comm.endswith("agy")), None)
     if agy_pid is None:
         raise BusError("no agy parent process found: run `bus agy-capture` from the agy agent's shell tool")
-    root_new = not Path(root).exists()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    oslayer.private_dir(root, new=root_new)
+    Path(root).mkdir(parents=True, exist_ok=True)
+    oslayer.private_dir(root, top=True)  # before the agy folder is made in it
+    f.parent.mkdir(exist_ok=True)
     oslayer.private_dir(f.parent)
     tmp = f.parent / f".{conv}.env.tmp{os.getpid()}"
     start = proc_start(agy_pid)
@@ -347,7 +347,8 @@ def detect_identity(agent: str, bus: Bus | None = None) -> str | None:
     """
     if agent == "claude":
         pid = claude_session_pid()
-        return f"claude:{claude_session_name(pid)}" if pid else None
+        name = claude_session_name(pid) if pid else None  # read again: the file can go between the two reads
+        return f"claude:{name}" if name else None
     chain = parent_chain()
     if agent == "agy" and bus is not None:
         pids = {str(p) for p, comm in chain if comm.endswith("agy")}

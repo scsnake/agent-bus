@@ -165,6 +165,18 @@ def test_win_parent_chain_stops_at_reused_pid(k32, monkeypatch):
     assert oslayer.parent_chain() == [(500, "python")]
 
 
+def test_win_parent_chain_bound_kept_past_unreadable_process(k32, monkeypatch):
+    """500 refuses the query (no start time): 300 must still be older than 600 (agy review)."""
+    k32.procs = {
+        600: {"ppid": 500, "exe": "python.exe", "start": 60},
+        500: {"ppid": 300, "exe": "python.exe", "start": 50, "protected": True},
+        300: {"ppid": 1, "exe": "agy.exe", "start": 99},
+    }
+    monkeypatch.setattr(os, "getpid", lambda: 600)
+    monkeypatch.setattr(os, "getppid", lambda: 500)
+    assert oslayer.parent_chain() == [(500, "python")]
+
+
 # ---------- named pipe ----------
 
 PIPE = r"\\.\pipe\LOCAL\cc-msg-abc"  # upper-case LOCAL: the key file hashes the lowercase path
@@ -183,6 +195,22 @@ def test_win_pipe_busy_is_tried_again(k32):
     k32.busy[PIPE] = 2
     oslayer.post_local(PIPE, b"x\n", timeout=5)
     assert bytes(k32.written[PIPE]) == b"x\n"
+
+
+def test_win_pipe_zero_byte_write_raises(k32, monkeypatch):
+    k32.pipes[PIPE] = True
+
+    calls = []
+
+    def write_nothing(h, data, n, ref, ov):
+        calls.append(1)
+        assert len(calls) < 100, "post_local loops on a 0-byte write"
+        ref._obj.value = 0
+        return 1
+    monkeypatch.setattr(k32, "WriteFile", write_nothing)
+    with pytest.raises(OSError, match="0 bytes written"):  # not an endless loop
+        oslayer.post_local(PIPE, b"x\n", timeout=1)
+    assert not k32.handles  # closed
 
 
 def test_win_pipe_missing_raises(k32):
@@ -230,6 +258,12 @@ def test_win_command_refuses_batch_files(tmp_path):
         win.command("agy", {"agy": str(bat)}.get)
 
 
+def test_win_command_refuses_node_shim(tmp_path):
+    d, _ = npm_shim(tmp_path)
+    with pytest.raises(OSError, match="node resolves to the script"):
+        win.command("codex", {"codex": str(d / "codex.cmd"), "node": r"C:\nvm\node.cmd"}.get)
+
+
 def test_win_command_program_as_is():
     assert win.command("agy", {"agy": r"C:\agy\bin\agy.exe"}.get) == [r"C:\agy\bin\agy.exe"]
 
@@ -256,9 +290,9 @@ def test_win_private_dir_sets_acl_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setenv("SystemRoot", r"C:\Windows")
-    win.private_dir(tmp_path, new=False)
-    assert calls == []  # an old folder keeps its ACL; inside it, new items inherit
-    win.private_dir(tmp_path, new=True)
+    win.private_dir(tmp_path, top=False)
+    assert calls == []  # a folder inside the bus folder inherits its ACL
+    win.private_dir(tmp_path, top=True)
     assert calls[0][0] == str(Path(r"C:\Windows") / "System32" / "whoami.exe")
     assert calls[1] == [str(Path(r"C:\Windows") / "System32" / "icacls.exe"), str(tmp_path), "/inheritance:r",
                         "/grant:r", "*S-1-5-21-1-2-3-1001:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"]
@@ -271,16 +305,25 @@ def test_win_private_dir_failure_raises(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(argv, 5, "", "Access is denied.")
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(OSError, match="icacls could not make"):
-        win.private_dir(tmp_path, new=True)
+        win.private_dir(tmp_path, top=True)
+    assert not (tmp_path / win.ACL_MARK).exists()  # the next start tries again
 
 
-def test_win_bus_dir_acl_on_first_start(tmp_path, monkeypatch):
-    seen = []
+def test_win_bus_dir_acl_once_then_mark(tmp_path, monkeypatch):
+    """An old bus folder (from before Windows support, or a failed icacls) gets the ACL at the next start;
+    after that, the mark file stops the icacls call (agy review)."""
+    calls = []
+
+    def run(argv, **k):
+        calls.append(Path(argv[0]).name)
+        return subprocess.CompletedProcess(argv, 0, '"me","S-1-5-21-9"' if "whoami" in argv[0] else "", "")
+    monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(oslayer, "impl", win)
-    monkeypatch.setattr(win, "private_dir", lambda p, new=False: seen.append((Path(p).name, new)))
-    Bus(tmp_path / "bus")
-    Bus(tmp_path / "bus")
-    assert seen == [("bus", True), ("tasks", False), ("bus", False), ("tasks", False)]
+    (tmp_path / "bus").mkdir()  # already there
+    for _ in range(2):
+        Bus(tmp_path / "bus").close()
+    assert calls == ["whoami.exe", "icacls.exe"]
+    assert (tmp_path / "bus" / win.ACL_MARK).is_file()
 
 
 def test_win_replace_retries_while_open(tmp_path, monkeypatch):
@@ -373,7 +416,7 @@ def test_win_identity_and_agy_capture(tmp_path, monkeypatch, k32):
     assert deliver.detect_identity("claude") == "claude:w1"
     # agy: the shell tool runs under agy.exe
     k32.procs[500]["ppid"] = 700
-    monkeypatch.setattr(win, "private_dir", lambda p, new=False: None)
+    monkeypatch.setattr(win, "private_dir", lambda p, top=False: None)
     env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "secret", "ANTIGRAVITY_CONVERSATION_ID": "c-1"}
     r = deliver.agy_capture(tmp_path / "bus", env=env)
     assert r["pid"] == 700 and "secret" not in json.dumps(r)

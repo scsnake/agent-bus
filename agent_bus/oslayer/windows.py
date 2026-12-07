@@ -172,12 +172,17 @@ def parent_chain(start_pid: int | None = None, limit: int = 20) -> list[tuple[in
             break
         ppid, exe = procs[pid]
         out.append((pid, short_name(exe)))
-        prev, pid = start, ppid
+        if start is not None:  # an unreadable process keeps the bound of its child (an ancestor is older)
+            prev = start
+        pid = ppid
     return out
 
 
 def post_local(endpoint: str, data: bytes, timeout: float) -> None:
-    """Write to a named pipe (\\\\.\\pipe\\...). A busy pipe is tried again until the time limit."""
+    """Write to a named pipe (\\\\.\\pipe\\...). A busy pipe is tried again until the time limit.
+
+    The time limit covers the open only: the write is synchronous. A message fits in the pipe buffer of a
+    live Claude Code session, so the write returns at once; a hung reader can still block it (DESIGN.md 10.3)."""
     k = kernel32()
     deadline = time.monotonic() + timeout
     while True:
@@ -195,6 +200,8 @@ def post_local(endpoint: str, data: bytes, timeout: float) -> None:
             if not k.WriteFile(h, rest, len(rest), ctypes.byref(n), None):
                 err = last_error()
                 raise OSError(err, f"cannot write to pipe {endpoint}: {_message(err)}")
+            if not n.value:  # never loop on a write that moves nothing
+                raise OSError(f"cannot write to pipe {endpoint}: 0 bytes written")
             rest = rest[n.value:]
     finally:
         k.CloseHandle(h)
@@ -213,10 +220,18 @@ def user_sid() -> str:
     return m.group(1)
 
 
-def private_dir(path, new: bool = False) -> None:
-    """A new folder gets an ACL of this user and SYSTEM only, with no inherited entries. Files and folders
-    in it inherit that ACL. File modes do nothing on Windows, so this is the only guard of the tokens."""
-    if not new:
+ACL_MARK = ".acl-set"
+
+
+def private_dir(path, top: bool = False) -> None:
+    """The top bus folder gets an ACL of this user and SYSTEM only, with no inherited entries. Files and
+    folders in it inherit that ACL. File modes do nothing on Windows, so this is the only guard of the tokens.
+
+    A mark file records a done ACL, so a folder from before this code, or one whose icacls call failed, gets
+    the ACL at the next start. Two first starts can both run icacls: that is harmless. icacls also moves the
+    new ACL to files and folders made in the meantime (they inherit)."""
+    mark = Path(path) / ACL_MARK
+    if not top or mark.exists():
         return
     sid = user_sid()
     r = subprocess.run([str(system32() / "icacls.exe"), str(path), "/inheritance:r",
@@ -224,6 +239,7 @@ def private_dir(path, new: bool = False) -> None:
                        capture_output=True, encoding="utf-8", errors="replace", timeout=30)
     if r.returncode:
         raise OSError(f"icacls could not make {path} private: {(r.stderr or r.stdout).strip()[:300]}")
+    mark.write_text("icacls /inheritance:r, this user and SYSTEM only\n", encoding="utf-8")
 
 
 def write_private(path, text: str) -> None:
@@ -268,7 +284,10 @@ def command(name: str, which) -> list[str]:
         raise OSError(f"{name} resolves to the script {path}; agent-bus starts only programs "
                       f"(a shell would parse the arguments again): put the {name} program first on PATH")
     node = Path(path).with_name("node.exe")
-    return [str(node) if node.is_file() else which("node"), js]
+    node = str(node) if node.is_file() else which("node")
+    if node.lower().endswith((".cmd", ".bat", ".ps1")):  # a version-manager shim is a script too
+        raise OSError(f"node resolves to the script {node}; agent-bus starts only programs: put node.exe first on PATH")
+    return [node, js]
 
 
 def extra_path() -> list[str]:

@@ -102,9 +102,8 @@ class Bus:
 
     def __post_init__(self):
         self.root = Path(self.root)
-        new_root = not self.root.exists()
         self.root.mkdir(parents=True, exist_ok=True)
-        oslayer.private_dir(self.root, new=new_root)  # before any data goes in (Windows: the ACL)
+        oslayer.private_dir(self.root, top=True)  # before any data goes in (Windows: the ACL, once)
         if self.settings is None:
             self.settings = Settings.load(self.root)
         (self.root / "tasks").mkdir(exist_ok=True)

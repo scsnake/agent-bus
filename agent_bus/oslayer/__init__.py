@@ -9,7 +9,7 @@ so the tests run the Windows code on macOS and Linux with a fake kernel32 (tests
   parent_chain(pid, n)    [(pid, name), ...] from the parent of pid (default: this process) upward; names
                           without ".exe" on Windows, so "agy" and "claude" match on every system
   post_local(ep, data, t) write bytes to a local endpoint: a Unix socket path or a Windows named pipe
-  private_dir(path, new)  make a folder private to this user (POSIX: mode 700; Windows: ACL when new)
+  private_dir(path, top)  make a folder private to this user (POSIX: mode 700; Windows: ACL on the top folder)
   write_private(path, s)  write a new file that only this user can read
   replace(src, dst)       os.replace, with retries on Windows while another process has a file open
   command(name, which)    the argv prefix that starts a CLI without a shell or a batch file
@@ -46,8 +46,8 @@ def post_local(endpoint: str, data: bytes, timeout: float = 10) -> None:
     impl.post_local(endpoint, data, timeout)
 
 
-def private_dir(path, new: bool = False) -> None:
-    impl.private_dir(path, new)
+def private_dir(path, top: bool = False) -> None:
+    impl.private_dir(path, top)
 
 
 def write_private(path, text: str) -> None:

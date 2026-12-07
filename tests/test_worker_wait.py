@@ -363,3 +363,41 @@ def test_r2_missing_argument_is_named(bus):
     s = Server(bus, agent="codex")
     r = s.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bus_ack", "arguments": {"me": "codex:t1"}}})
     assert r["isError"] and "missing argument 'message_id'" in r["content"][0]["text"]
+
+
+def test_r2_other_key_error_is_not_an_argument(bus, monkeypatch):
+    from agent_bus.mcp_server import Server
+    s = Server(bus, agent="codex")
+
+    def broken(*a, **k):
+        return {}["peerToken"]  # an internal miss, not a tool argument
+    monkeypatch.setattr(s, "call", broken)
+    r = s.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bus_whoami", "arguments": {}}})
+    assert r["isError"] and "missing argument" not in r["content"][0]["text"]
+
+
+def _claude_registry(tmp_path, monkeypatch):
+    from agent_bus import deliver
+    sessions = tmp_path / "claude" / "sessions"
+    sessions.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setattr(deliver, "parent_chain", lambda *a, **k: [(4242, "python"), (4243, "claude")])
+    monkeypatch.setattr(deliver, "pid_alive", lambda pid: str(pid) == "4243")
+    monkeypatch.setattr(deliver, "proc_start", lambda pid: None)
+    return sessions / "4243.json"
+
+
+def test_r3_session_file_after_server_start(bus, tmp_path, monkeypatch):
+    from agent_bus.mcp_server import Server
+    entry = _claude_registry(tmp_path, monkeypatch)
+    s = Server(bus, agent="claude")
+    assert s.claude_pid is None
+    entry.write_text(json.dumps({"pid": 4243, "name": "late", "sessionId": "s1"}), encoding="utf-8")
+    assert s.call("bus_whoami", {})["address"] == "claude:late"
+
+
+def test_r3_session_file_gone_between_reads(tmp_path, monkeypatch):
+    from agent_bus import deliver
+    monkeypatch.setattr(deliver, "claude_session_pid", lambda: 4243)
+    monkeypatch.setattr(deliver, "claude_session_name", lambda pid: None)
+    assert deliver.detect_identity("claude") is None  # never "claude:None"
