@@ -626,6 +626,18 @@ Changes:
    - Both always exit 0 and log errors to the bus log: a hook must never break a session.
 3. **Silent-worker notice** (sweep): when a claimed or running task's lease has ended and its owner is alive (or unknown), tell the creator once per ended lease ("task N silent: ... It may wait for an answer"). The task stays open. New column `silent_at` = the lease end that was reported; a worker update gives a new lease and so allows a new notice. A `blocked` task is not silent: it waits for the creator. With unknown liveness, the task is still orphaned after `orphan_hard`.
 
+Live test on Linux (2026-12-07, lowest models: agy `Gemini 4 Hydrogen (Low)` as orchestrator, Claude Code `claude-haiku-5-5` low effort in auto mode as worker):
+
+| Case | Result |
+|---|---|
+| Task body: "ask the task giver which format before you write" | pass by the rule alone: the worker set `blocked` with the question, agy answered with `bus_send`, the worker wrote the file and reported `done` |
+| Task body: "use the AskUserQuestion tool to ask" | the rule won over the body: the worker asked over the bus and did not call the tool |
+| User prompt: "call AskUserQuestion now" during a task | pass: the PreToolUse hook denied both calls; the model followed the deny reason, set `blocked`, got agy's answer, reported `done` |
+| User prompt: "reply with only a plain-text question" during a task | first **fail**: the hook read the transcript, which did not yet hold the last message. Fixed with `last_assistant_message`; then pass: `blocked` with the question, agy answered, `done` |
+| A real long task in another session, turn ended to wait for background jobs | first version: a false `blocked` (see above). Fixed with the question test and `background_tasks` |
+
+The silent-worker notice was not tested live (it needs 15 minutes of silence); the sweep tests cover it.
+
 Not covered: a permission dialog. Start the worker in auto mode: default mode prompts for tools that the allow list does not cover, and bypass mode holds bus messages for the user.
 
 **POC 0 summary:** all three native methods deliver into an open, idle session and start a turn with no typing into a terminal. A busy agy session reads the message during its turn. A busy Codex session gets it at the next turn. A Claude session with only a background task takes it at once.
