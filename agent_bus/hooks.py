@@ -27,7 +27,9 @@ from .store import MAX_MESSAGE_CHARS, Bus, BusError
 ASK_TOOLS = ("AskUserQuestion",)
 UPDATE_TOOL_SUFFIX = "task_update"  # mcp__agent-bus__task_update; the CLI form is `bus ... task update N`
 QUESTION_TAIL = 400  # a question in the last 400 characters of the turn's text
-NOT_PROSE = re.compile(r"https?://\S+|`[^`\n]*`")  # a ? in a URL or in inline code is no question
+# A ? in a URL or in inline code is no question. The URL match stops before closing punctuation, so the
+# ? of "Should I use https://example.org?" stays.
+NOT_PROSE = re.compile(r"https?://\S+?(?=[?\uff1f.,!)\]]*(?:\s|$))|`[^`\n]*`")
 AUTO_PREFIX = "(auto: the worker's turn ended with no task update; its last message follows) "
 
 
@@ -135,8 +137,9 @@ def reported(tool: dict | None, task_id: int) -> bool:
             return int(args.get("task_id")) == int(task_id)
         except (TypeError, ValueError):
             return False
-    command = args.get("command", "") if name == "Bash" else ""
-    return f"task update {task_id}" in " ".join(str(command).split())
+    command = " ".join(str(args.get("command", "")).split()) if name == "Bash" else ""
+    # `bus [--as X] task update N ...` with exactly this N (not 10 for 1); bus may be a path.
+    return re.search(rf"(?:^|[\s/;&|])bus\b[^;&|]*\btask update {int(task_id)}(?![\w.])", command) is not None
 
 
 def stop(bus: Bus, data: dict, deliver=None) -> list[int]:
@@ -160,7 +163,7 @@ def stop(bus: Bus, data: dict, deliver=None) -> list[int]:
         room = MAX_MESSAGE_CHARS - len(AUTO_PREFIX) - 300  # 300: notice header and prefix
         note = AUTO_PREFIX + (text if len(text) <= room else text[:room] + " [... cut]")
         try:
-            update_task(bus, address, t["id"], "blocked", note, deliver=deliver)
+            update_task(bus, address, t["id"], "blocked", note, deliver=deliver, if_updated_at=t["updated_at"])
             blocked.append(t["id"])
         except BusError as e:  # changed meanwhile: the worker or the creator acted first
             bus.log("hook_stop_skip", task=t["id"], error=str(e)[:200])

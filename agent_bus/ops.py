@@ -116,10 +116,10 @@ def claim_task(bus: Bus, who: str, task_id: int) -> dict:
 
 
 def update_task(bus: Bus, who: str, task_id: int, state: str, note: str = "", report: str | None = None,
-                deliver=None) -> dict:
+                deliver=None, if_updated_at: float | None = None) -> dict:
     notice = None
     with bus.tx():  # the state change and the notice row commit together
-        t = bus.update_task(task_id, who, state, note, report)
+        t = bus.update_task(task_id, who, state, note, report, if_updated_at)
         if state in NOTIFY_STATES:
             if routable(t["creator"]):
                 tail = f" Report: {t['report_path']}" if t["report_path"] else ""

@@ -347,13 +347,20 @@ class Bus:
         self.log("task_claim", task=int(task_id), owner=who)
         return self.task(task_id)
 
-    def update_task(self, task_id: int, who: str, state: str, note: str = "", report: str | None = None) -> dict:
-        """Conditional on the state that was read; the update and its ack are one transaction."""
-        with self.tx():
-            return self._update_task(task_id, who, state, note, report)
+    def update_task(self, task_id: int, who: str, state: str, note: str = "", report: str | None = None,
+                    if_updated_at: float | None = None) -> dict:
+        """Conditional on the state that was read; the update and its ack are one transaction.
 
-    def _update_task(self, task_id: int, who: str, state: str, note: str = "", report: str | None = None) -> dict:
+        if_updated_at: change the task only if it was not updated since that time (a caller that acts on an
+        earlier read, such as the Stop hook)."""
+        with self.tx():
+            return self._update_task(task_id, who, state, note, report, if_updated_at)
+
+    def _update_task(self, task_id: int, who: str, state: str, note: str = "", report: str | None = None,
+                     if_updated_at: float | None = None) -> dict:
         t = self.task(task_id)
+        if if_updated_at is not None and t["updated_at"] != if_updated_at:
+            raise BusError(f"task {task_id} changed meanwhile (now {t['state']}): read it again")
         if t["owner"] != who:
             raise BusError(f"task {task_id} is owned by {t['owner']}, not {who}")
         allowed = WORKER_MOVES.get(t["state"], ())

@@ -220,6 +220,43 @@ def test_h6_stop_with_background_work_leaves_task(bus, outbox, session, tmp_path
     assert hooks.stop(bus, {**data, "background_tasks": []}, deliver=outbox) == [tid]
 
 
+def test_h7_stop_does_not_overwrite_a_newer_update(bus, outbox, session, tmp_path, monkeypatch, clock):
+    """A worker update between the hook's read and its write wins (review finding 1)."""
+    tid = claimed(bus, outbox, "running")
+    real = hooks.read_transcript
+
+    def read_and_update(path):
+        clock.advance(1)
+        ops.update_task(bus, WORKER, tid, "running", "build started in the background", deliver=outbox)
+        return real(path)
+
+    monkeypatch.setattr(hooks, "read_transcript", read_and_update)
+    assert hooks.stop(bus, {"session_id": session, "transcript_path": transcript(tmp_path, QUESTION)}, deliver=outbox) == []
+    t = bus.task(tid)
+    assert t["state"] == "running" and t["note"] == "build started in the background"
+
+
+def test_h7_cli_match_needs_bus_and_exact_id(bus, outbox, session, tmp_path):
+    """Review finding 2: `task update 10` is no report for task 1, and a non-bus command is none."""
+    def bash(cmd):
+        return {"name": "Bash", "input": {"command": cmd}}
+    assert hooks.reported(bash("bus task update 1 running"), 1)
+    assert hooks.reported(bash("~/.local/bin/bus --as claude:coder task  update 1 done --note x"), 1)
+    assert hooks.reported(bash("cd /x && bus task update 1 blocked"), 1)
+    assert not hooks.reported(bash("bus task update 10 running"), 1)
+    assert not hooks.reported(bash("bus task update 1.5 running"), 1)
+    assert not hooks.reported(bash("echo task update 1"), 1)
+    assert not hooks.reported(bash("busybox task update 1"), 1)
+
+
+def test_h7_question_after_url(bus):
+    """Review finding 3: the ? that ends a sentence after a URL is a question."""
+    assert hooks.asks("Should I use https://example.org?")
+    assert hooks.asks("Use https://example.org/a\uff1f")
+    assert hooks.asks("Is (https://example.org/x) right?")
+    assert not hooks.asks("See https://example.org/a?b=1 for the log.")
+
+
 def test_h2_stop_keeps_task_reported_by_cli(bus, outbox, session, tmp_path):
     tid = claimed(bus, outbox, "running")
     bash = assistant({"type": "tool_use", "name": "Bash",
