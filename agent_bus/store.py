@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import oslayer
+
 TASK_STATES = ("queued", "claimed", "running", "blocked", "done", "failed", "cancelled", "orphaned")
 FINAL_TASK_STATES = ("done", "failed", "cancelled", "orphaned")
 ACTIVE_TASK_STATES = ("claimed", "running", "blocked")
@@ -61,7 +63,7 @@ class Settings:
         f = Path(root) / "config.json"
         s = cls()
         if f.exists():
-            data = json.loads(f.read_text()).get("settings", {})
+            data = json.loads(f.read_text(encoding="utf-8")).get("settings", {})
             for k, v in data.items():
                 if not hasattr(s, k) or k.startswith("_"):
                     raise ValueError(f"{f}: unknown setting {k!r}")
@@ -100,12 +102,13 @@ class Bus:
 
     def __post_init__(self):
         self.root = Path(self.root)
+        new_root = not self.root.exists()
         self.root.mkdir(parents=True, exist_ok=True)
+        oslayer.private_dir(self.root, new=new_root)  # before any data goes in (Windows: the ACL)
         if self.settings is None:
             self.settings = Settings.load(self.root)
-        os.chmod(self.root, 0o700)
         (self.root / "tasks").mkdir(exist_ok=True)
-        os.chmod(self.root / "tasks", 0o700)  # a default ACL on a parent folder replaces the umask
+        oslayer.private_dir(self.root / "tasks")  # POSIX: a default ACL on a parent folder replaces the umask
         db = self.root / "bus.db"
         new = not db.exists()
         self.db = sqlite3.connect(db, timeout=BUSY_TIMEOUT, isolation_level=None)  # autocommit; explicit BEGIN when needed
@@ -182,13 +185,12 @@ class Bus:
         """Rule 6: tmp file with the PID in its name, then os.replace."""
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(tmp_name(path.name))
-        tmp.write_text(text)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        oslayer.write_private(tmp, text)
+        oslayer.replace(tmp, path)
 
     def log(self, event: str, **fields):
         rec = {"ts": round(self.now(), 3), "event": event, **fields}
-        with open(self.root / "bus.log", "a") as f:
+        with open(self.root / "bus.log", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     # ---------- messages ----------

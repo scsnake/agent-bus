@@ -1,0 +1,2 @@
+# One line end on every system: Windows checkouts keep LF (the fault check matches text with \n).
+* text=auto eol=lf

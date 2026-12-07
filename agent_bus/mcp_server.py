@@ -13,7 +13,7 @@ import sys
 import threading
 
 from . import ops
-from .deliver import check_platform, detect_identity, send, split_address
+from .deliver import check_platform, claude_session_name, claude_session_pid, detect_identity, send, split_address
 from .store import Bus, BusError
 from .sweep import maybe_sweep
 
@@ -61,6 +61,9 @@ class Server:
         self.deliver = deliver
         self.timer = timer
         self.stop = threading.Event()
+        # Claude: keep the session PID, and read its name again on each call (me): a /rename after the
+        # server started must not leave the session on its old address (live test on Windows, DESIGN.md 10).
+        self.claude_pid = claude_session_pid() if agent == "claude" else None
         self.detected = detect_identity(agent, self.bus)
 
     def start_timer(self) -> threading.Thread:
@@ -87,6 +90,11 @@ class Server:
         return t
 
     def me(self, args) -> str:
+        if self.claude_pid:
+            name = claude_session_name(self.claude_pid)
+            if name and f"claude:{name}" != self.detected:
+                self.bus.log("renamed", agent=self.agent, old=self.detected, new=f"claude:{name}")
+                self.detected = f"claude:{name}"
         if not self.detected and self.agent == "agy":
             # The agy token file can appear after the server starts (`bus agy-capture` runs later): try again.
             self.detected = detect_identity(self.agent, self.bus)
@@ -144,8 +152,10 @@ class Server:
                 return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, default=str)}],
                         "isError": False}
             except (BusError, KeyError, ValueError, TypeError) as e:
-                self.bus.log("tool_error", agent=self.agent, tool=name, error=str(e)[:300])
-                return {"content": [{"type": "text", "text": f"error: {e}"}], "isError": True}
+                # A KeyError is a missing argument: str(e) alone is only "'message_id'" (live test on Windows).
+                msg = f"missing argument {e}: see the tool's input schema" if isinstance(e, KeyError) else str(e)
+                self.bus.log("tool_error", agent=self.agent, tool=name, error=msg[:300])
+                return {"content": [{"type": "text", "text": f"error: {msg}"}], "isError": True}
             except sqlite3.Error as e:  # for example "database is locked": this call fails, the server stays
                 self.bus.log("tool_error", agent=self.agent, tool=name, error=f"sqlite: {e}"[:300])
                 return {"content": [{"type": "text", "text": f"error: bus database busy or failed ({e}); "

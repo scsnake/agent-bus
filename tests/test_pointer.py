@@ -4,10 +4,11 @@ Fake codex and agy commands write their real argv to a file, so these tests see 
 """
 import json
 import os
+import sys
 
 import pytest
 
-from agent_bus import deliver, ops
+from agent_bus import deliver, ops, oslayer
 from agent_bus.deliver import send
 from agent_bus.mcp_server import Server
 from agent_bus.store import Bus, Settings
@@ -17,15 +18,14 @@ SECRET = "SECRET-BODY-7f3a"
 
 @pytest.fixture
 def fake_clis(tmp_path, monkeypatch):
-    """codex and agy scripts that record their arguments, one per line."""
+    """codex and agy programs that record their arguments, one per line. A Python file, not a shell
+    script, so the same test runs on Windows; oslayer.command gives the argv prefix on every system."""
     log = tmp_path / "argv.txt"
-    bin_ = tmp_path / "bin"
-    bin_.mkdir()
-    for name in ("codex", "agy"):
-        f = bin_ / name
-        f.write_text(f'#!/bin/sh\nprintf "%s\\n" "{name}" "$@" >> "{log}"\n')
-        f.chmod(0o755)
-    monkeypatch.setattr(deliver, "which", lambda n: str(bin_ / n))
+    fake = tmp_path / "fake_cli.py"
+    fake.write_text("import sys\n"
+                    f"with open({str(log)!r}, 'a', encoding='utf-8') as f:\n"
+                    "    f.write(''.join(a + '\\n' for a in sys.argv[1:]))\n")
+    monkeypatch.setattr(oslayer, "command", lambda name, which: [sys.executable, str(fake), name])
     return log
 
 
@@ -85,11 +85,11 @@ def test_p3_claude_gets_full_text_in_pointer_mode(tmp_path, monkeypatch):
 def test_p3_retry_is_also_a_pointer(tmp_path, fake_clis, monkeypatch):
     """The sweep's retry goes through the same path: still no text in argv."""
     b = make_bus(tmp_path)
-    real = deliver.which
-    monkeypatch.setattr(deliver, "which", lambda n: "/nonexistent/codex")
+    real = oslayer.command
+    monkeypatch.setattr(oslayer, "command", lambda n, w: [str(tmp_path / "nonexistent" / n)])
     m = send(b, "claude:lead", "codex:t1", f"please do {SECRET}")
     assert m["state"] == "queued"
-    monkeypatch.setattr(deliver, "which", real)
+    monkeypatch.setattr(oslayer, "command", real)
     assert deliver.redeliver(b, b.message(m["id"]))["state"] == "delivered"
     assert SECRET not in fake_clis.read_text()
 

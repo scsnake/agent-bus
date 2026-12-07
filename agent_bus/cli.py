@@ -87,7 +87,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             out(b.inbox(a.who))
         elif a.cmd == "task":
             if a.tcmd == "create":
-                body = a.body_file.read_text() if a.body_file else a.body
+                body = a.body_file.read_text(encoding="utf-8") if a.body_file else a.body
                 out(ops.create_task(b, a.who, a.to, a.title, body, a.after, deliver=deliver))
             elif a.tcmd == "get":
                 out(ops.read_task(b, a.who, a.id))
@@ -96,7 +96,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             elif a.tcmd == "claim":
                 out(ops.claim_task(b, a.who, a.id))
             elif a.tcmd == "update":
-                report = a.report_file.read_text() if a.report_file else None
+                report = a.report_file.read_text(encoding="utf-8") if a.report_file else None
                 out(ops.update_task(b, a.who, a.id, a.state, a.note, report, deliver=deliver))
             elif a.tcmd == "cancel":
                 out(ops.cancel_task(b, a.who, a.id, a.note, deliver=deliver))

@@ -334,3 +334,32 @@ def test_h4_ended_session_has_no_address(bus, outbox, session, tmp_path):
     claimed(bus, outbox, "running")
     assert hooks.session_address("s-1") is None
     assert hooks.pretool(bus, {"session_id": "s-1", "tool_name": "AskUserQuestion"}) is None
+
+
+# ---------- r1: a Claude session renamed after its MCP server started (live test on Windows) ----------
+
+def test_r1_rename_after_start_is_seen(bus, tmp_path, monkeypatch):
+    from agent_bus import deliver
+    from agent_bus.mcp_server import Server
+    sessions = tmp_path / "claude" / "sessions"
+    sessions.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setattr(deliver, "parent_chain", lambda *a, **k: [(4242, "python"), (4243, "claude")])
+    monkeypatch.setattr(deliver, "pid_alive", lambda pid: str(pid) == "4243")
+    monkeypatch.setattr(deliver, "proc_start", lambda pid: None)
+    entry = sessions / "4243.json"
+    entry.write_text(json.dumps({"pid": 4243, "name": "documents-86", "sessionId": "s1"}), encoding="utf-8")
+    s = Server(bus, agent="claude")
+    assert s.call("bus_whoami", {})["address"] == "claude:documents-86"
+    entry.write_text(json.dumps({"pid": 4243, "name": "bus-worker", "sessionId": "s1"}), encoding="utf-8")  # /rename
+    assert s.call("bus_whoami", {})["address"] == "claude:bus-worker"
+    assert '"renamed"' in (bus.root / "bus.log").read_text(encoding="utf-8")
+    entry.unlink()  # the session file went away: keep the last known name
+    assert s.call("bus_whoami", {})["address"] == "claude:bus-worker"
+
+
+def test_r2_missing_argument_is_named(bus):
+    from agent_bus.mcp_server import Server
+    s = Server(bus, agent="codex")
+    r = s.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bus_ack", "arguments": {"me": "codex:t1"}}})
+    assert r["isError"] and "missing argument 'message_id'" in r["content"][0]["text"]

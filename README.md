@@ -6,7 +6,7 @@ A local task bus between AI coding agent sessions: **Claude Code**, **Codex CLI*
 
 One session gives a task to another session. The worker claims the task, does the work and reports the result. The bus wakes each session when it has something to do. You do not type into the other terminal.
 
-> **Status: early proof of concept (0.1.0).** Tested on macOS, with Claude Code 2.1.337, Codex CLI 0.174.0 and agy 1.5.25. On Linux (Ubuntu, kernel 6.8), the tests, the build, the systemd timer, and live sends to Claude Code and agy pass. `codex queue` is not tested on Linux yet. Windows is not supported: `bus` and `agent-bus-mcp` stop at once there (see [Requirements](#requirements)). The send methods use features that are new, hidden or internal in each CLI (see [Limits](#limits)). They can change in any CLI update.
+> **Status: early proof of concept (0.1.0).** Tested on macOS, with Claude Code 2.1.337, Codex CLI 0.174.0 and agy 1.5.25. On Linux (Ubuntu, kernel 6.8), the tests, the build, the systemd timer, and live sends to Claude Code and agy pass. `codex queue` is not tested on Linux yet. On Windows 10 (22H2), the tests and a live test with all three CLIs pass (DESIGN.md section 10). Windows 11 is not tested yet. The send methods use features that are new, hidden or internal in each CLI (see [Limits](#limits)). They can change in any CLI update.
 
 ## Quick start
 
@@ -65,7 +65,7 @@ The full design is in [DESIGN.md](DESIGN.md).
 ## Requirements
 
 - macOS (tested), or Linux (tested; `codex queue` sends not tested yet).
-- Not Windows. Version 0.1 stops at once on Windows. There, Python's `os.kill(pid, 0)` does not check a process: signal 0 is `CTRL_C_EVENT`, which would interrupt the target session. Windows support is planned.
+- Windows 10 or 11 (tested on Windows 10 22H2). agent-bus uses kernel32 calls there, never `os.kill(pid, 0)` (on Windows, signal 0 is `CTRL_C_EVENT`, which would interrupt the target session). Claude Code is reached through its named pipe, and Codex through `node` and its JS file, never through `codex.cmd`. `~/.agent-bus` gets an ACL for your user and SYSTEM only. Keep it on a local disk. To upgrade, close the sessions that use agent-bus first: Windows cannot replace `agent-bus-mcp.exe` while it runs.
 - Python 3.11 or later, and [uv](https://docs.astral.sh/uv/).
 - One or more of these CLIs, logged in:
   - Claude Code 2.1.224 or later (cross-session messaging).

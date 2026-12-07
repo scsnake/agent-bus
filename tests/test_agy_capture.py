@@ -16,7 +16,9 @@ ENV = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "secre
 AGY = [(4242, "zsh"), (4243, "agy"), (1, "launchd")]
 
 
-def test_cap1_writes_private_token_file(tmp_path):
+@pytest.mark.skipif(os.name == "nt", reason="file modes: Windows uses the folder ACL (test_windows.py)")
+def test_cap1_writes_private_token_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(deliver, "proc_start", lambda pid: None)  # no start time: no START line
     root = tmp_path / "bus"
     root.mkdir()
     r = agy_capture(root, env=ENV, chain=AGY)

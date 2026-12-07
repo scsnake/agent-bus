@@ -1,4 +1,4 @@
-"""Fault check for the review fixes (DESIGN.md 7.6, 7.7, 7.8) and the platform fixes (7.9).
+"""Fault check for the review fixes (DESIGN.md 7.6, 7.7, 7.8), the platform fixes (7.9) and the Windows layer (10).
 
 Sections 7.6–7.9. For each fix: put the old behavior back in the source, run the tests for that fix, then restore the file.
 Each row must report CAUGHT (its tests fail with the fault). Run from anywhere: uv run python tools/fault_check.py
@@ -56,25 +56,48 @@ F = [
  ("c4 old report kept", "agent_bus/store.py", "commit=lambda: self._drop_report(task_id, old_path)", "commit=None", "test_c4_new_report"),
  ("c5 rotate not tolerant", "agent_bus/sweep.py", "    except FileNotFoundError:\n        pass", "    except ZeroDivisionError:\n        pass", "test_c5_log"),
  ("c5 tmp cleanup not tolerant", "agent_bus/sweep.py", "        except FileNotFoundError:  # another sweep", "        except ZeroDivisionError:  # another sweep", "test_c5_tmp"),
- ("l1 tasks mode not set", "agent_bus/store.py", "        os.chmod(self.root / \"tasks\", 0o700)", "        pass", "test_l1_bus"),
+ ("l1 tasks mode not set", "agent_bus/store.py", "        oslayer.private_dir(self.root / \"tasks\")", "        pass", "test_l1_bus"),
  # Both lines: under a default ACL, the open mode 0o600 alone sets the ACL mask to --- (fchmod alone is an equivalent fault).
- ("l1 agy token mode not set", [("agent_bus/deliver.py", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)"),
-                                ("agent_bus/deliver.py", "        os.fchmod(fd, 0o600)  # before", "        pass  # before")], "test_l1_agy"),
+ ("l1 agy token mode not set", [("agent_bus/oslayer/posix.py", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)"),
+                                ("agent_bus/oslayer/posix.py", "        os.fchmod(fd, 0o600)  # before", "        pass  # before")], "test_l1_agy"),
  ("cap vars not checked", "agent_bus/deliver.py", "    if missing:\n        raise BusError(f\"{', '.join(missing)} not set", "    if False:\n        raise BusError(f\"{', '.join(missing)} not set", "test_cap2_missing"),
  ("cap conv not checked", "agent_bus/deliver.py", "    f = agy_token_file(root, conv)  # checks", "    f = Path(root) / \"agy\" / f\"{conv}.env\"  # checks", "test_cap2_bad"),
  ("cap any parent", "agent_bus/deliver.py", "    if agy_pid is None:\n        raise BusError(\"no agy parent", "    if False:\n        raise BusError(\"no agy parent", "test_cap2_no_agy"),
  ("cap token in result", "agent_bus/deliver.py", "    return {\"conversation\": conv, \"address\": f\"agy:{conv}\",", "    return {\"token\": env[\"ANTIGRAVITY_CSRF_TOKEN\"], \"conversation\": conv, \"address\": f\"agy:{conv}\",", "test_cap1_result or test_cap3_cli_prints"),
- ("cap file not private (open + fchmod)", [("agent_bus/deliver.py", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)"),
-                                           ("agent_bus/deliver.py", "        os.fchmod(fd, 0o600)  # before", "        pass  # before")], "test_cap1_writes"),
+ ("cap file not private (open + fchmod)", [("agent_bus/oslayer/posix.py", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)"),
+                                           ("agent_bus/oslayer/posix.py", "        os.fchmod(fd, 0o600)  # before", "        pass  # before")], "test_cap1_writes"),
  ("l4 timer PATH no fallback", "agent_bus/timer.py", "    found = (deliver.which(n) for n", "    found = (__import__('shutil').which(n) or n for n", "test_l4_"),
  ("l2 procStart not compared", "agent_bus/deliver.py", "    return want is None or now is None or str(want) == now", "    return True", "test_l2_stale"),
- ("l2 identity skips start check", "agent_bus/deliver.py", "name = e.get(\"name\") if entry_alive(e) else None", "name = e.get(\"name\")", "test_l2_identity"),
- ("l2 start field wrong", "agent_bus/deliver.py", ".split()[19]", ".split()[20]", "test_l2_proc_start"),
- ("l2 comm not skipped", "agent_bus/deliver.py", "stat[stat.rindex(\")\") + 2:]", "stat[stat.index(\")\") + 2:]", "test_l2_proc_start"),
- ("w1 pid_alive no guard", "agent_bus/deliver.py", "    if IS_WINDOWS:\n        raise BusError(UNSUPPORTED)", "    if False:\n        raise BusError(UNSUPPORTED)", "test_w1_"),
- ("w2 cli no guard", "agent_bus/cli.py", "    check_platform()\n    sys.exit(run())", "    sys.exit(run())", "test_w2_cli"),
- ("w2 mcp no guard", "agent_bus/mcp_server.py", "    check_platform()\n    Server(", "    Server(", "test_w2_mcp"),
- ("w2 check never exits", "agent_bus/deliver.py", "    if IS_WINDOWS:\n        raise SystemExit(UNSUPPORTED)", "    if False:\n        raise SystemExit(UNSUPPORTED)", "test_w2_"),
+ ("l2 identity skips start check", "agent_bus/deliver.py", "return e.get(\"name\") if isinstance(e, dict) and entry_alive(e) else None", "return e.get(\"name\") if isinstance(e, dict) else None", "test_l2_identity"),
+ ("l2 start field wrong", "agent_bus/oslayer/posix.py", ".split()[19]", ".split()[20]", "test_l2_proc_start"),
+ ("l2 comm not skipped", "agent_bus/oslayer/posix.py", "stat[stat.rindex(\")\") + 2:]", "stat[stat.index(\")\") + 2:]", "test_l2_proc_start"),
+ # Windows (DESIGN.md 10): the tests run agent_bus/oslayer/windows.py with a fake kernel32.
+ ("w2 cli no guard", "agent_bus/cli.py", "    check_platform()\n    sys.exit(run())", "    sys.exit(run())", "test_platform_check_exits"),
+ ("w2 mcp no guard", "agent_bus/mcp_server.py", "    check_platform()\n    Server(", "    Server(", "test_platform_check_exits"),
+ ("w2 check never exits", "agent_bus/deliver.py", "    if why:\n        raise SystemExit(why)", "    if False:\n        raise SystemExit(why)", "test_platform_check_exits"),
+ ("w2 stdio not utf-8", "agent_bus/deliver.py", "        raise SystemExit(why)\n    utf8_stdio()", "        raise SystemExit(why)", "test_platform_check_sets"),
+ ("w3 ended process alive", "agent_bus/oslayer/windows.py", "return k.WaitForSingleObject(h, 0) == WAIT_TIMEOUT", "return True", "test_win_pid_alive"),
+ ("w3 elevated not checked", "agent_bus/oslayer/windows.py", "and code.value == STILL_ACTIVE", "and False", "test_win_pid_alive_elevated"),
+ ("w3 other user alive", "agent_bus/oslayer/windows.py", "    if last_error() != ERROR_ACCESS_DENIED:\n        return False  # no such process\n", "    if last_error() == ERROR_ACCESS_DENIED:\n        return True\n", "test_win_pid_alive"),
+ ("w3 handle leak", "agent_bus/oslayer/windows.py", "        return str(t[0].value)\n    finally:\n        k.CloseHandle(h)", "        return str(t[0].value)\n    finally:\n        pass", "test_win_proc_start"),
+ ("w4 chain keeps .exe", "agent_bus/oslayer/windows.py", "return n[:-4] if n.endswith(\".exe\") else n", "return n", "test_win_parent_chain or test_win_identity"),
+ ("w4 chain no reuse check", "agent_bus/oslayer/windows.py", "if prev is not None and start is not None and start > prev:", "if False:", "test_win_parent_chain_stops"),
+ ("w5 pipe short write", "agent_bus/oslayer/windows.py", "            rest = rest[n.value:]", "            rest = b\"\"", "test_win_pipe_post"),
+ ("w5 pipe busy not tried", "agent_bus/oslayer/windows.py", "if err != ERROR_PIPE_BUSY or left <= 0:", "if True:", "test_win_pipe_busy"),
+ ("w5 claude not via layer", "agent_bus/deliver.py", "    oslayer.post_local(sock,", "    __import__(\"agent_bus.oslayer.posix\").oslayer.posix.post_local(sock,", "test_win_claude_send"),
+ ("w6 shim started", "agent_bus/oslayer/windows.py", "    if not path.lower().endswith((\".cmd\", \".bat\", \".ps1\")):", "    if True:", "test_win_command or test_win_codex_send"),
+ ("w6 codex not via layer", "agent_bus/deliver.py", "oslayer.command(\"codex\", which) + [\"queue\"", "[which(\"codex\")] + [\"queue\"", "test_win_codex_send"),
+ ("w7 no acl on new dir", "agent_bus/oslayer/windows.py", "    if not new:\n        return\n    sid = user_sid()", "    if True:\n        return\n    sid = user_sid()", "test_win_private_dir_sets"),
+ ("w7 acl on every start", "agent_bus/store.py", "oslayer.private_dir(self.root, new=new_root)", "oslayer.private_dir(self.root, new=True)", "test_win_bus_dir_acl"),
+ ("w7 icacls error ignored", "agent_bus/oslayer/windows.py", "    if r.returncode:\n        raise OSError(f\"icacls", "    if False:\n        raise OSError(f\"icacls", "test_win_private_dir_failure"),
+ ("w8 replace no retry", "agent_bus/oslayer/windows.py", "REPLACE_TRIES, REPLACE_WAIT = 40, 0.025", "REPLACE_TRIES, REPLACE_WAIT = 1, 0.025", "test_win_replace"),
+ ("w8 sweep delete in use", "agent_bus/sweep.py", "        path.unlink(missing_ok=True)\n    except PermissionError:", "        path.unlink(missing_ok=True)\n    except ZeroDivisionError:", "test_sweep_unlink_in_use"),
+ ("w8 rotate in use", "agent_bus/sweep.py", "    except PermissionError:  # Windows: a writer kept", "    except ZeroDivisionError:  # Windows: a writer kept", "test_sweep_rotate_in_use"),
+ ("w4 agy START ignored", "agent_bus/deliver.py", "return not want or now is None or want == now", "return True", "test_win_identity_and_agy_capture"),
+ ("w5 key exact path only", "agent_bus/deliver.py", "for p in dict.fromkeys((sock, sock.lower()))]", "for p in (sock,)]", "test_win_claude_send"),
+ ("r1 rename not seen", "agent_bus/mcp_server.py", "            if name and f\"claude:{name}\" != self.detected:", "            if False:", "test_r1_"),
+ ("r2 missing argument unnamed", "agent_bus/mcp_server.py", "msg = f\"missing argument {e}: see the tool's input schema\" if isinstance(e, KeyError) else str(e)", "msg = str(e)", "test_r2_"),
+ ("w9 device part allowed", "agent_bus/deliver.py", "    if DEVICE_SEP in head:", "    if False:", "test_address_device_part"),
  ("p1 pointer off", "agent_bus/deliver.py", "    if bus.settings.argv_text == \"pointer\":  # codex and agy", "    if False:  # codex and agy", "test_p1_pointer or test_p2_task or test_p3_retry"),
  ("p1 message id not passed", "agent_bus/deliver.py", "deliver_raw(bus, r, b, s, msg_id=m[\"id\"], task_id=m[\"task_id\"])", "deliver_raw(bus, r, b, s, msg_id=None, task_id=m[\"task_id\"])", "test_p1_pointer"),
  ("p1 pointer only read+ack", "agent_bus/deliver.py", "then do what it asks (a new task: follow its steps to the end) and bus_ack it.", "then bus_ack it.", "test_p1_pointer"),
@@ -130,25 +153,25 @@ for row in F:
     origs = {}
     for rel, old, new in edits:
         f = ROOT / rel
-        origs.setdefault(f, f.read_text())
+        origs.setdefault(f, f.read_bytes())  # bytes: the restore keeps the line ends
     try:
         for rel, old, new in edits:
             f = ROOT / rel
-            cur = f.read_text()
+            cur = f.read_bytes().decode("utf-8")
             assert cur.count(old) == 1, (name, "pattern not unique/found", old[:40])
-            f.write_text(cur.replace(old, new))
+            f.write_bytes(cur.replace(old, new).encode("utf-8"))
         # No .pyc: two faults of the same size in the same second would reuse the older bytecode.
         r = subprocess.run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", "-k", k], cwd=ROOT, env=ENV,
-                           capture_output=True, text=True, timeout=300)
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=300)
         last = r.stdout.strip().splitlines()[-1]
     finally:
         for f, text in origs.items():
-            f.write_text(text)
+            f.write_bytes(text)
     caught = "failed" in last or "error" in last
     bad += not caught
     print(f"{'CAUGHT' if caught else 'MISSED'}  {name:32s} {last}")
 for d in ROOT.rglob("__pycache__"):
     shutil.rmtree(d)
-r = subprocess.run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider"], cwd=ROOT, env=ENV, capture_output=True, text=True)
+r = subprocess.run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider"], cwd=ROOT, env=ENV, capture_output=True, encoding="utf-8", errors="replace")
 print("after restore:", r.stdout.strip().splitlines()[-1])
 sys.exit(1 if bad else 0)

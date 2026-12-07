@@ -42,7 +42,7 @@ def session_address(session_id: str | None) -> str | None:
         return None
     for path in glob.glob(str(claude_sessions_dir() / "*.json")):
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 e = json.load(f)
         except (OSError, ValueError):
             continue
@@ -89,7 +89,7 @@ def pretool(bus: Bus, data: dict, address: str | None = None) -> dict | None:
 def read_transcript(path: str | None) -> list[dict]:
     out = []
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
                     rec = json.loads(line)

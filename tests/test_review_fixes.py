@@ -272,7 +272,7 @@ def test_7_full_length_note_is_cut_not_lost(bus, outbox):
     r = ops.update_task(bus, W1, a, "done", "n" * MAX_MESSAGE_CHARS, report="r", deliver=outbox)
     assert r["notice"]["state"] == "delivered" and r["woken"] == [c]
     body = [b for to, b, _ in outbox.sent if to == ORCH][-1]
-    assert len(body) <= MAX_MESSAGE_CHARS and CUT_MARK in body and "/report-" in body
+    assert len(body) <= MAX_MESSAGE_CHARS and CUT_MARK in body and f"{os.sep}report-" in body
 
 
 def test_7_full_length_cancel_note_is_cut(bus, outbox):
@@ -870,6 +870,7 @@ def test_l1_agy_token_mode_under_default_acl(tmp_path):
     assert private_modes(root) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="launchd and systemd files are built on those systems")
 def test_l4_timer_path_without_tool_dir_on_path(tmp_path, monkeypatch):
     """The install shell lacks ~/.local/bin on PATH: the unit still gets the folder that delivery uses."""
     from agent_bus import deliver
@@ -930,6 +931,7 @@ def test_l2_identity_skips_stale_entry(tmp_path, monkeypatch):
     assert deliver.detect_identity("claude") == "claude:w1"
 
 
+@pytest.mark.skipif(not os.path.exists("/proc/uptime"), reason="Linux /proc only")
 def test_l2_proc_start_is_the_start_time(tmp_path):
     """Checked against the uptime, not against proc_start itself. The program name holds ') ' (comm parsing)."""
     import shutil

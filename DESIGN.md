@@ -806,7 +806,117 @@ File lifecycle (follows section 6):
   - How does a new device join a team safely (a join code, or a token copied by hand)?
   - Is the body always encrypted, or only for third-party relays?
 
-## 10. Sources
+## 10. Windows support (2026-12-07)
+
+Status: code done (W1–W14), unit tests and fault rows pass on macOS and on a Windows 10 host, and the live test passed (10.2a). Scope: one Windows 10 or 11 PC runs its own local bus, with the same architecture as macOS and Linux. Cross-device delivery (section 9) is a separate step; 10.6 lists the points kept open for it.
+
+### 10.1 Facts read on one Windows 10 host
+
+Read-only checks, 2026-12-07:
+
+| Item | Value |
+|---|---|
+| OS | Windows 10 Pro 22H2 (build 19045), Windows PowerShell 5.1 |
+| Claude Code | 2.1.337. `~/.claude/sessions/<pid>.json` has the same fields as on macOS and Linux. `messagingSocketPath` is `\\.\pipe\LOCAL\cc-msg-<hex>`. A `.key` file exists for each live session. `procStart` is a string |
+| Codex | 0.174.0, npm shims `codex.ps1` and `codex.cmd`. `codex queue` exists |
+| agy | 1.5.25, `agy.exe` in `AppData\Local\agy\bin`. `agy agentapi` exists |
+| Tools | uv 0.11.0, Python 3.14, Git for Windows with Git Bash. The `bash` on PATH is WSL bash, not Git Bash |
+| Home folder ACL | SYSTEM, Administrators and the user only. Other local accounts exist |
+| `procStart` | Equal to the process creation time as a FILETIME integer (`GetProcessTimes`, UTC). Checked on a live session |
+| Logon sessions | A desktop CLI runs in Windows session 1. An SSH login runs in session 0. A `\\.\pipe\LOCAL\` pipe may be reachable only from the session that made it (10.3 risk 1) |
+| Other users' processes | A normal user can open most processes of other users with `PROCESS_QUERY_LIMITED_INFORMATION` (checked with PID 4). So `pid_alive` cannot tell "ours" from "another user's": the start time check rules out a reused PID |
+
+### 10.2 What must change in agent-bus
+
+| # | Part | macOS / Linux now | Windows plan |
+|---|---|---|---|
+| W1 | `pid_alive` | `os.kill(pid, 0)` | ctypes: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` and `GetExitCodeProcess` = `STILL_ACTIVE`. "Access denied" means the process exists. Never call `os.kill` on Windows: signal 0 is `CTRL_C_EVENT` |
+| W2 | `proc_start` | `/proc/<pid>/stat` (Linux), none (macOS) | `GetProcessTimes` creation time as a FILETIME integer. Compare it with Claude's `procStart` string. Check the format on a live entry first |
+| W3 | `parent_chain` | `ps -o ppid=,comm=` | ctypes `CreateToolhelp32Snapshot`: parent PID and exe name. Match names without `.exe`, case-insensitive. Windows reuses PIDs: accept a parent only if it started before its child |
+| W4 | Claude send | `AF_UNIX` socket | Named pipe: `CreateFileW` and `WriteFile` (ctypes), with `WaitNamedPipeW` for a busy pipe and a time limit. Same NDJSON lines (auth, then user). Check that the protocol is the same |
+| W5 | Codex send | `codex queue ...` | Do not start `codex.cmd`: `cmd.exe` parses the arguments again, and Python cannot quote them safely for it. Find the native Codex binary in the npm package and start it directly. If none is found, use `node` with the package's JS entry (`bin/codex.js`; the package has no top-level `vendor` folder on the checked host). Use pointer mode only on Windows |
+| W6 | agy send and `bus agy-capture` | `agy agentapi send-message` | Same command with `agy.exe`. Check that the agy shell tool on Windows exports the `ANTIGRAVITY_*` variables. W3 finds the agy PID |
+| W7 | File modes | `chmod` 0700/0600, `fchmod` | `chmod` sets only the read-only flag on Windows. Rely on the home folder ACL. At first start, also set an explicit ACL on `~/.agent-bus` (owner and SYSTEM only, no inheritance), and check it in `bus doctor` |
+| W8 | Rename and rotate | `os.replace` | On Windows, `os.replace` fails while another process has the target open. Retry a few times on `PermissionError` (token file, report file, log rotation). Use `with open` for every read of a Claude session file, so the bus never holds Claude's file open |
+| W9 | Hooks | `'.../bus' hook pretool \|\| true` | Command `"<home>/.local/bin/bus.exe" hook pretool`, with no `\|\| true` (`bus hook` always exits 0, and no old bus exists on a new Windows install). Check which shell Claude Code uses for hook commands on Windows |
+| W10 | `check_platform` | Refuses Windows | Allow Windows when W1–W8 are in. Keep the test that `os.kill` is never called on Windows |
+| W11 | OS timer | launchd / systemd | Default runner A (timer thread in each MCP server) needs no change. `bus timer install` on Windows stays printed steps only |
+| W12 | Text encoding | Locale is UTF-8 | Windows Python uses the ANSI code page (for example cp950) for files and pipes. Every file read and write names UTF-8. Entry points set stdin, stdout and stderr to UTF-8 with `\n` line ends (MCP, hook JSON) |
+| W13 | agy token file | `PID=` only | Also `START=` (the agy process start time, when the system gives one). A token whose PID now names a newer process is not alive. Old files without `START` use the PID only |
+| W14 | Line ends | — | `.gitattributes`: `* text=auto eol=lf`. A Windows checkout keeps LF, so the fault check matches its anchors there too |
+
+Built (2026-12-07):
+
+- `agent_bus/oslayer/`: `__init__.py` (the functions), `posix.py` (macOS, Linux), `windows.py` (kernel32 through ctypes; `whoami` and `icacls` from System32 only). Both modules import on every system.
+- `tests/test_windows.py`: runs `windows.py` itself with a fake kernel32 (process table, snapshots, named pipes). The fixture fails a test if `os.kill` runs, or if a handle stays open.
+- `tools/fault_check.py`: rows w2–w9 for the Windows layer. The runner reads and writes UTF-8 bytes, so it runs on Windows too.
+
+Results:
+
+| Where | Tests | Fault rows |
+|---|---|---|
+| macOS | 209 passed, 5 skipped (Linux only) | 116 of 122 caught; 6 expected misses (their tests skip on macOS) |
+| Windows 10 22H2 (uv Python 3.12) | 203 passed, 9 skipped (POSIX file modes, launchd/systemd files, `/proc`); 204 after F1–F2 | 113 of 119 caught before F1–F3; 6 expected misses (POSIX-only rows) |
+
+Real kernel32 calls on the Windows host (read-only, over SSH): `pid_alive`, `proc_start` and `parent_chain` work; `proc_start` of a live Claude session equals its `procStart`; `claude_entry` finds the session by name; `oslayer.command("codex")` gives `node.exe` and `codex.js` (not `codex.cmd`).
+
+### 10.2a Live test on the Windows host (2026-12-07)
+
+Lowest models: Claude `claude-haiku-5-5` (effort low, auto mode), Codex `gpt-6-luna` (low), agy `Gemini 4 Hydrogen (Low)`. agent-bus ran from a local copy; then it was installed as a uv tool with `install-agent-bus.ps1`.
+
+| Test | Result |
+|---|---|
+| L1: `bus send` to a Claude session, from SSH (Windows session 0) to a desktop session (session 1) | Passed after fix F1. The `\\.\pipe\LOCAL\` pipe is reachable across logon sessions of the same user (10.3 risk 1 closed) |
+| L2: the same from inside the desktop session; ACL of `~/.agent-bus` | ACL: the user and SYSTEM only, no inherited entries. Send failed with F1 before the fix |
+| L3: Codex (`node codex.js queue`) and agy (`bus agy-capture`, `agentapi`), `argv_text` "full" for this test only | Both delivered; both agents replied. `agy-capture` found `agy.exe` through the parent chain and wrote `START` |
+| Install: `uv tool install`, Claude MCP entry, chezmoi templates (hooks, Codex and agy entries, rule) | Claude entry "Connected". Hooks in Git Bash exit 0 in 0.3–0.7 s |
+| L4: agy creates a task for `claude:bus-worker`; the task says to ask first | Passed after fix F2. The worker used the rule path: `task_update(blocked, "Which word should I pick: A alpha or B beta?")`. agy answered with `bus_send`; the worker finished `done`, note `beta`. Neither hook was needed |
+
+Fixes from the live test:
+
+- **F1. Claude `.key` file name.** On Windows, Claude Code names it from the SHA-256 of the lowercase pipe path. `claude_key_file` tries the exact path first, then the lowercase path.
+- **F2. A session renamed after its MCP server started.** The server kept the address from its start (`claude:documents-86`) and refused the worker's calls; a passed `me` did not help, because a detected address wins. Not Windows only. Now the server keeps the session PID and reads the name again on each call, and logs `renamed`.
+- **F3. A missing tool argument.** agy called `bus_ack` without `message_id`; the error was only `'message_id'`. Now: "missing argument 'message_id': see the tool's input schema".
+- **Installer.** Windows PowerShell 5.1 turned uv's progress text on stderr into a stopping error; the script now checks each exit code. A stopped `uv tool install` left a broken tool folder; `uv tool uninstall agent-bus` removes it.
+- **Templates.** chezmoi `joinPath` gives backslashes on Windows, which are escapes in JSON and TOML: the templates use `homeDir/...` with `/`.
+- **Upgrade on Windows.** `uv tool install --reinstall` cannot replace `agent-bus-mcp.exe` while a session runs it. Close the sessions that use agent-bus first.
+- **Tests.** The tests now never read the real Claude registry (autouse `CLAUDE_CONFIG_DIR`), and a platform test can no longer start a server on the real bus folder.
+
+### 10.3 Risks to test
+
+1. A `\\.\pipe\LOCAL\` pipe may be visible only in the logon session that made it. The MCP server runs inside the CLI, so it is in the same session. A `bus` command from SSH, or a scheduled task, may not reach the pipe. Test both.
+2. Python 3.13 and later have `os.fchmod` on Windows, but it sets only the read-only flag. Do not count on it.
+3. SQLite WAL works on a local NTFS disk. Never put `~/.agent-bus` on a network share or a synced folder.
+4. Other non-admin users likely cannot read another user's process arguments on Windows (unverified). Keep pointer mode anyway.
+5. The `.key` file read and the pipe post must work while Claude Code also has the files open.
+
+### 10.4 Tests
+
+1. Unit tests with fake ctypes calls for W1–W4, W8. They run on macOS and Linux too.
+2. New fault rows in `tools/fault_check.py` for the Windows code paths.
+3. A Windows CI job (part of the CI plan).
+4. A live test on the Windows host with the lowest models: Claude pipe post, Codex queue, agy capture and send, both hooks, then agy orchestrator to Claude worker with a question (as in 7.12).
+
+### 10.5 Installer (ai-skills side)
+
+- New `tools/install-agent-bus.ps1`, with the same steps as the `.sh`: back up the configs, `uv tool install`, register the Claude MCP entry, then `tools/chezmoi-apply.ps1`.
+- Templates: remove the `ne $os "windows"` gates. Test for `bus.exe` and `agent-bus-mcp.exe` on Windows.
+- Hooks take effect at once in running sessions. Rule files take effect only in new sessions.
+
+### 10.6 Extension points kept open
+
+For later systems and for cross-device delivery (section 9):
+
+| Point | Where | How to extend |
+|---|---|---|
+| A new operating system | `agent_bus/oslayer/` | Add one module with the same functions. Select it in `oslayer/__init__.py`. Add a fake-based test file as for Windows |
+| A new agent CLI | `deliver.py` today; one adapter per CLI is the target (rule 3 in 1.1) | Add the address kind, its target rule, send, liveness and identity. Moving each CLI to its own adapter file is open work |
+| A cross-device relay | `deliver_raw` is the only place where a message leaves the bus | A relay transport plugs in there. The board, the notices and the sweep do not change |
+| Addresses with a device | `split_address` | `<device>/<kind>:<target>` is reserved: `/` before the first `:` is refused now with "reserved for cross-device delivery". No local address uses that form |
+| Local endpoints | `oslayer.post_local` | Unix socket or named pipe today. A TCP endpoint for a hub (9.2) is a new transport, not a change here |
+| Data that must stay local | Section 9.1 | Tokens, `.key` files and the bus database never leave a device. Only envelopes move |
+
+## 11. Sources
 
 - Claude Code cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging
 - Claude Code agent teams: https://code.claude.com/docs/en/agent-teams

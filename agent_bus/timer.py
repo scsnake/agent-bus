@@ -147,13 +147,13 @@ def plan(action: str, home: Path | None = None, platform: str | None = None, uid
 def apply(p: dict, runner=None) -> list[dict]:
     """Do a plan. runner(cmd) -> (returncode, output) can be replaced in tests."""
     run = runner or (lambda cmd: (lambda r: (r.returncode, (r.stdout + r.stderr).strip()))(
-        subprocess.run(cmd, capture_output=True, text=True)))
+        subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")))
     results = []
     for path, text in p["write"].items():
         f = Path(path)
         f.parent.mkdir(parents=True, exist_ok=True)
         tmp = f.with_name(f".{f.name}.tmp{os.getpid()}")
-        tmp.write_text(text)
+        tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, f)
         results.append({"wrote": path})
     for cmd in p["commands"]:

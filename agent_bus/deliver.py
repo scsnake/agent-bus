@@ -13,15 +13,16 @@ import json
 import os
 import re
 import shutil
-import socket
 import sqlite3
 import subprocess
 from pathlib import Path
 
+from . import oslayer
+from .oslayer import parent_chain, pid_alive, proc_start  # module names: the tests replace them here
 from .store import DELIVERY_TIMEOUT, MAX_MESSAGE_CHARS, Bus, BusError
 
 HOME = Path.home()
-EXTRA_PATH = ["/opt/homebrew/bin", "/usr/local/bin", str(HOME / ".local" / "bin")]
+EXTRA_PATH = oslayer.extra_path()
 KINDS = ("claude", "codex", "agy")
 
 
@@ -33,38 +34,24 @@ def which(name: str) -> str:
     return shutil.which(name) or shutil.which(name, path=os.pathsep.join(EXTRA_PATH)) or name
 
 
-# Windows is not supported yet. There, os.kill(pid, 0) is not a liveness probe: signal 0 is CTRL_C_EVENT,
-# which interrupts the target's whole console process group. Stop before any code can reach it.
-IS_WINDOWS = os.name == "nt"
-UNSUPPORTED = "agent-bus 0.1 runs on macOS and Linux only; Windows is not supported yet"
-
-
 def check_platform() -> None:
-    """Exit at once on an unsupported system. Called first by every entry point."""
-    if IS_WINDOWS:
-        raise SystemExit(UNSUPPORTED)
+    """Exit at once on an unsupported system, and read and write UTF-8 on stdin and stdout.
+    Called first by every entry point."""
+    why = oslayer.supported()
+    if why:
+        raise SystemExit(why)
+    utf8_stdio()
 
 
-def pid_alive(pid) -> bool:
-    if IS_WINDOWS:
-        raise BusError(UNSUPPORTED)
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except (OSError, ValueError, TypeError):
-        return False
-
-
-def proc_start(pid) -> str | None:
-    """The process start time as Claude Code writes it in procStart, or None when it cannot be read.
-
-    Linux: field 22 of /proc/<pid>/stat (clock ticks after boot). Other systems: None (no check).
-    """
-    try:
-        stat = Path(f"/proc/{int(pid)}/stat").read_text()
-        return stat[stat.rindex(")") + 2:].split()[19]  # comm can hold spaces and ')': split after the last ')'
-    except (OSError, ValueError, TypeError, IndexError):
-        return None
+def utf8_stdio() -> None:
+    """MCP, hooks and JSON output are UTF-8 with "\n" line ends. Windows Python uses the ANSI code page
+    (for example cp950) for pipes, and "\r\n" for text output."""
+    import sys
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace", newline="\n" if stream is not sys.stdin else None)
+        except (AttributeError, ValueError, OSError):  # not a text stream (tests), or already read from
+            pass
 
 
 def entry_alive(e: dict) -> bool:
@@ -84,7 +71,14 @@ TARGET_RE = {
 }
 
 
+DEVICE_SEP = "/"  # reserved: <device>/<kind>:<target> for cross-device delivery (DESIGN.md 9, 10.6)
+
+
 def split_address(address: str) -> tuple[str, str]:
+    head = (address or "").partition(":")[0]
+    if DEVICE_SEP in head:
+        raise BusError(f"bad address {address!r}: addresses with a device part are reserved for cross-device "
+                       f"delivery, which this version does not have")
     kind, _, target = (address or "").partition(":")
     if kind not in KINDS or not TARGET_RE[kind].fullmatch(target or ""):
         raise BusError(f"bad address {address!r}: use claude:<name>, codex:<thread> or agy:<conversation>"
@@ -98,8 +92,11 @@ def claude_entry(name: str) -> dict | None:
     hits = []
     for path in glob.glob(str(claude_sessions_dir() / "*.json")):
         try:
-            e = json.load(open(path))
+            with open(path, encoding="utf-8") as f:  # with: Windows cannot replace a file that is open
+                e = json.load(f)
         except (OSError, ValueError):
+            continue
+        if not isinstance(e, dict):
             continue
         if e.get("name") == name and entry_alive(e) and e.get("messagingSocketPath"):
             hits.append(e)
@@ -108,27 +105,36 @@ def claude_entry(name: str) -> dict | None:
     return hits[0] if hits else None
 
 
+def claude_key_file(pid, sock: str) -> Path:
+    """<pid>.<sha256 of the endpoint>.key. Windows paths are case-insensitive: there, Claude Code hashes
+    the lowercase pipe path (checked with 2.1.337). The exact path is tried first."""
+    names = [f"{pid}.{hashlib.sha256(p.encode('utf-8')).hexdigest()}.key" for p in dict.fromkeys((sock, sock.lower()))]
+    for n in names:
+        if (claude_sessions_dir() / n).exists():
+            return claude_sessions_dir() / n
+    return claude_sessions_dir() / names[0]  # the error names the exact-path file
+
+
 def send_claude(name: str, text: str, sender: str) -> str:
     e = claude_entry(name)
     if e is None:
         raise BusError(f"no live Claude session named {name!r}")
     sock = e["messagingSocketPath"]
-    key = claude_sessions_dir() / f"{e['pid']}.{hashlib.sha256(sock.encode()).hexdigest()}.key"
-    token = json.load(open(key))["peerToken"]
+    key = claude_key_file(e["pid"], sock)
+    with open(key, encoding="utf-8") as f:
+        token = json.load(f)["peerToken"]
     lines = [{"type": "auth", "token": token},
              {"type": "user", "message": {"role": "user", "content": text}, "from": f"agent-bus:{sender}"}]
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(10)
-        s.connect(sock)
-        s.sendall("".join(json.dumps(x) + "\n" for x in lines).encode())
+    # A Unix socket on macOS and Linux, a named pipe on Windows (DESIGN.md 10.2 W4).
+    oslayer.post_local(sock, "".join(json.dumps(x) + "\n" for x in lines).encode("utf-8"), timeout=10)
     return f"posted to Claude session {name}"
 
 
 # ---------- Codex ----------
 
 def send_codex(thread: str, text: str, sender: str) -> str:
-    r = subprocess.run([which("codex"), "queue", "--thread", thread, "--message", text],
-                       capture_output=True, text=True, timeout=DELIVERY_TIMEOUT)
+    r = subprocess.run(oslayer.command("codex", which) + ["queue", "--thread", thread, "--message", text],
+                       capture_output=True, encoding="utf-8", errors="replace", timeout=DELIVERY_TIMEOUT)
     if r.returncode:
         raise BusError(f"codex queue failed ({r.returncode}): {(r.stderr or r.stdout).strip()[:300]}")
     return r.stdout.strip() or f"queued for Codex thread {thread}"
@@ -142,9 +148,18 @@ def agy_token_file(root: Path, conv: str) -> Path:
     return Path(root) / "agy" / f"{conv}.env"
 
 
+def token_alive(vals: dict) -> bool:
+    """The agy process of a token file still runs. START, when the file has it, rules out a reused PID
+    (Windows reuses PIDs soon; DESIGN.md 10.2 W1)."""
+    if not pid_alive(vals.get("PID")):
+        return False
+    want, now = vals.get("START"), proc_start(vals.get("PID"))
+    return not want or now is None or want == now
+
+
 def read_env_file(path: Path) -> dict:
     out = {}
-    for line in Path(path).read_text().splitlines():
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
         k, _, v = line.partition("=")
         out[k] = v
     return out
@@ -170,18 +185,15 @@ def agy_capture(root: Path, env=None, chain=None) -> dict:
     agy_pid = next((pid for pid, comm in chain if comm.endswith("agy")), None)
     if agy_pid is None:
         raise BusError("no agy parent process found: run `bus agy-capture` from the agy agent's shell tool")
+    root_new = not Path(root).exists()
     f.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(root, 0o700)
-    os.chmod(f.parent, 0o700)
+    oslayer.private_dir(root, new=root_new)
+    oslayer.private_dir(f.parent)
     tmp = f.parent / f".{conv}.env.tmp{os.getpid()}"
-    text = "".join(f"{k}={env[k]}\n" for k in AGY_VARS[:2]) + f"PID={agy_pid}\n"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.fchmod(fd, 0o600)  # before the token goes in: a default ACL on a parent folder replaces the mode
-        os.write(fd, text.encode())
-    finally:
-        os.close(fd)
-    os.replace(tmp, f)
+    start = proc_start(agy_pid)
+    text = "".join(f"{k}={env[k]}\n" for k in AGY_VARS[:2]) + f"PID={agy_pid}\n" + (f"START={start}\n" if start else "")
+    oslayer.write_private(tmp, text)
+    oslayer.replace(tmp, f)
     return {"conversation": conv, "address": f"agy:{conv}", "pid": agy_pid, "file": str(f)}
 
 
@@ -190,11 +202,12 @@ def send_agy(conv: str, text: str, sender: str, root: Path) -> str:
     if not f.exists():
         raise BusError(f"no token for agy conversation {conv}: the agy agent must run `bus agy-capture` once")
     vals = read_env_file(f)
-    if not pid_alive(vals.get("PID")):
+    if not token_alive(vals):
         raise BusError(f"agy conversation {conv}: its agy process ended")
     env = dict(os.environ, **{k: v for k, v in vals.items() if k.startswith("ANTIGRAVITY_")})
-    r = subprocess.run([which("agy"), "agentapi", "send-message", "--title", f"agent-bus from {sender}", conv, text],
-                       capture_output=True, text=True, timeout=DELIVERY_TIMEOUT, env=env)
+    r = subprocess.run(oslayer.command("agy", which) + ["agentapi", "send-message", "--title",
+                                                         f"agent-bus from {sender}", conv, text],
+                       capture_output=True, encoding="utf-8", errors="replace", timeout=DELIVERY_TIMEOUT, env=env)
     if r.returncode:
         raise BusError(f"agy agentapi failed ({r.returncode}): {(r.stderr or r.stdout).strip()[:300]}")
     return f"sent to agy conversation {conv}"
@@ -212,6 +225,8 @@ def pointer_text(sender: str, recipient: str, msg_id: str, task_id=None) -> str:
 
 
 def deliver_raw(bus: Bus, recipient: str, text: str, sender: str, msg_id: str | None = None, task_id=None) -> str:
+    """The one place where a message leaves the bus. Every address is local today. A cross-device relay
+    (DESIGN.md 9) plugs in here for addresses with a device part; the board and the other callers stay the same."""
     kind, target = split_address(recipient)
     if kind == "claude":
         return send_claude(target, text, sender)
@@ -235,7 +250,7 @@ def liveness(bus: Bus, address: str) -> bool | None:
     if kind == "agy":
         f = agy_token_file(bus.root, target)
         try:
-            return pid_alive(read_env_file(f).get("PID")) if f.exists() else None
+            return token_alive(read_env_file(f)) if f.exists() else None
         except OSError:
             return None
     return None
@@ -305,17 +320,23 @@ def redeliver(bus: Bus, m: dict, deliver=None) -> dict:
 
 # ---------- identity (G10) ----------
 
-def parent_chain(start_pid: int | None = None, limit: int = 20) -> list[tuple[int, str]]:
-    pid, out = start_pid or os.getppid(), []
-    while pid and pid > 1 and len(out) < limit:
-        r = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True)
-        line = r.stdout.strip()
-        if not line:
-            break
-        ppid, comm = line.split(None, 1)
-        out.append((pid, os.path.basename(comm)))
-        pid = int(ppid)
-    return out
+def claude_session_name(pid) -> str | None:
+    """The current name of the live Claude session with this PID, or None. Read again on each call:
+    a session can be renamed (/rename) after its MCP server started."""
+    f = claude_sessions_dir() / f"{pid}.json"
+    if not f.exists():
+        return None
+    try:
+        with open(f, encoding="utf-8") as fh:
+            e = json.load(fh)
+        return e.get("name") if isinstance(e, dict) and entry_alive(e) else None
+    except (OSError, ValueError):
+        return None
+
+
+def claude_session_pid() -> int | None:
+    """The PID of the Claude session that this process runs under, or None."""
+    return next((pid for pid, _ in parent_chain() if claude_session_name(pid)), None)
 
 
 def detect_identity(agent: str, bus: Bus | None = None) -> str | None:
@@ -324,18 +345,10 @@ def detect_identity(agent: str, bus: Bus | None = None) -> str | None:
     Claude: the registry entry of a parent claude process. agy: a token file whose PID is a parent agy
     process. Codex: None, because MCP servers run under the shared app-server (DESIGN.md 7.1 test 4).
     """
-    chain = parent_chain()
     if agent == "claude":
-        for pid, _ in chain:
-            f = claude_sessions_dir() / f"{pid}.json"
-            if f.exists():
-                try:
-                    e = json.load(open(f))
-                    name = e.get("name") if entry_alive(e) else None
-                except (OSError, ValueError):
-                    name = None
-                if name:
-                    return f"claude:{name}"
+        pid = claude_session_pid()
+        return f"claude:{claude_session_name(pid)}" if pid else None
+    chain = parent_chain()
     if agent == "agy" and bus is not None:
         pids = {str(p) for p, comm in chain if comm.endswith("agy")}
         for f in (bus.root / "agy").glob("*.env") if (bus.root / "agy").is_dir() else []:

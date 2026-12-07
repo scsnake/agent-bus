@@ -1,7 +1,10 @@
 """Sweep runners: the atomic claim, delivery retry, the MCP timer thread (option A), the OS timer (option B)."""
+import os
 import plistlib
 import threading
 import time
+
+import pytest
 
 from conftest import HOUR
 
@@ -123,6 +126,7 @@ def test_mcp_timer_off_by_default_in_tests(bus, outbox):
 
 # ---------- option B: the OS timer ----------
 
+@pytest.mark.skipif(os.name == "nt", reason="launchd and systemd files are built on those systems")
 def test_launchd_plan_install(tmp_path):
     p = timer.plan("install", home=tmp_path, platform="darwin", uid=501)
     (path, text), = p["write"].items()
@@ -144,6 +148,7 @@ def test_launchd_plan_uninstall_and_apply(tmp_path):
     assert not f.exists() and ran[-1] == ["launchctl", "bootout", "gui/501/io.github.agent-bus.sweep"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="launchd and systemd files are built on those systems")
 def test_systemd_plan(tmp_path):
     p = timer.plan("install", home=tmp_path, platform="linux")
     files = {k.rsplit("/", 1)[-1]: v for k, v in p["write"].items()}

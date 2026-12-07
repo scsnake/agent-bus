@@ -11,6 +11,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from . import oslayer
 from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, Bus
 
 TMP_MARK = ".tmp"
@@ -22,9 +23,19 @@ def _rotate(bus: Bus, path: Path, actions: list, dry_run: bool):
         if path.stat().st_size <= bus.settings.log_max_bytes:
             return
         if not dry_run:
-            os.replace(path, path.with_name(path.name + ".1"))
+            oslayer.replace(path, path.with_name(path.name + ".1"))
         actions.append(("rotate", path.name))
     except FileNotFoundError:
+        pass
+    except PermissionError:  # Windows: a writer kept the file open past the retries; the next sweep rotates it
+        bus.log("rotate_later", file=path.name)
+
+
+def _unlink(path: Path):
+    """Windows cannot delete a file that another process has open: the next sweep deletes it."""
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
         pass
 
 
@@ -38,7 +49,7 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
     Every change is conditional on the row as it was read (a worker can update a task while the sweep
     runs), and its notice row is stored in the same transaction. Deliveries come last.
     """
-    from .deliver import attempt, liveness as real_liveness, pid_alive, queue_message
+    from .deliver import attempt, liveness as real_liveness, queue_message, read_env_file, token_alive
     from .ops import deliver_events, routable, start_ready  # late import: they import store
 
     live = liveness or (lambda a: real_liveness(bus, a))
@@ -161,7 +172,7 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
                 continue
             db.execute("DELETE FROM messages WHERE task_id=?", (t["id"],))
             rec = {k: t[k] for k in t.keys() if k != "body"} | {"archived_at": now}
-            with open(bus.root / "archive.jsonl", "a") as f:
+            with open(bus.root / "archive.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         actions.append(("archive_task", t["id"]))
         shutil.rmtree(bus.task_dir(t["id"]), ignore_errors=True)
@@ -171,17 +182,17 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
     agy_dir = bus.root / "agy"
     for f in sorted(agy_dir.glob("*.env")) if agy_dir.is_dir() else []:
         try:
-            pid = dict(line.partition("=")[::2] for line in f.read_text().splitlines()).get("PID")
+            vals = read_env_file(f)
         except OSError:
             continue
-        if pid_alive(pid):
+        if token_alive(vals):
             continue
         if db.execute(f"SELECT 1 FROM tasks WHERE owner=? AND state IN {ACTIVE_TASK_STATES} LIMIT 1",
                       (f"agy:{f.stem}",)).fetchone():
             continue
         actions.append(("delete_token", f.name))
         if not dry_run:
-            f.unlink(missing_ok=True)
+            _unlink(f)
 
     # Rule 6: tmp files older than keep_tmp, anywhere under the bus dir.
     for f in bus.root.rglob(f"*{TMP_MARK}*"):
@@ -190,9 +201,9 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
                 continue
         except FileNotFoundError:  # another sweep (or its writer) removed it
             continue
-        actions.append(("delete_tmp", str(f.relative_to(bus.root))))
+        actions.append(("delete_tmp", f.relative_to(bus.root).as_posix()))
         if not dry_run:
-            f.unlink(missing_ok=True)
+            _unlink(f)
 
     # Rule 3: logs with a size limit, one old file kept.
     for name in ("bus.log", "archive.jsonl", "timer.log"):

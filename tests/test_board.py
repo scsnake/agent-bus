@@ -1,5 +1,6 @@
 """Task states, claims, notices, the MCP server and the CLI (no real delivery)."""
 import io
+import os
 import json
 
 import pytest
@@ -59,7 +60,7 @@ def test_done_blocked_failed_notify_creator(bus, outbox):
     assert len(outbox.sent) == 1  # running: no notice
     r = ops.update_task(bus, W1, tid, "done", "all green", report="long text", deliver=outbox)
     to, body, sender = outbox.sent[-1]
-    assert to == ORCH and sender == W1 and f"task {tid} done: all green" in body and "/report-" in body
+    assert to == ORCH and sender == W1 and f"task {tid} done: all green" in body and f"{os.sep}report-" in body
     assert r["notice"]["state"] == "delivered"
 
 
@@ -93,6 +94,7 @@ def test_bad_address_refused(bus, outbox):
         ops.create_task(bus, ORCH, "slack:x", "x", deliver=outbox)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="file modes: Windows uses the folder ACL (test_windows.py)")
 def test_files_are_private(bus):
     assert oct(bus.root.stat().st_mode & 0o777) == "0o700"
     assert oct((bus.root / "bus.db").stat().st_mode & 0o777) == "0o600"
