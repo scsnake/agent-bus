@@ -1,0 +1,247 @@
+"""The sweep: DESIGN.md section 6 (file lifecycle rules).
+
+Automatic sweep (`sweep`): deletes or ends only bus records past their end time.
+Manual cleanup (`gc`): anything else (report folders with no task); dry run unless apply=True (Rule 7).
+Neither touches files of other tools (Rule 8).
+"""
+import json
+import os
+import shutil
+import threading
+import uuid
+from pathlib import Path
+
+from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, Bus
+
+TMP_MARK = ".tmp"
+
+
+def _rotate(bus: Bus, path: Path, actions: list, dry_run: bool):
+    if path.exists() and path.stat().st_size > bus.settings.log_max_bytes:
+        actions.append(("rotate", path.name))
+        if not dry_run:
+            os.replace(path, path.with_name(path.name + ".1"))
+
+
+def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=None) -> list[tuple]:
+    """Run once. Returns the actions as (kind, id) tuples. Safe to run again: a second run finds nothing.
+
+    liveness(address) -> True / False / None (unknown). deliver(recipient, body, sender) for notices.
+    gate() -> False stops the deliveries (the caller lost the sweep lock). Use run_sweep or maybe_sweep,
+    which hold the lock; call sweep directly only in tests or with dry_run.
+
+    Every change is conditional on the row as it was read (a worker can update a task while the sweep
+    runs), and its notice row is stored in the same transaction. Deliveries come last.
+    """
+    from .deliver import attempt, liveness as real_liveness, pid_alive, queue_message
+    from .ops import deliver_events, routable, start_ready  # late import: they import store
+
+    live = liveness or (lambda a: real_liveness(bus, a))
+    now, s, db = bus.now(), bus.settings, bus.db
+    actions: list[tuple] = []
+    outbox: list[dict] = []  # queued notice rows, delivered after the changes
+
+    def alive_of(address):
+        try:
+            return live(address)
+        except Exception as e:  # one bad record must not stop the sweep
+            bus.log("liveness_error", owner=address, error=str(e)[:200])
+            return None
+
+    def notify(recipient, text, task_id):
+        if routable(recipient):
+            outbox.append(queue_message(bus, "bus", recipient, text, task_id=task_id, cut=True))
+
+    # Delivery retry: a queued message that is not past its end, tried again after retry_after.
+    retry = [dict(m) for m in db.execute(
+        "SELECT * FROM messages WHERE state='queued' AND expires_at >= ? AND attempts < ? AND updated_at < ?",
+        (now, s.max_attempts, now - s.retry_after))]
+    actions += [("retry", m["id"]) for m in retry]
+
+    # Rule 2, messages: an undelivered message past its end is bounced (the sender is told);
+    # a delivered one that nobody acked is expired.
+    for m in db.execute("SELECT * FROM messages WHERE state IN ('queued','delivered') AND expires_at < ?",
+                        (now,)).fetchall():
+        new = "bounced" if m["state"] == "queued" else "expired"
+        kind = "bounce" if new == "bounced" else "expire"
+        if dry_run:
+            actions.append((kind, m["id"]))
+            continue
+        with bus.tx():
+            cur = db.execute("UPDATE messages SET state=?, updated_at=? WHERE id=? AND state=?",
+                             (new, now, m["id"], m["state"]))
+            if cur.rowcount != 1:
+                continue  # acked or delivered meanwhile
+            actions.append((kind, m["id"]))
+            if new == "bounced" and m["sender"] != "bus" and not m["sender"].startswith("user:"):
+                notify(m["sender"], f"undeliverable to {m['recipient']}: {m['error'] or 'expired'}"
+                                    f" (message {m['id'][:8]})", m["task_id"])
+
+    # Rule 2, tasks: lease over and the owner gone; or lease far over when liveness is unknown.
+    # A worker that is known to be alive is never orphaned by time alone.
+    for t in db.execute(f"SELECT * FROM tasks WHERE state IN {ACTIVE_TASK_STATES} AND lease_until < ?",
+                        (now,)).fetchall():
+        alive = alive_of(t["owner"])
+        if not (alive is False or (alive is None and now - t["lease_until"] > s.orphan_hard)):
+            continue
+        if dry_run:
+            actions.append(("orphan", t["id"]))
+            continue
+        with bus.tx():
+            cur = db.execute("UPDATE tasks SET state='orphaned', ended_at=?, updated_at=?, lease_until=NULL"
+                             " WHERE id=? AND state=? AND lease_until=?", (now, now, t["id"], t["state"], t["lease_until"]))
+            if cur.rowcount != 1:
+                continue  # the worker reported or extended its lease meanwhile
+            actions.append(("orphan", t["id"]))
+            notify(t["creator"], f"task {t['id']} orphaned: lease over and worker {t['owner']} "
+                                 f"{'ended' if alive is False else 'silent'}", t["id"])
+
+    # Rule 2: a task that nobody claimed in keep_queued ends as cancelled.
+    for t in db.execute("SELECT * FROM tasks WHERE state='queued' AND created_at < ?", (now - s.keep_queued,)).fetchall():
+        if dry_run:
+            actions.append(("expire_task", t["id"]))
+            continue
+        with bus.tx():
+            cur = db.execute("UPDATE tasks SET state='cancelled', note='expired in queue', ended_at=?, updated_at=?"
+                             " WHERE id=? AND state='queued'", (now, now, t["id"]))
+            if cur.rowcount != 1:
+                continue  # claimed meanwhile
+            actions.append(("expire_task", t["id"]))
+            notify(t["creator"], f"task {t['id']} cancelled: nobody claimed it in "
+                                 f"{round(s.keep_queued / 86400, 1)} days", t["id"])
+
+    # Rule 3, keep times: delete old final messages.
+    for state, keep, col in (("acked", s.keep_acked, "acked_at"), ("expired", s.keep_expired, "updated_at"),
+                             ("bounced", s.keep_expired, "updated_at")):
+        for m in db.execute(f"SELECT id FROM messages WHERE state=? AND {col} < ?", (state, now - keep)).fetchall():
+            actions.append(("delete_message", m["id"]))
+            if not dry_run:
+                db.execute("DELETE FROM messages WHERE id=? AND state=?", (m["id"], state))
+
+    # Rule 3: final tasks -> one line to archive.jsonl, then delete the row, its messages and its folder.
+    # Not while a task that is not final lists it in `after`: its result is still needed.
+    for t in db.execute(f"SELECT * FROM tasks WHERE state IN {FINAL_TASK_STATES} AND ended_at < ?",
+                        (now - s.keep_final_tasks,)).fetchall():
+        def needed():
+            return db.execute(f"SELECT 1 FROM tasks d, json_each(d.after) j WHERE d.state NOT IN {FINAL_TASK_STATES}"
+                              " AND j.value = ? LIMIT 1", (t["id"],)).fetchone()
+        if dry_run:
+            if not needed():
+                actions.append(("archive_task", t["id"]))
+            continue
+        with bus.tx():  # the check and the delete together: task_create cannot add a dependent between them
+            if needed():
+                continue
+            cur = db.execute("DELETE FROM tasks WHERE id=? AND state=?", (t["id"], t["state"]))
+            if cur.rowcount != 1:
+                continue
+            db.execute("DELETE FROM messages WHERE task_id=?", (t["id"],))
+            rec = {k: t[k] for k in t.keys() if k != "body"} | {"archived_at": now}
+            with open(bus.root / "archive.jsonl", "a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        actions.append(("archive_task", t["id"]))
+        shutil.rmtree(bus.task_dir(t["id"]), ignore_errors=True)
+
+    # Rule 2: agy token files of agy processes that ended. Kept while that conversation owns an active
+    # task: the file is the proof that the worker ended, so the orphan step above can act at lease end.
+    agy_dir = bus.root / "agy"
+    for f in sorted(agy_dir.glob("*.env")) if agy_dir.is_dir() else []:
+        try:
+            pid = dict(line.partition("=")[::2] for line in f.read_text().splitlines()).get("PID")
+        except OSError:
+            continue
+        if pid_alive(pid):
+            continue
+        if db.execute(f"SELECT 1 FROM tasks WHERE owner=? AND state IN {ACTIVE_TASK_STATES} LIMIT 1",
+                      (f"agy:{f.stem}",)).fetchone():
+            continue
+        actions.append(("delete_token", f.name))
+        if not dry_run:
+            f.unlink(missing_ok=True)
+
+    # Rule 6: tmp files older than keep_tmp, anywhere under the bus dir.
+    for f in bus.root.rglob(f"*{TMP_MARK}*"):
+        if f.is_file() and f.name.startswith(".") and now - f.stat().st_mtime > s.keep_tmp:
+            actions.append(("delete_tmp", str(f.relative_to(bus.root))))
+            if not dry_run:
+                f.unlink(missing_ok=True)
+
+    # Rule 3: logs with a size limit, one old file kept.
+    for name in ("bus.log", "archive.jsonl", "timer.log"):
+        _rotate(bus, bus.root / name, actions, dry_run)
+
+    if not dry_run:
+        bus.meta_set("last_sweep", now)
+        # Starts of queued tasks: after the tasks this sweep ended, and any start that a crash lost.
+        events = start_ready(bus)
+        actions += [(kind, i) for kind, i, _ in events]
+        # Deliveries last, each one only while this sweep still holds the lock.
+        for m in retry:
+            if gate is not None and not gate():
+                bus.log("sweep_stopped", why="lock lost", at="retries")
+                break
+            attempt(bus, m, deliver)
+        for m in outbox:
+            if gate is not None and not gate():
+                bus.log("sweep_stopped", why="lock lost", at="notices")
+                break
+            attempt(bus, m, deliver)
+        deliver_events(bus, events, deliver, gate)
+        if actions:
+            bus.log("sweep", actions=len(actions))
+    return actions
+
+
+LOCK = "sweep"
+
+
+def claim_sweep(bus: Bus) -> bool:
+    """Atomic: of all processes that share bus.db, only one wins each sweep_every window.
+
+    One UPDATE checks and moves last_sweep. This only spaces the automatic sweeps; the sweep lock
+    (run_sweep) makes sure that two sweeps never run at the same time.
+    """
+    now = bus.now()
+    bus.db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('last_sweep', '0')")
+    cur = bus.db.execute("UPDATE meta SET value=? WHERE key='last_sweep' AND CAST(value AS REAL) <= ?",
+                         (str(now), now - bus.settings.sweep_every))
+    return cur.rowcount == 1
+
+
+def run_sweep(bus: Bus, dry_run: bool = False, **kw) -> list[tuple] | None:
+    """Sweep under the sweep lock. None when another process is sweeping now (nothing done).
+
+    The lock ends lock_ttl after its last renewal; it is renewed before each delivery, so a slow sweep
+    keeps it, and a sweep that lost it stops. Used by `bus sweep` (and so the OS timer) and maybe_sweep.
+    """
+    if dry_run:
+        return sweep(bus, dry_run=True, **kw)
+    owner = f"{os.getpid()}:{threading.get_ident()}:{uuid.uuid4().hex[:8]}"
+    if not bus.lock_acquire(LOCK, owner):
+        return None
+    try:
+        return sweep(bus, gate=lambda: bus.lock_renew(LOCK, owner), **kw)
+    finally:
+        bus.lock_release(LOCK, owner)
+
+
+def maybe_sweep(bus: Bus, **kw) -> list[tuple]:
+    """Automatic sweep, at most once per settings.sweep_every across all processes.
+
+    Called on CLI and MCP calls, and by the MCP server's timer thread (DESIGN.md 7.5, option A).
+    """
+    if not claim_sweep(bus):
+        return []
+    return run_sweep(bus, **kw) or []
+
+
+def gc(bus: Bus, apply: bool = False) -> list[tuple]:
+    """Manual cleanup of what the sweep leaves: report folders whose task row is gone. Dry run by default."""
+    actions = []
+    ids = {r["id"] for r in bus.db.execute("SELECT id FROM tasks")}
+    for d in sorted((bus.root / "tasks").iterdir()) if (bus.root / "tasks").is_dir() else []:
+        if d.is_dir() and (not d.name.isdigit() or int(d.name) not in ids):
+            actions.append(("delete_folder", f"tasks/{d.name}"))
+            if apply:
+                shutil.rmtree(d, ignore_errors=True)
+    return actions

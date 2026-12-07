@@ -1,0 +1,21 @@
+[project]
+name = "agent-bus"
+version = "0.1.0"
+description = "Local task bus between AI coding agent sessions (Claude Code, Codex CLI, Antigravity CLI)"
+requires-python = ">=3.11"
+dependencies = []
+license = "MIT"
+
+[project.scripts]
+bus = "agent_bus.cli:main"
+agent-bus-mcp = "agent_bus.mcp_server:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

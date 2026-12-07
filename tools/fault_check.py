@@ -1,0 +1,83 @@
+"""Fault check for the concurrency fixes (DESIGN.md 7.6 and 7.7).
+
+For each fix: put the old behavior back in the source, run the tests for that fix, then restore the file.
+Each row must report CAUGHT (its tests fail with the fault). Run from anywhere: uv run python tools/fault_check.py
+
+Bytecode writes are off: two faults of the same size in the same second would otherwise reuse an older .pyc.
+"""
+import shutil, subprocess, sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+NULL = '__import__("contextlib").nullcontext()'
+F = [
+ ("1 update conditional", "agent_bus/store.py", "        if cur.rowcount != 1:\n            if staged:", "        if False:\n            if staged:", "test_1_update_loses"),
+ ("1 cancel conditional", "agent_bus/store.py", "\" WHERE id=? AND state=?\", (note, now, now, int(task_id), t[\"state\"]))\n        if cur.rowcount != 1:", "\" WHERE id=? AND state=?\", (note, now, now, int(task_id), t[\"state\"]))\n        if False:", "test_1_cancel_loses"),
+ ("1 read not in tx (ops + store)", [("agent_bus/ops.py", "    with bus.tx():  # the state change and the notice row commit together", f"    with {NULL}:"),
+                                     ("agent_bus/store.py", "        with self.tx():\n            return self._update_task(", f"        with {NULL}:\n            return self._update_task(")], "test_1_ops_read_is_locked"),
+ ("2 orphan conditional", "agent_bus/sweep.py", "cur.rowcount != 1:\n                continue  # the worker", "False:\n                continue  # the worker", "test_2_orphan"),
+ ("2 queue expiry conditional", "agent_bus/sweep.py", "cur.rowcount != 1:\n                continue  # claimed meanwhile", "False:\n                continue  # claimed meanwhile", "test_2_queue_expiry"),
+ ("2 bounce conditional", "agent_bus/sweep.py", "cur.rowcount != 1:\n                continue  # acked or", "False:\n                continue  # acked or", "test_2_bounce"),
+ ("3 hard limit any liveness", "agent_bus/sweep.py", "(alive is None and now - t[\"lease_until\"] > s.orphan_hard)", "(now - t[\"lease_until\"] > s.orphan_hard)", "test_3_"),
+ ("4 no start recovery", "agent_bus/sweep.py", "        events = start_ready(bus)", "        events = []", "test_4_"),
+ ("5 read/ack not in tx", "agent_bus/ops.py", "    with bus.tx():\n        t = bus.task(task_id)", f"    with {NULL}:\n        t = bus.task(task_id)", "test_5_"),
+ ("6 wake not reserved", "agent_bus/store.py", "WHERE id=? AND state='queued' AND woken_at IS NULL", "WHERE id=? AND state='queued'", "test_6_"),
+ ("7 notice not cut", "agent_bus/deliver.py", "    if cut and len(head)", "    if False and len(head)", "test_7_full_length_cancel"),
+ ("7 ops note not cut", "agent_bus/ops.py", "                short = note if len(note) <= room else note[:room] + CUT_MARK", "                short = note", "test_7_full_length_note"),
+ ("7 title not limited", "agent_bus/store.py", "        if len(title.strip()) > MAX_TITLE_CHARS:", "        if False:", "test_7_long_title"),
+ ("8 retry not claimed", "agent_bus/store.py", "\" AND updated_at=?\", (self.now(), m[\"id\"], m[\"attempts\"], m[\"updated_at\"]))\n        return cur.rowcount == 1", "\" AND updated_at=?\", (self.now(), m[\"id\"], m[\"attempts\"], m[\"updated_at\"]))\n        return True", "test_8_"),
+ ("9 bus sweep skips lock", "agent_bus/cli.py", "acts = run_sweep(b, deliver=deliver, dry_run=a.dry_run)", "acts = __import__('agent_bus.sweep').sweep.sweep(b, deliver=deliver, dry_run=a.dry_run)", "test_9_"),
+ ("9 lock never busy", "agent_bus/store.py", "            if row is not None and row[\"until\"] >= now and row[\"owner\"] != owner:", "            if False:", "test_9_"),
+ ("10 lock not renewed", "agent_bus/store.py", "\"UPDATE locks SET until=? WHERE", "\"UPDATE locks SET until=until+0*? WHERE", "test_10_lock_renewed"),
+ ("10 no gate", "agent_bus/sweep.py", "return sweep(bus, gate=lambda: bus.lock_renew(LOCK, owner), **kw)", "return sweep(bus, gate=None, **kw)", "test_10_sweep_that_lost"),
+ ("11 token deleted early", "agent_bus/sweep.py", "\"SELECT 1 FROM tasks WHERE owner=? AND state IN", "\"SELECT 1 FROM tasks WHERE 0 AND owner=? AND state IN", "test_11_"),
+ ("12 archive no guard", "agent_bus/sweep.py", "\" AND j.value = ? LIMIT 1\"", "\" AND 0 AND j.value = ? LIMIT 1\"", "test_12_"),
+ ("13 migration no tx", "agent_bus/store.py", "        with self.tx():\n            cols = self._columns()", f"        with {NULL}:\n            cols = self._columns()", "test_13_"),
+ ("14 agy target unchecked", "agent_bus/deliver.py", "\"agy\": re.compile(r\"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\")", "\"agy\": re.compile(r\".+\")", "test_14_bad"),
+ ("14 liveness error stops sweep", "agent_bus/sweep.py", "except Exception as e:  # one bad record", "except ZeroDivisionError as e:  # one bad record", "test_14_liveness_error"),
+ ("15 timer env not passed", "agent_bus/timer.py", "PASS_ENV = (\"AGENT_BUS_DIR\", \"CLAUDE_CONFIG_DIR\", \"CODEX_HOME\")", "PASS_ENV = (\"AGENT_BUS_DIR\",)", "test_15_"),
+ ("16 timer only claims", "agent_bus/mcp_server.py", "maybe_sweep(bus, deliver=self.deliver)", "__import__('agent_bus.sweep').sweep.claim_sweep(bus)", "test_mcp_timer_sweeps"),
+ ("a1 attempt not counted at claim", "agent_bus/store.py", "attempts=attempts+1 WHERE id=? AND state='queued'", "attempts=attempts WHERE id=? AND state='queued'", "test_a1_"),
+ ("a2 claim+ack not in tx", "agent_bus/store.py", "        with self.tx():\n            return self._claim_task(", f"        with {NULL}:\n            return self._claim_task(", "test_a2_"),
+ ("a3 create check not in tx", "agent_bus/store.py", "        with self.tx():\n            return self._create_task(", f"        with {NULL}:\n            return self._create_task(", "test_a3_archive"),
+ ("a3 update+notice not in tx", "agent_bus/ops.py", "    with bus.tx():  # the state change and the notice row commit together", f"    with {NULL}:", "test_a3_update_and_notice"),
+ ("a4 retry_after not checked", "agent_bus/store.py", "            if getattr(self, k) <= DELIVERY_TIMEOUT:", "            if False:", "test_a4_"),
+ ("a4 retry_after default 60", "agent_bus/store.py", "    retry_after: float = 120", "    retry_after: float = 60", "test_a4_"),
+ ("a5 orphan ignores lease", "agent_bus/sweep.py", " AND lease_until=?\", (now, now, t[\"id\"], t[\"state\"], t[\"lease_until\"])", " AND ?=?\", (now, now, t[\"id\"], t[\"state\"], 1, 1)", "test_a5_"),
+ ("a6 list mine not in tx", "agent_bus/ops.py", "    with bus.tx():  # the read and the ack are one transaction (as in read_task)", f"    with {NULL}:", "test_a6_"),
+ ("a7 tmp name pid only", "agent_bus/store.py", "return f\".{name}.tmp{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}\"", "return f\".{name}.tmp{os.getpid()}\"", "test_a7_"),
+ ("a8 plain list takes lock", "agent_bus/ops.py", "        return bus.list_tasks(state)\n", "        with bus.tx():\n            return bus.list_tasks(state)\n", "test_a8_"),
+ ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),
+]
+import os
+ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+for d in ROOT.rglob("__pycache__"):
+    shutil.rmtree(d)
+bad = 0
+for row in F:
+    name, k = row[0], row[-1]
+    edits = row[1] if len(row) == 3 else [row[1:4]]
+    origs = {}
+    for rel, old, new in edits:
+        f = ROOT / rel
+        origs.setdefault(f, f.read_text())
+    try:
+        for rel, old, new in edits:
+            f = ROOT / rel
+            cur = f.read_text()
+            assert cur.count(old) == 1, (name, "pattern not unique/found", old[:40])
+            f.write_text(cur.replace(old, new))
+        # No .pyc: two faults of the same size in the same second would reuse the older bytecode.
+        r = subprocess.run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", "-k", k], cwd=ROOT, env=ENV,
+                           capture_output=True, text=True, timeout=300)
+        last = r.stdout.strip().splitlines()[-1]
+    finally:
+        for f, text in origs.items():
+            f.write_text(text)
+    caught = "failed" in last or "error" in last
+    bad += not caught
+    print(f"{'CAUGHT' if caught else 'MISSED'}  {name:32s} {last}")
+for d in ROOT.rglob("__pycache__"):
+    shutil.rmtree(d)
+r = subprocess.run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider"], cwd=ROOT, env=ENV, capture_output=True, text=True)
+print("after restore:", r.stdout.strip().splitlines()[-1])
+sys.exit(1 if bad else 0)

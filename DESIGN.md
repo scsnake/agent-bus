@@ -1,0 +1,723 @@
+# agent-bus: design
+
+Status: design only, no code. Written 2026-12-07.
+Tested with: Claude Code 2.1.337, Codex CLI 0.174.0, Antigravity CLI (`agy`) 1.5.25, on macOS.
+
+This repo is planned for public use. The design must not depend on one person's devices, network or terminal. See section 1.1.
+Personal deployment choices go in `LOCAL.md`, which git ignores.
+
+## 1. Goal
+
+Let any local agent session give jobs to any other local agent session, and get status reports back.
+The sessions can be Claude Code, Codex or agy, in any combination.
+
+Example: in a Claude session, the user says "split this refactor with codex session `api-x` and agy session `ui-y`".
+Claude creates two tasks. Each worker gets a message, does the job, and reports.
+Claude then plans the next step from the reports.
+
+This is orchestration, not chat:
+
+- The **task board** holds the truth: job, owner, state, result.
+- A **message** only wakes the receiver and points to a task.
+- Job state must survive context compaction, session restarts and crashes.
+
+Scope:
+
+- Phase 1: local sessions on one computer. The first build and tests use macOS.
+- Later: other computers (section 9).
+
+### 1.1 Rules for public use
+
+1. **Each environment part is a plug-in with more than one choice.** Keep every working choice in the design, and mark one as the default. Do not delete the other choices.
+
+   | Part | Choices (default first) |
+   |---|---|
+   | Delivery to a session (per agent) | Native method (Claude socket, `codex queue`, `agy agentapi`); app-server or API method; typing into a terminal (iTerm2, tmux); headless resume (`claude -p`, `codex exec`, `agy -p -r`) |
+   | Session state (working, idle, waiting) | The bus's own small hook; agent-hover state files when installed; native registries (Claude `~/.claude/sessions`, Codex app-server `thread/read`, `agy agentapi get-conversation-metadata`) |
+   | Terminal | None needed for native delivery; iTerm2 through agent-hover; tmux |
+   | Operating system | macOS; Linux; Windows (Claude uses a named pipe there; check each CLI) |
+   | Cross-device relay | Section 9.2: hub, peer to peer, sync folder, cloud API, git, vendor relays |
+   | Private network for a hub | Tailscale, WireGuard, ZeroTier, LAN only, or a tunnel with auth (for example Cloudflare Tunnel + Access) |
+   | Sync service for a shared folder | Any service that syncs a folder: Dropbox, Google Drive, OneDrive, iCloud Drive, Syncthing, an SMB or NFS share |
+
+2. **The core works with no optional tool.** agent-hover, iTerm2, tmux and a hub are optional. With none of them, the bus still works on one computer through native delivery and its own hook.
+3. **One adapter per agent CLI.** Each adapter has these functions: `discover`, `state`, `send`, `identity`, and `setup` (for example agy token capture). Then a new CLI (for example Gemini CLI, Cursor CLI, opencode or Copilot CLI) is one new file. See agent-intercom `docs/adding-an-agent.md` for a similar checklist.
+4. **No personal values in code or defaults.** Device names, host names, paths and services come from the config file. Data goes in `$AGENT_BUS_DIR` (default `~/.agent-bus`). Examples in docs use neutral names, for example `laptop` and `server`.
+5. **Undocumented interfaces are marked and checked.** Each adapter checks the CLI version and its features at start. If a method fails, it uses the next choice and logs why. `bus doctor` shows which method works for each agent.
+6. **Safe defaults for a stranger.**
+   - Delivery into a session is off until the user turns it on for that agent.
+   - Only listed senders are accepted.
+   - A message never approves a permission prompt.
+   - The docs warn about prompt injection, and never suggest permission-skip modes.
+7. **Clean install and uninstall.** Back up each changed config file, and dry run by default (section 6, Rule 9).
+8. **Credit and licenses.** Ideas from agent-intercom (MIT) and mcp_agent_mail are credited in the README. Copy their code only if the license allows it, and keep the notice.
+
+## 2. Native features of each CLI
+
+| | Claude Code | Codex CLI | agy |
+|---|---|---|---|
+| Message into a live session from outside | Yes. Post to the session socket; first line `{"type":"auth","token":...}` (documented) | Yes. `codex queue --thread <uuid\|name> --message <text>` (`--resume` wakes the thread) | **No** documented way |
+| Wake an idle session | Yes | Likely, with `--resume`. Not tested with an open terminal session | **No** |
+| Send to other CLIs | No. `SendMessage` reaches Claude sessions only | No | No. Messages reach its own subagents only |
+| Session registry | `~/.claude/sessions/<pid>.json` (`messagingSocketPath`, `name`, `status`, `peerProtocol`) + `.key` file. Internal format | Session names; `codex agents` | Conversation IDs (`agy conversations list`) |
+| Hooks | Yes | `hooks` feature = stable | `PreToolUse`, `PostToolUse` (`additional_context`), `Stop`, `UserPromptSubmit`, `SessionStart`; also `PreInvocation`, `PostInvocation` |
+| Headless or server mode | `claude -p` | `codex exec`, `codex app-server` | `agy -p -r <id>`, `agy acp` |
+| Message limits | Plain text, about 1,000,000 characters, 50-message queue, inbound policy accept / hold / refuse | Fire-and-forget, no acknowledgement | Not applicable |
+
+Notes:
+
+- The Claude facts come from the official docs (`code.claude.com/docs/en/cross-session-messaging`) and from the local registry.
+- The `codex queue` flags come from `codex queue --help` on this Mac.
+- Codex also has the feature flags `agent_message_board` and `agent_message_board_mcp`, marked "under development". Check them again before the build. A native board can replace part of this design.
+
+## 3. Architecture
+
+```
+        MCP tools bus_* and the `bus` CLI (the same in all 3 CLIs)
+                               │
+                     ┌─────────▼──────────┐
+                     │  bus.db (SQLite)   │  tasks, messages (one file, all processes)
+                     │  ~/.agent-bus/     │  sweep: retry, expire, orphan, delete
+                     │                    │  run by: MCP timer thread (default), calls, OS timer
+                     └──┬──────┬──────┬───┘
+        socket post     │      │      │  agent-tabs request "send"
+           ┌────────────┘      │      └──────────────┐
+           ▼                   ▼                     ▼
+     Claude session      codex queue             agy session
+                         --thread X --resume     (typed into its iTerm2 tab)
+
+  optional: agent-hover state files ──► session state for bus_list
+```
+
+### 3.1 Parts
+
+| Part | Job |
+|---|---|
+| `bus.db` | The one store (Rule 1). Shared by every MCP server and CLI process; no central process owns it |
+| MCP server `agent-bus` | Gives each agent the tools in 3.2. Registered in all three CLIs. Its timer thread runs the sweep (section 7.5, option A) |
+| Optional OS timer | `bus timer install`: runs `bus sweep` every minute with no open session (section 7.5, option B) |
+| `bus` CLI | The same functions for the user, scripts and hooks |
+| Send methods | One for each receiver kind (3.4) |
+| Hook addition | One call inside the existing agent-tabs hook. It extends task leases and finds turn ends |
+
+### 3.2 MCP tools
+
+| Tool | Does |
+|---|---|
+| `bus_list` | List the live sessions: name, agent, folder, state, quota left |
+| `bus_send(to, text)` | Send a short message (max about 4 KB) |
+| `bus_inbox` | Read the messages that are not acknowledged yet |
+| `bus_ack(id)` | Mark a message as read |
+| `task_create(to, title, body)` | Create a task for a worker and send a wake message |
+| `task_claim(id)` | Claim a task (atomic) |
+| `task_update(id, state, note, report_path)` | Report progress or the result |
+| `task_get(id)`, `task_list(filter)` | Read the board |
+
+### 3.3 Task states
+
+```
+queued → claimed → running → done
+                     │  ├──→ failed
+                     │  └──→ blocked (needs input, or quota) → running
+                     └──────→ orphaned (lease over and worker gone)
+any state → cancelled (by the creator)
+```
+
+### 3.4 Send methods
+
+| Receiver | Method | Notes |
+|---|---|---|
+| Claude | Post to `messagingSocketPath` with the token from the `.key` file | Claude delivers between tool calls, or starts a new turn when idle. The inbound policy can hold the message (gap G6) |
+| Codex | `codex queue --thread <id> --message <text> --resume` | Not tested with an open terminal session (gap G5) |
+| agy | Write a request to agent-tabs. The agent-tabs daemon types the text into the tab | Only when the tab state is `done` or `idle`. Never when `waiting` |
+
+During a turn, hooks can also show new messages: `PostToolUse` `additional_context` (agy, Claude), and the Codex equivalent if it exists.
+
+## 4. Reuse from agent-tabs
+
+agent-hover (github.com/scsnake/agent-hover; dev name agent-tabs) already reads all three CLIs. It is **optional**: macOS and iTerm2 only. Without it, the bus uses its own hook and the native registries (section 1.1).
+
+| Bridge need | agent-tabs part | How the bus uses it |
+|---|---|---|
+| One list of sessions | `~/.agent-tabs/state/<iTerm2-UUID>.json`: `agent`, `agent_session`, `cwd`, `state`, `detail`, `event`, `ts`, `iterm`. Written by hooks of all three CLIs | The source for `bus_list`. The bus adds only a name |
+| Safe time to wake | Hook event → working / waiting / done / idle / ended (`agent_tabs/states.py`, `map_event`) | Wake only `done` or `idle`. Typed text into a `waiting` tab can answer a permission prompt |
+| agy permission wait | Reads `~/.gemini/antigravity-cli/conversations/<id>.db` every 2 s (agy has no permission hook) | The same rule for agy. This is agy's internal format and may change |
+| agy wake | The daemon types into tabs with `async_send_text` (`agent_tabs/daemon.py`). It waits until the user stops typing for 3 s. It clears old input first (`reopen.CANCEL_LINE`) | Add a request action `send` |
+| Command channel | `~/.agent-tabs/requests/*.json`. The daemon reads each file and deletes it | The bus writes `send` requests here. Only the agent-tabs daemon holds the iTerm2 connection |
+| Codex hook routing | Newer Codex runs hooks in `codex app-server`, so `$ITERM_SESSION_ID` names the wrong tab. `codex_tab()` finds the tab by session ID or folder | The bus's Codex hooks have the same problem. Reuse the function |
+| Turn end and errors | `Stop` → done. Claude `StopFailure` → "usage limit" or account. agy `Stop.termination` → "error" or "max steps". Codex errors come from the end of its session file | Report "turn ended, no report", or set the task to `blocked: quota` |
+| Quota | `~/.agent-tabs/quota/`: 5h and 7d limits per agent, with no extra requests | The orchestrator gives jobs to workers with quota left |
+| Dead or restarted workers | `ended` state; `sessions.json` and reopen after a restart | Find orphaned tasks. Later, reopen the worker |
+| Subagents | Subagent counts per tab | A worker with running subagents is still busy |
+| Hook install | `agent_tabs/config_edit.py`: tagged entries, backups, clean uninstall | Add to the agent-tabs hook. Do not add a second hook |
+| Atomic writes | tmp file + `os.replace` everywhere | Use the same pattern |
+| Old state files | `prune_states`: delete files of closed tabs after 2 days; a live tab keeps its file | Use the same rule for session names |
+| Remote hosts | Read-only tmux scan over SSH | Later, for other machines |
+
+Split of work:
+
+1. `agent-bus` is a separate project: board, MCP server, send methods, sweep.
+2. It reads agent-tabs files and does not change them.
+3. agent-tabs gets two small changes: the `send` request action, and one bus call in its hook.
+4. Public agent-hover stays small. The `send` action is useful there alone.
+
+## 5. Gap list
+
+| # | Gap | Status | Next step |
+|---|---|---|---|
+| G1 | Wake an idle agy session | Likely solved by agent-tabs `send` | Test: type into an idle agy tab; check that a `waiting` tab is skipped |
+| G2 | Task board outside the model context | Open | Build `bus.db` and the tools in 3.2 |
+| G3 | Know when a job ends with no report | Mostly solved by agent-tabs states | The bus marks a claimed task when its worker's turn ends without `task_update` |
+| G4 | One list of names | Mostly solved by agent-tabs state files | Add names (default: tab name; `bus name <name>` to set) |
+| G5 | `codex queue` into an open Codex terminal session | Not tested | Test: queue to a busy session and to an idle one. If it fails, start workers with `codex --remote unix://` |
+| G6 | Claude inbound policy for bus messages | Not tested | Test: post to the socket from a script. Check accept / hold. Document the `crossSessionInbound` setting |
+| G7 | Quota | Mostly solved by agent-tabs quota files | Add quota to `bus_list`. Workers report `blocked: quota` |
+| G8 | Two workers edit the same files | Open | One git worktree per worker. Maybe advisory file reservations (as in mcp_agent_mail) |
+| G9 | Endless loops and cost | Open | Limits: delegation depth 2, retries per task 2, turns per task 20 (to tune) |
+| G10 | Sender identity of an MCP call | Partly solved (test 4) | Claude: `CLAUDE_CODE_SESSION_ID` in the server env. agy: parent `agy` PID → conversation. Codex: open, because the server runs under the shared app-server (see 7.1 test 4). The model never gives its own name |
+| G11 | Prompt injection through messages | Open | Messages are plain text with a header `[bus from <name>, task <id>]`. Each CLI keeps its own permission prompts. A message never approves anything |
+
+Before building, also check:
+
+- mcp_agent_mail (github.com/Dicklesworthstone/mcp_agent_mail): reuse its ideas for G2 and G8.
+
+### 5.1 Findings from agent-intercom (read 2026-12-07, v0.2.6, commit 80979b2)
+
+Source: `docs/live-push.md`, `agy-register.sh`, `pushd.js`. Their author says the Codex and agy routes use undocumented internals.
+
+| Receiver | agent-intercom method | Effect on this design |
+|---|---|---|
+| agy | Hidden subcommand `agy agentapi send-message <conversationId> <text>`. It exists in agy 1.5.25 here (not in `agy --help`). It needs `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`. agy puts these only into commands that its agent runs (`run_command`), not into hooks or MCP servers. So a `SessionStart` / `PreInvocation` hook returns `injectSteps` that ask the agent to run a register script once. The script writes the address, token and conversation ID to a 0600 file | A G1 method with no typing. Test it before the agent-tabs `send` action. Risks: an undocumented API, a token on disk, and the agent must run the register script. `--as-user` is "only available to sidecars", so a message arrives as an agent message |
+| agy (hooks) | Hook output `{"injectSteps":[{"systemMessage":{"systemMessage":...}}]}` | A way to show bus messages in an agy turn (mid-turn delivery) |
+| Codex | Not `codex queue`. It connects to the app-server daemon socket `/tmp/codex-daemon-<uid>/<hash>` (JSON-RPC over WebSocket). `thread/loaded/list` and `thread/read` find the thread. A busy thread gets `turn/steer`; an idle one gets `turn/start`. The turn shows live in the open TUI. Sessions started with `codex --no-daemon` cannot be reached | A second G5 method. `codex queue` is the supported CLI, so test it first |
+| Claude | Socket post. Line 1 `{"type":"auth","token":"<peerToken from the .key file>"}`, line 2 `{"type":"user","message":{"role":"user","content":"<text>"},"from":"agent-intercom:<sender>"}`. A session that bypasses permission prompts holds the message for approval by default. `crossSessionInbound: accept` delivers without asking | The G6 test uses this format |
+
+Lessons for the file lifecycle (section 6):
+
+- Good: it claims a message by renaming it to `<id>.json.pushing` before it pushes. After a crash, it moves leftover claims back to the inbox at start. Delivery is exactly once.
+- Good: it deletes registry entries of agy processes that ended.
+- Missing: it moves delivered messages to `read/` and never deletes them. Rules 2 and 3 fix this.
+
+## 6. File lifecycle rules
+
+Goal: no stale files, no files that pile up, and safe recovery after a crash.
+
+### Rule 1: one store, no temp file per message
+
+- All tasks, messages and session names are rows in `~/.agent-bus/bus.db` (SQLite, WAL mode).
+- Claim with one statement: `UPDATE tasks SET state='claimed', owner=? WHERE id=? AND state='queued'`.
+- Every other change is also conditional on the row as it was read (`WHERE id=? AND state=?`), and checks the row count. A change that lost a race is refused, never applied over the newer state (section 7.6).
+- A change and the message it causes commit in one write transaction (`BEGIN IMMEDIATE`). Delivery comes after the commit.
+- The only other files: the log, `archive.jsonl`, and report folders (Rule 4).
+- The folder `~/.agent-bus/` is mode 700.
+
+### Rule 2: each record has a final state and an end time
+
+| Record | States | End |
+|---|---|---|
+| Message | queued → delivered → acked; or expired, bounced | `expires_at`, default 1 h. Receiver session ended → bounced, and the sender gets "undeliverable" |
+| Task | see 3.3 | A claim has a lease, default 15 min. Hook events of the worker (`PostToolUse`, `Stop`) extend it. Lease over and worker `ended` → `orphaned`, and the creator gets a message |
+| Session name | live → gone | Follows the agent-tabs state. A reused tab has a new `agent_session`: check it, not only the tab UUID |
+
+### Rule 3: only the sweep deletes
+
+- The sweep runs once a minute: from the MCP servers' timer threads, from CLI and MCP calls, or from the optional OS timer (section 7.5). An atomic claim lets only one process sweep in each minute.
+- It also runs at the first call after a restart (crash recovery).
+- Agents and hooks never delete bus data.
+
+| What | Kept for |
+|---|---|
+| Acked messages | 7 days |
+| Expired and bounced messages | 1 day |
+| Done, failed, cancelled, orphaned tasks | 14 days. Copy one line to `archive.jsonl` first. Then delete the row and its report folder |
+| Session names of gone sessions | 2 days (as agent-tabs) |
+| `.tmp*` files | 1 h |
+| `bus.log`, `archive.jsonl` | 5 MB, then move to `.1` (one old file kept) |
+
+### Rule 4: large output stays out of messages and out of the repo
+
+- A message has at most about 4 KB.
+- A worker writes a larger report to `~/.agent-bus/tasks/<id>/report.md` and gives the path in `task_update`.
+- The sweep deletes the folder with its task.
+- Nothing goes into the git tree, so `git status` stays clean.
+
+### Rule 5: delivered is not read
+
+- "delivered": the bus typed or posted the message, or a hook showed it.
+- "acked": the agent called `bus_ack` or `task_update`.
+- Turn ended with no ack: send once more. Then bounce to the sender.
+
+### Rule 6: atomic writes
+
+- Write every file as a tmp file with the PID in its name, then `os.replace` (the agent-tabs pattern).
+- The sweep deletes `.tmp*` files older than 1 h.
+
+### Rule 7: show the backlog; manual cleanup is a dry run first
+
+- `bus status` shows counts by state and the oldest record of each state.
+- The automatic sweep deletes only bus records past their end time.
+- For other cleanup, `bus gc` does a dry run by default. Add `--apply` to delete.
+
+### Rule 8: leave other tools' stores alone
+
+- Codex keeps its own queue in `~/.codex/queue_1.sqlite`.
+- Claude keeps its registry in `~/.claude/sessions/`.
+- The bus reads these when it needs to. It never writes to them or deletes from them.
+
+### Rule 9: uninstall removes everything
+
+- `uninstall.sh` removes the bus hook call and the MCP entries in all three CLIs.
+- It backs up each file first, as agent-tabs does.
+- It removes `~/.agent-bus/` only with `--purge`.
+
+## 7. POC plan
+
+Before each test that types into tabs or wakes sessions, tell the user and wait for "go".
+
+1. **POC 0, send tests (no bus):**
+   1. agy: type into an idle agy tab through a test `send` request. Check that a `waiting` tab is skipped.
+   2. Codex: `codex queue --resume` to an open idle session and to a busy session.
+   3. Claude: post to a session socket from a script. Record accept or hold.
+   4. Read how agent-intercom pushes into agy.
+2. **POC 1, board:** `bus.db`, the MCP server, the `bus` CLI, the sweep with Rules 1–7, and unit tests for the sweep.
+3. **POC 2, end to end:** Claude sends 2 tasks to Codex and 1 to agy. It collects the reports and plans the next step.
+   Check: no leftover rows or files after the sweep, and correct `orphaned` handling when one worker tab is closed.
+4. **Later:** worktree per worker (G8), quota-based routing (G7), the team init command (section 8), cross-device agents (section 9).
+
+### 7.1 POC 0 results
+
+Scripts: `poc0/agy_capture.sh`, `poc0/agy_send.sh`.
+
+**Test 1, agy with `agentapi send-message` (2026-12-07, agy 1.5.25, Gemini 4 Hydrogen, session started with `--dangerously-skip-permissions`):**
+
+| Test | Result |
+|---|---|
+| Capture | The agy agent ran `agy_capture.sh` with `run_command`. The env file was written about 1 min after the prompt. Check for the file after the step, not at once |
+| 1a idle | Pass. Sent 11:11:07; the command returned in 1 s. agy started a turn by itself and replied `PONG-1A` |
+| 1b busy | Pass. Sent 11:17:20 while `sleep 40` ran (agy ran it as a background task). A model request at 11:17:32 likely read the message. agy did not stop its work. It replied `done`, then `PONG-1B` after the sleep |
+| Display | **The incoming message is not shown in the agy TUI.** Only the reply is shown. A person who watches the tab cannot see why a turn started |
+| Cleanup | `agy_send.sh --cleanup` deleted the token file |
+
+Effects on the design:
+
+- G1 is solved without typing into the terminal. The agent-tabs `send` action is now only a fallback.
+- Each bus message must carry a visible header, for example `[bus from <name>, task <id>]`, and the receiver should repeat it in its reply. The bus log and `bus status` must show every delivered message, because the agy screen does not.
+- Token capture needs one `run_command` by the agy agent per session. The agent-intercom hook (`injectSteps` on `SessionStart` / `PreInvocation`) can automate this step. The token file follows the Rule 2 lifecycle: delete it when the agy process ends.
+- Not tested yet: a session in a mode that asks for permission, and what happens after the agy process restarts with the old token.
+
+**Test 2, Codex with `codex queue` (2026-12-07, Codex CLI 0.174.0, plain `codex` on the app-server daemon):**
+
+| Test | Result |
+|---|---|
+| Find the thread | A new session has no session file and no agent-tabs record before its first turn. Its thread ID was only in `~/.codex/logs_2.sqlite`: a `thread/start` row from `codex-tui`, 3 s after the process started |
+| 2a idle, no `--resume` | Pass. `codex queue --thread <id> --message ...` returned at once. A `turn_input` started in the same second. The open TUI showed the message **as a user prompt** and replied `PONG-2A`. `--resume` was not needed for a loaded thread |
+| 2b busy | Pass. Sent 11:21:53 during `sleep 40`. The message waited in `~/.codex/queue_1.sqlite` `queued_items`; it did not steer the turn. A new turn started at 11:22:28, after the running turn ended. The row was deleted at 11:22:29 |
+| Cleanup | Codex deletes delivered rows itself (0 rows after delivery). Nothing piles up |
+
+Effects on the design:
+
+- G5 is solved: `codex queue` reaches an open TUI session. Use agent-intercom's `turn/steer` only if a message must change a running turn.
+- G4 for Codex: the bus needs the thread ID before the first turn. Options: read the `thread/start` row in `logs_2.sqlite` (internal format), call `thread/loaded/list` on the app-server, or require one prompt before a worker can get jobs.
+- Codex messages show in the TUI, so the visible header matters less here. Keep it for the same format in all three CLIs.
+- Not tested yet: `--resume` for a thread that is not loaded, and a closed session.
+
+**Test 3, Claude socket post (2026-12-07, Claude Code 2.1.337, session `claude --name poc0-claude`, normal permission mode, no `crossSessionInbound` setting):**
+
+Script: `poc0/claude_post.py` (finds the session by name in `~/.claude/sessions/`, reads the peer token, posts the auth line and a `user` line).
+
+| Test | Result |
+|---|---|
+| Find | `--find` matched one live session by exact name: status, socket path, `peerProtocol: 1` |
+| 3a idle | Pass. Posted 11:29:56. **Not held**: the default inbound policy accepted it. A turn started at once. The transcript marks it `origin: {"kind": "peer", "from": "agent-bus:poc0"}` and adds a note that another session sent it. Reply `PONG-3A` at 11:30:03. Registry status: idle → busy → idle |
+| 3b "busy" | Pass, but not the planned case. Claude's harness blocked a foreground `sleep 40`, so the sleep ran as a background task and the turn ended at 11:31:57 (registry status `shell`). The post at 11:31:58 started a new turn at once. Claude said it will wait. When the background task ended (11:32:35), it replied `done` + `PONG-3B` |
+| Display | The message shows in the session as a message from another session, with the `from` value |
+| Cleanup | Nothing to clean: the socket keeps no file, and the script prints no token |
+
+Effects on the design:
+
+- G6: in normal permission mode, script posts are accepted with no approval. The `from` field is visible to the receiver: the bus should set it to `agent-bus:<sender name>`.
+- The registry `status` field has at least `idle`, `busy` and `shell`. `shell` (background shell running, no active turn) counts as "can take a message".
+- Not tested yet: delivery between tool calls in one long turn (needs a long foreground tool call that the harness allows), and a session in a permission-skip mode (the docs say it holds messages for approval).
+
+**Test 4, return path through a bus MCP tool (2026-12-07):**
+
+Server: `poc0/bus_mcp.py`. Standard library only, stdio MCP, tools `bus_send` and `bus_whoami`. It sends with the three methods of tests 1–3: Claude socket, `codex queue`, `agy agentapi`. Installed at user scope with each CLI's own `mcp add` command after a backup of `~/.claude.json`, `~/.codex/config.toml` and `~/.gemini/config/mcp_config.json`. Fresh sessions were started, because each CLI loads MCP servers only at session start. The agy session ran in its default mode, not in a permission-skip mode.
+
+| Test | Path | Result |
+|---|---|---|
+| 4b | Codex → Claude | Pass. Codex found the tool (`mcp__agent_bus_poc__bus_send`) and called it. The call **waited for user approval** in the Codex TUI. After approval, the server posted at 11:40:58, and Claude showed `[bus from codex:?] PONG-4B` as a peer message |
+| 4a | agy → Claude | Pass. The call waited for approval in agy. After approval, it was delivered at 11:43:06: `[bus from agy:?] PONG-4A` |
+| 4c | agy → Codex | Pass. After approval, `codex queue` from inside the MCP server started a queued turn in Codex at 11:44:09. Codex replied "Received PONG-4C" |
+
+What the MCP server got from each CLI (env var names only; logged at server start):
+
+| CLI | Identity data in the MCP server | Parent process |
+|---|---|---|
+| Claude | `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_PROJECT_DIR` | The `claude` process of the session |
+| Codex | none | The shared `codex app-server` daemon, not the TUI. One server process can serve many threads |
+| agy | none (no `ANTIGRAVITY_*`) | The `agy` process of the session |
+
+Cleanup: `mcp remove` in all three CLIs. Codex and agy config files are byte-identical to the backups. `~/.claude.json` `mcpServers` equals the backup, and the name does not appear in the file. The agy token file was deleted. `mcp.log` keeps env var names only, no values.
+
+Effects on the design:
+
+- **The return path works from inside all three CLIs through an MCP tool.** The MCP server runs outside the agent's command sandbox, so it can read session tokens and post to sockets. Use MCP tools, not shell commands, as the main return path.
+- **Approval:** each CLI asks the user to approve an MCP tool call in its default mode. For an unattended team, the setup must add `bus_*` tools to each CLI's allow list (Claude `permissions.allow`, the Codex and agy equivalents). This is a user choice in setup, never a default (section 1.1, rule 6).
+- **G10 sender identity:** Claude solves it natively (`CLAUDE_CODE_SESSION_ID`). agy: walk up to the parent `agy` PID and map it to a conversation (for example through the session registry that agy hooks write). Codex: the parent is the shared daemon, so the server cannot tell the calling thread. Options: a `thread_id` argument checked against `thread/loaded/list`, or a per-thread token that the bus gives in the onboarding message. Until then a Codex sender shows as `codex:?`.
+- A running session keeps its MCP server process until the session ends, also after `mcp remove`. Uninstall must say this.
+
+### 7.2 POC 1 status (2026-12-07)
+
+Built: package `agent_bus/` (standard library only, Python 3.11+), run with uv.
+
+| File | Content |
+|---|---|
+| `agent_bus/store.py` | `bus.db` (SQLite, WAL, mode 0600 in a 0700 folder): tasks, messages, meta. Task states and allowed moves (3.3), atomic claim, size limits (4 KB message, 16 KB task body, 512 KB report), reports written to `tasks/<id>/report.md` (Rule 4), `status` (Rule 7) |
+| `agent_bus/deliver.py` | The three send methods from POC 0, liveness (Claude registry, agy token PID; Codex unknown), identity detection (G10), `send` = record + one delivery try + visible header `[bus from <sender>, task <id>]` |
+| `agent_bus/ops.py` | `task_create` (wakes the worker), `task_claim`, `task_update` (tells the creator on blocked, done, failed), `task_cancel` (tells the owner) |
+| `agent_bus/sweep.py` | `sweep` (Rules 2, 3, 6 and log size), `maybe_sweep` (at most once a minute), `gc` (dry run by default) |
+| `agent_bus/mcp_server.py` | stdio MCP server, extends `poc0/bus_mcp.py`: `bus_whoami`, `bus_send`, `bus_inbox`, `bus_ack`, `task_create`, `task_get`, `task_list`, `task_claim`, `task_update`, `task_cancel`. Optional `me` argument only when identity is not detected; it must start with the server's own agent kind |
+| `agent_bus/cli.py` | `bus status / send / inbox / task create|get|list|claim|update|cancel / sweep [--dry-run] / gc [--apply]` |
+| `scripts/agy_capture.sh` | Per-conversation agy token file `$AGENT_BUS_DIR/agy/<conversation>.env` with the agy PID |
+| `tests/` | 33 tests (`uv run pytest`): 19 for the sweep, 14 for the board, the MCP server and the CLI |
+
+Checks:
+
+- 33 of 33 tests pass.
+- Two deliberate faults in the sweep (dry run ignored; live owners orphaned) each made a test fail.
+- A smoke test of the real CLI and MCP server in a temp folder: a task for a missing session stays `queued` with the error; the MCP server detected its Claude session address by itself.
+
+Limits of POC 1 (to do in POC 2 or later):
+
+- No daemon. The sweep runs from CLI and MCP calls (`maybe_sweep`), so with no calls nothing is swept.
+- A failed delivery is not retried. The message stays `queued` until the sweep bounces it (1 h).
+- No `Stop` hook yet (G3), so a turn that ends with no report is found only by the lease.
+- Codex identity is self-declared through `me` (G10 stopgap).
+- Not installed in any CLI. POC 2 installs it (after a backup), as test 4 did.
+
+### 7.3 POC 2 end-to-end run (2026-12-07)
+
+Setup: agent-bus MCP installed at user scope in all three CLIs (backups first), entry point `.venv/bin/agent-bus-mcp --agent <kind>`. Scratch git repo with `calc.py` (`add`, `mul`). Sessions started with the user's usual wrappers: Claude in default permission mode (orchestrator `poc2-orch`), Codex with approvals and sandbox bypassed, agy with permission prompts skipped.
+
+Tasks from the orchestrator: T1 Codex: pytest tests for `add`, `mul`. T2 Codex (same session): add `div` with a `ValueError` on zero. T3 agy: `README.md`.
+
+| Time | Event |
+|---|---|
+| 11:57:55 | User pasted the orchestrator prompt; approved 3 `task_create` calls |
+| 11:58:02–03 | 3 tasks created, 3 wake messages delivered (2 by `codex queue`, 1 by `agy agentapi`) |
+| 11:58:14 / 11:58:15 | Codex claimed T1; agy claimed T3 |
+| 11:58:28 | agy: T3 done (report text saved as `tasks/3/report.md`) → report posted to the orchestrator |
+| 11:58:34 | Codex: T1 done → report posted |
+| 11:58:39 | Codex claimed T2 (its wake message waited in the Codex queue while T1 ran) |
+| 11:58:48 | Codex: T2 done → report posted |
+| 11:58:49–11:59:00 | Orchestrator: `task_list`, `git diff`, pytest (5 passed), summary and next step |
+
+Result: pass. About 65 s from prompt to summary, with no user action after the 3 approvals. The repo got exactly the 3 changes. `bus sweep --dry-run` and `bus gc` found nothing. `PRAGMA integrity_check` = ok.
+
+Findings:
+
+- **Identity:** both workers self-declared their address with `me`, using the address in the wake message. Codex: expected (G10). agy: a bug. The server detected identity only once, at start, before `agy_capture.sh` wrote the token file. Fixed: an agy server tries again on each call while unknown.
+- **Reports to the orchestrator stay `delivered`, never `acked`,** because the orchestrator read them but never called `bus_ack`. They will become `expired` after 1 h, which looks like a fault. Fix: when the creator calls `task_get`, or `task_list` with `mine`, ack its messages about those tasks (Rule 5).
+- **Task order matters:** the orchestrator saw that the README (T3) does not cover `div`, because T3 ran in parallel with T2. Add an optional `after: [task ids]` field to `task_create`. The bus wakes the worker only when those tasks are done. Also useful for the team command (section 8).
+- **Codex queue gives order for free:** two tasks to one Codex session ran one after the other.
+- Not tested yet: a worker tab closed while it has a claimed task (`orphaned`), and the uninstall.
+
+### 7.4 Fixes after POC 2, and the orphan test (2026-12-07)
+
+Fixes (48 tests pass; a fault check on the dependency rule was caught):
+
+- **Ack on read:** `task_get` by the creator, and `task_list` with `mine`, ack the creator's messages about those tasks.
+- **`after` dependencies:** `task_create(..., after=[ids])`. Each dependency must exist, so there can be no cycle. The worker is woken only when all dependencies are `done` (`woken_at` stops a second wake). A claim is refused while the task waits. When a dependency ends as failed, cancelled or orphaned, the creator gets "task N cannot start". The dependent task stays `queued`, and the creator decides.
+- **Rule 2 for queued tasks:** a task that nobody claims in 7 days (`keep_queued`) is cancelled, and the creator is told.
+- **Settings file:** `<bus dir>/config.json` `{"settings": {...}}` changes any setting; unknown keys are refused.
+- **Migration:** an older `bus.db` gets the `after` and `woken_at` columns when it opens.
+- **agy identity:** retried on each call while unknown (POC 2 bug).
+
+Orphan test: lease set to 60 s through `config.json`; all three sessions restarted with the user's wrappers.
+
+| Time | Event |
+|---|---|
+| 12:07:57 | The orchestrator's first MCP call ran the automatic sweep: it deleted the token file of the POC 2 agy session, whose process had ended. Then T4 was created for agy and woken |
+| 12:08:01 | T5 created for Codex with `after: [4]`. Not woken |
+| 12:08:09 / 12:08:19 | agy claimed T4, set it to `running`, and started `sleep 600` |
+| 12:08:40 | Check: T4 `running`, T5 `queued` and not woken, 0 bus messages in the Codex session |
+| ~12:09 | The user closed the agy tab (PID 93793 ended). Lease end 12:09:19 |
+| 12:11:20 | `bus sweep`: T4 → `orphaned`; agy token file deleted; notices "task 4 orphaned" and "task 5 cannot start: task 4 is orphaned" delivered to the orchestrator |
+| 12:11:21–27 | The orchestrator called `task_list(mine=true)` (which acked both notices) and reported the states, as told |
+
+Result: pass. Codex never got a message for T5.
+
+Findings:
+
+- **No sweep without calls.** T4 stayed `running` for 2 min after its lease ended, until a manual `bus sweep`. Fixed in section 7.5.
+- Liveness through the agy token PID works; the token file is deleted in the same sweep.
+- A creator that reuses a session name gets the old reports too (the new `poc2-orch` acked POC 2's reports). Names are addresses, so this is expected; a team ID (section 8) will separate runs.
+- T5 stays `queued`. It ends by Rule 2 after 7 days, or when the creator cancels it.
+
+### 7.5 Sweep runner (decided 2026-12-07: default A, optional B)
+
+Problem: a sweep that runs only on calls never runs while every session waits. Then an orchestrator never hears that its worker is gone.
+
+| Option | Status |
+|---|---|
+| **A. Timer thread in each MCP server (default)** | Built. Every `sweep_every` (60 s) while the session is open. Own SQLite connection per thread. Needs no install. Off with `AGENT_BUS_TIMER=0` |
+| **B. OS timer (optional)** | Built: `bus timer install|uninstall|status`, dry run unless `--apply`. macOS: launchd agent `io.github.agent-bus.sweep` (`StartInterval` 60, stderr to `timer.log`, which the sweep rotates). Linux: systemd user service + timer `agent-bus-sweep`. Other systems: printed cron and Windows Task Scheduler steps only. Not installed on the author's Mac |
+| C. Long-running `bus daemon` | Not built. Only for the cross-device hub (section 9), which runs all the time anyway |
+| D. Hooks (`SessionEnd`, `Stop`) | Not used as a runner: a killed tab skips its hooks |
+
+Also built with it:
+
+- **Atomic claim:** `claim_sweep` moves `last_sweep` in one `UPDATE ... WHERE value <= now - sweep_every`. Only one process sweeps in each window, so many open sessions send each notice once. Test: 8 threads with their own connections claim at the same moment, and exactly 1 wins.
+- **Delivery retry:** a `queued` message that is not past its end is tried again after `retry_after` (120 s since section 7.7; it was 60 s), at most `max_attempts` (5) times. Then it waits for its end time and bounces.
+- `bus sweep --quiet` for the OS timer.
+
+Tests: 61 pass. A fault check (the claim always wins) was caught by the race test.
+
+The Codex review (section 7.6) found that the window claim alone is not enough: an explicit `bus sweep` skipped it, and a slow sweep could outlive its window. A sweep lock was added for both.
+
+Running sessions keep their old MCP server process. The timer thread starts only in sessions opened after this change.
+
+### 7.6 Fixes after the Codex review (2026-12-07)
+
+Codex (`gpt-6.1-sol`, read-only, static review) reported 16 findings in `agent_bus/`: 6 P1, 9 P2 and 1 P3. All 16 were real and are fixed. Most were races between processes that the POC runs did not have, because they had no concurrent sessions.
+
+Patterns used for the fixes:
+
+- **Conditional change:** each `UPDATE` names the state (and owner or lease) that was checked, and checks the row count.
+- **Change + message in one transaction, then delivery:** a crash after the commit loses nothing. The sweep retries the queued message, and `start_ready` finds a start that was never handled.
+- **Reserve, then act:** `reserve_wake`, `reserve_stuck` and `claim_attempt` are single conditional statements. Only one process wins each.
+- **Sweep lock:** a row in table `locks` with an end time (`lock_ttl`, 120 s). The sweep renews the lock before each delivery, and stops when it lost the lock.
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | P1. A worker update and a cancel at the same time: the update could turn a cancelled task back to `done` | `update_task` and `cancel_task` are conditional on the state that was read. The report is staged as a tmp file and moved in place only on success. In `ops`, the read is inside the write transaction |
+| 2 | P1. The sweep could orphan a task that its worker had just finished, or expire one that was just claimed, or bounce a message that was just acked | Each sweep transition is conditional on the row it read (state, and the lease for orphans). The notice is stored only when the transition succeeds |
+| 3 | P1. A worker that is known to be alive was orphaned after `orphan_hard` | The hard limit applies only when liveness is unknown |
+| 4 | P1. A crash between a final update and the wake of its dependents lost the wake forever | Each sweep runs `start_ready`: queued tasks with no `woken_at` and no `stuck_at` are handled again. This also covers a crash right after `task_create` |
+| 5 | P1. Ack on read could ack a report that arrived after the read | `read_task` and `list_tasks(mine)` read and ack in one write transaction |
+| 6 | P2. Two dependencies that end at the same time could wake a dependent twice | `reserve_wake` (`UPDATE ... WHERE woken_at IS NULL`), with the wake message in the same transaction |
+| 7 | P2. A full-length note plus the header was over the message limit. The notice failed after the task had already changed | Generated notices are cut to fit (`[... cut]`). The report path is never cut. Titles: max 200 chars. Cancel notes: max 4096 chars |
+| 8 | P2. A retry could send a message that was acked in the meantime | `claim_attempt` checks the state, the attempt count and `updated_at` that were read |
+| 9 | P2. `bus sweep` (the OS timer) skipped the claim, so it could run at the same time as an MCP timer | `run_sweep` takes the sweep lock. When the lock is held, it prints "another sweep is running" and does nothing |
+| 10 | P2. A sweep longer than `sweep_every` let a second sweep start | The lock is renewed before each delivery. A sweep that lost the lock stops, and its messages stay queued for the next sweep |
+| 11 | P2. The agy token file was deleted before the lease ended, so the worker's end was forgotten, and the orphan came about 1 h late | A dead agy token is kept while its conversation owns an active task. It is deleted in the sweep that orphans the task |
+| 12 | P2. A done task could be archived while a queued task still listed it in `after`. The dependent then counted as broken | No archive while a task that is not final lists the task in `after` (`json_each`) |
+| 13 | P2. Two processes that open an old database at the same moment could both run `ALTER TABLE` | The column check is done again inside a write transaction, before the `ALTER` |
+| 14 | P2. `agy:../bad` was accepted. Later, its liveness check raised an error and stopped every sweep | Target rules for each agent kind (agy: ASCII letters, digits, `_` and `-`; Claude and Codex: Unicode letters, digits, space and `_ . @ + -`; no leading `-` or `.`). The same rules apply to a self-declared `me`. A liveness error makes the liveness of that one task unknown |
+| 15 | P2. The OS timer did not pass `CLAUDE_CONFIG_DIR` or `CODEX_HOME` | They pass through when they are set (`timer.PASS_ENV`) |
+| 16 | P3. The timer test checked only `last_sweep` | It now checks that an expired message really bounces |
+
+Tests: 104 pass (`tests/test_review_fixes.py`: 43 new). The race tests use two `Bus` connections on one `bus.db`. A hook forces the bad order at a fixed point (between the read and the write), so the result does not depend on timing. Two tests use threads: the read/ack lock (5) and the migration (13).
+
+Fault checks: 26 faults, one or more for each fix, plus the old claim fault. Each fault puts the old behavior back, and its test must fail. All 26 were caught. The fault script runs with `PYTHONDONTWRITEBYTECODE=1`. Without that flag, two faults of the same size written in the same second reused the older `.pyc`, and 3 checks looked missed when they were not.
+
+Notes:
+
+- A test database in rollback-journal mode failed 1 time in 30 with "database is locked", when 8 connections changed it to WAL at the same moment. Every `bus.db` since POC 1 is WAL from its first open, so the test now makes its old database WAL too. A database from another tool, in rollback mode, could still show this once at its first open.
+- `ops.update_task` holds the write lock while it writes the report file (up to 512 KB). Other writers wait. This is acceptable at this size.
+- Not reviewed again by Codex yet. agy reviewed the fixes: section 7.7.
+
+### 7.7 Second review by agy (2026-12-07)
+
+agy (`Gemini 4 Neon (Medium)`, sandbox, no tools) reviewed `store`, `deliver`, `ops`, `sweep` and `tests/test_review_fixes.py`, with section 7.6 as the goal. It reported 2 critical, 4 warning and 3 suggestion items, 16 points in all. 13 were fixed. 3 were not changed, with the reasons below.
+
+Fixed:
+
+| Finding | Fix |
+|---|---|
+| Critical. `claim_attempt` checked `updated_at`, but did not always change it. With the same clock value twice, two processes could claim one attempt | The claim now counts the attempt (`attempts=attempts+1`), so the row always changes. `mark_delivered` and `mark_failed_attempt` no longer count |
+| Critical. `claim_task` committed the claim and its ack separately. A cancel between them queued a notice that the ack then marked read, so the worker never got the cancel | `claim_task` and `update_task` run inside `tx()` in the store too, not only in `ops` |
+| Warning. The archive's dependent check and `create_task`'s dependency check were outside a transaction. A dependency could be archived between check and insert | Both are inside `tx()` |
+| Warning. `retry_after` (60 s) was equal to the delivery timeout (60 s), so a slow `send()` could be retried while still in flight | `retry_after` = 120 s. `DELIVERY_TIMEOUT` is one constant. `Settings.check` refuses a `retry_after` or `lock_ttl` that is not more than it |
+| Warning. "sweep_stopped" was logged at only one of three stop points | Logged at all three, with the step name |
+| Warning, tests. No test for a lease extension during the orphan step, none for the `list_tasks(mine)` ack race, and the migration fault failed with an `IndexError` | Tests `a5`, `a6`, and a migration hook on the read just before the `ALTER` |
+| Suggestion. Staged report names had only the PID, so threads could collide | `tmp_name()`: PID, thread ID and a random part. Also used by `write_atomic` |
+| Suggestion. `list_tasks` without `mine` took the write lock | Only `mine=true` (which acks) takes it |
+| Suggestion. `tx()` rolled back when SQLite already had, which could hide the first error. `lock_acquire` read the time before its wait | Both fixed |
+
+Not changed:
+
+- **No lock check before the sweep's changes.** Every sweep change is conditional (section 7.6). Two sweeps that change data at the same time cannot both apply one change. The lock protects deliveries, which cannot be undone.
+- **`maybe_sweep` skips a window when another process holds the lock.** That other sweep covers the window. A lock left by a crashed process ends within `lock_ttl` (120 s).
+- **The report file is moved in place before the `ops` transaction commits.** A rollback after the move needs a database error while the notice is stored. The row then keeps its old `report_path`. Accepted.
+
+A test also checks the reason that `ops.update_task` holds one transaction: when storing the notice fails, the task update rolls back (`test_a3_update_and_notice_commit_together`).
+
+Tests: 113 pass (10 runs, no flaky test). The fault check is now `tools/fault_check.py`: 36 faults, all caught. 10 of them are new for this section. The old fault "ops read not in tx" now removes both the `ops` and the store transaction, because either one alone closes that race.
+
+**POC 0 summary:** all three native methods deliver into an open, idle session and start a turn with no typing into a terminal. A busy agy session reads the message during its turn. A busy Codex session gets it at the next turn. A Claude session with only a background task takes it at once.
+
+## 8. Later: team init command
+
+Status: requested 2026-12-07, do after POC 2. Not part of POC 0–2.
+
+Goal: from any agent session (Claude, Codex or agy), the user starts a team. The user picks the other agents and, if wanted, the architecture.
+
+### 8.1 Entry points
+
+The same command in all three CLIs, as a skill or slash command that calls `bus team init`:
+
+| CLI | Form |
+|---|---|
+| Claude Code | Skill `/team` |
+| Codex | Skill or custom prompt `/team` |
+| agy | Skill or workflow `/team` |
+| Shell | `bus team init ...` |
+
+Natural language also works, because the skill reads the request. Example: "start a team with codex session api-x and a new agy in a worktree; you orchestrate".
+
+Short form (example, to design):
+
+```
+/team init codex:api-x agy:new@~/repo#worktree --orchestrator self --topology star
+```
+
+### 8.2 Flow
+
+1. The command shows the live sessions (`bus_list`: name, agent, folder, state, quota left).
+2. The user selects members. A member can be:
+   - a live session, or
+   - a new session. The bus opens a new iTerm2 tab through agent-tabs, in a folder or a new git worktree (G8), and starts the CLI there.
+3. The user can set the architecture (8.3). With no choice, the default is used.
+4. The bus writes a team record and sends each member an onboarding message (8.4).
+5. Each member acknowledges. The team is active when all members acknowledged, or the user starts it with the members that did.
+
+Starting new sessions from the bus also solves part of G4: the bus knows each new session from the start. Codex: start it with the onboarding prompt as its first turn, so its thread exists. agy: the onboarding prompt includes the token capture step (section 5.1).
+
+### 8.3 Architecture options
+
+| Option | Values | Default |
+|---|---|---|
+| Orchestrator | `self` (the agent that ran the command), a member name, or `none` | `self` |
+| Topology | `star`: the orchestrator gives tasks and workers report to it. `pipeline`: A → B → C, each passes its result on. `pool`: tasks go to the board and any free member claims them | `star` |
+| Roles | Free text for each member, for example "implementer", "reviewer", "tester" | none |
+| Who may create tasks for whom | From the topology. `star`: orchestrator only. `pipeline`: each member for the next one. `pool`: all | from topology |
+| Limits (G9) | Delegation depth, retries per task, turns per task, team end time | 2 / 2 / 20 / 8 h |
+| Quota rule (G7) | Skip a member with less than N % of its 5h limit left | 10 % |
+
+The bus enforces the "who may create tasks for whom" rule. A request that breaks it is refused and logged. A model cannot skip it.
+
+### 8.4 Onboarding message
+
+Each member gets one message with:
+
+- the team name and ID, the member list, and the roles;
+- its own role, and who gives it tasks;
+- the tools to use (`task_claim`, `task_update`, `bus_send`), and the header format `[bus from <name>, task <id>]`;
+- the limits, and the rule that a bus message never approves a permission prompt.
+
+### 8.5 Team lifecycle
+
+- New records in `bus.db`: `teams` (id, name, created_by, topology, limits, state, ends_at) and `team_members` (team_id, session, role).
+- States: forming → active → ended.
+- `bus team end` (or the end time, or all members gone) ends the team:
+  1. open tasks become `cancelled`;
+  2. each member gets an end message;
+  3. agy token files of the team are deleted;
+  4. the team row goes to `archive.jsonl`, then follows Rule 3.
+- Sessions that the bus started stay open. The bus does not close tabs. `bus team end --close-new` is a later option, and it must ask first.
+- `bus status` shows teams, their members and task counts.
+
+## 9. Later: cross-device agents
+
+Status: requested 2026-12-07. Discuss and implement after POC 2. Phases 1–2 stay local.
+
+Goal: an agent on one device gives tasks to, and gets reports from, an agent on another device. Examples: laptop ↔ home server, Mac ↔ Windows PC, laptop ↔ cloud VM.
+
+All options in 9.2 stay in the design as relay plug-ins (section 1.1). Section 9.3 gives only the default.
+
+### 9.1 Main rule: local delivery stays local
+
+- Each device runs its own bus daemon, with the local send methods of section 3.4.
+- Tokens never leave their device: Claude `.key` files, agy CSRF tokens, Codex sockets.
+- Between devices, only bus envelopes move. The receiving device's daemon does the last step to its local session.
+- So a cross-device link is a **relay** between two bus daemons. It is never a direct path into a session.
+
+Envelope (one JSON object):
+
+```json
+{"id": "<uuid>", "from": "claude:api-x@laptop", "to": "codex:train@server",
+ "team": "<id or null>", "task": "<id or null>", "kind": "message|task|ack",
+ "body": "...", "created_at": 0, "expires_at": 0}
+```
+
+- Names get a device part: `<name>@<device>`. A name with no device part means this device.
+- Delivery is at least once. The receiver drops duplicates by `id`.
+- The sender keeps each envelope until an `ack` comes back, or until it expires (store and forward).
+
+### 9.2 Relay options
+
+| Option | How | Delay | Works when a device is offline | Third party sees the text | Main risk |
+|---|---|---|---|---|---|
+| A. Hub micro-server | One always-on bus server (a home server, a NAS, a small cloud VM) holds the board. The device daemons are clients over HTTPS or WebSocket, on a private network (Tailscale, WireGuard, ZeroTier, LAN) or a tunnel with auth | < 1 s | Yes: the hub stores the envelopes | Only if the hub is a rented host | One point of failure: hub down = no cross-device traffic |
+| B. Direct peer to peer | Each daemon listens on its private-network address. The sender pushes to the receiver's daemon | < 1 s | No: the sender must retry | No | Both devices must be online. A port on each device |
+| C. Sync folder | A shared folder synced by any tool: Dropbox, Google Drive, OneDrive, iCloud Drive, Syncthing (no third party), an SMB or NFS share. A watcher reads new files | 5 s to minutes | Yes | Cloud services: yes (encrypt the body, for example with `age`). Syncthing, SMB: no | Conflict copies, sync delay, partial files |
+| D. Cloud file through an API | A Google Drive file, a Notion or other cloud note, read and written through its API | Seconds, polled | Yes | Yes | API quotas, auth tokens on each device, no atomic claim |
+| E. Git repo | A private repo on a git host or a self-hosted server. Each device commits its outbox and pulls | Polled, 10 s+ | Yes | Hosted: yes. Self-hosted: no | Slow. Merge conflicts if two devices write one file |
+| F. Native vendor relays | Claude Remote Control (`SendMessage` across machines), `codex queue --remote wss://...`, agy remote-control | < 1 s | Partly | The vendor | One vendor per path. Use only as a last-step method, not as the bus |
+
+Existing projects to read before building:
+
+- mcp_agent_mail: an HTTP server, can be the hub in option A.
+- kh4rit/agent-bus: a self-hosted mailbox, locally or over Tailscale (A).
+- synthet/mcp-agent-mailbox: one host runs the mailbox for two PCs (A).
+
+### 9.3 Default choice and the plug-in interface
+
+1. **All relays are plug-ins with one interface:** `push(envelope)`, `pull(since)`, `ack(id)`. The local bus does not change when the relay changes. A team can use more than one relay at a time; duplicates are dropped by `id`.
+2. **Default for a user with an always-on computer: A, a hub on a private network.**
+   - One `bus.db` on the hub gives atomic task claims. A shared file cannot do this.
+   - A device that is offline gets its envelopes when it comes back.
+3. **Default for a user with no always-on computer: C, a sync folder.** It needs no server and no open port.
+4. **Also supported:**
+   - B, for two computers that are always on together.
+   - D, for users who already use a cloud note or Drive file as a shared board.
+   - E, for teams that want history in git.
+   - F, as the last step into a session when the bus is not installed on the receiving computer.
+5. Setup asks which relay to use, and `bus doctor` checks it. The bus has no host names or network names in its code.
+
+### 9.4 Rules for a shared-file relay (option C or D)
+
+A synced folder has no locks, and two writers make conflict copies. So:
+
+1. **One writer per file.** Each device writes only its own files: `outbox/<device>/<yyyymmdd>.jsonl`, append only. Readers never write to these files.
+2. **Acks in the reader's own file:** `acks/<device>/<yyyymmdd>.jsonl`.
+3. **Each reader keeps its own cursor (byte offset per file) on its own disk,** not in the shared folder.
+4. **A line is complete only when it ends with a newline.** A reader skips a last line that has no newline, because the sync may be partial.
+5. **Only the board owner claims tasks.** With no hub, the orchestrator's device owns the team board. Other devices only send `task_update` envelopes to it.
+6. **Never put SQLite in a synced folder.** Sync can damage the database.
+7. **Encrypt the body** when a third party stores the folder (`age`, one key per team).
+
+File lifecycle (follows section 6):
+
+- A device deletes **only its own** files: a day file when all peers acked every line in it, or after 7 days.
+- A device never deletes another device's file.
+- Conflict copies (for example "conflicted copy" or "(1)" names) are listed by `bus gc`. It does a dry run by default.
+- `bus status` shows for each peer: the last envelope seen, the unacked count, and the oldest unacked age.
+
+### 9.5 Security
+
+- A remote envelope is untrusted text, the same as a local message (G11). The header shows the device: `[bus from codex:train@server, task 17]`.
+- Hub and peer links: one bearer token per device, and TLS. Listen only on a private-network address or localhost behind a tunnel with auth. By default, never listen on a public address.
+- The hub never holds session tokens. It cannot start a turn by itself. Only a device daemon can deliver to its own sessions.
+
+### 9.6 Before implementation
+
+- Personal deployment choices (devices, hub host, network rules) are in `LOCAL.md`, not here.
+- Open design questions:
+  - Is the hub the same program as the local daemon (one binary, two modes)?
+  - How does a new device join a team safely (a join code, or a token copied by hand)?
+  - Is the body always encrypted, or only for third-party relays?
+
+## 10. Sources
+
+- Claude Code cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging
+- Claude Code agent teams: https://code.claude.com/docs/en/agent-teams
+- Codex subagents: https://learn.chatgpt.com/docs/agent-configuration/subagents
+- `codex queue` (third-party blog): https://codex.danielvaughan.com/2026/08/21/codex-queue-inter-session-messaging-codex-cli-v0149-orchestration-automation-agent-to-agent/
+- Antigravity subagents: https://antigravity.google/docs/subagents?tab=cli
+- agent-intercom: https://github.com/iambashar/agent-intercom
+- mcp_agent_mail: https://github.com/Dicklesworthstone/mcp_agent_mail
+- Ahmed/agentbus (JSONL + hooks): https://github.com/Ahmed/agentbus
+- agent-hover: https://github.com/scsnake/agent-hover
+- Local checks: `codex queue --help`, `codex features list`, `agy --help`, `agy agentapi --help`, `agy changelog`, `~/.claude/sessions/*.json`
