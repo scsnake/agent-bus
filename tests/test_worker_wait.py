@@ -202,6 +202,24 @@ def test_h5_question_in_earlier_turn_does_not_count(bus, outbox, session, tmp_pa
     assert bus.task(tid)["state"] == "running"
 
 
+def test_h6_stop_uses_last_assistant_message(bus, outbox, session, tmp_path):
+    """The transcript may not hold the last message yet at Stop time: the input field wins."""
+    tid = claimed(bus, outbox, "running")
+    prompt = {"type": "user", "message": {"content": "ask it in plain text"}}
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, prompt),
+            "last_assistant_message": "Task 10: which port should I use, 8443 or 9443?"}
+    assert hooks.stop(bus, data, deliver=outbox) == [tid]
+    assert "8443 or 9443" in bus.task(tid)["note"]
+
+
+def test_h6_stop_with_background_work_leaves_task(bus, outbox, session, tmp_path):
+    tid = claimed(bus, outbox, "running")
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, QUESTION),
+            "last_assistant_message": "Should I wait for the build?", "background_tasks": [{"id": "b1", "status": "running"}]}
+    assert hooks.stop(bus, data, deliver=outbox) == []
+    assert hooks.stop(bus, {**data, "background_tasks": []}, deliver=outbox) == [tid]
+
+
 def test_h2_stop_keeps_task_reported_by_cli(bus, outbox, session, tmp_path):
     tid = claimed(bus, outbox, "running")
     bash = assistant({"type": "tool_use", "name": "Bash",

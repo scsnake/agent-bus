@@ -105,6 +105,9 @@ F = [
  ("h5 ? in url counts", "agent_bus/hooks.py", 'tail = NOT_PROSE.sub(" ", text)[-QUESTION_TAIL:]', "tail = text[-QUESTION_TAIL:]", "test_h5_question_mark_in_url"),
  ("h5 whole text searched", "agent_bus/hooks.py", 'tail = NOT_PROSE.sub(" ", text)[-QUESTION_TAIL:]', 'tail = NOT_PROSE.sub(" ", text)', "test_h5_question_mark_in_url"),
  ("h5 text from earlier turn", "agent_bus/hooks.py", '        if turn_start(rec):\n            return ""\n', "", "test_h5_question_in_earlier"),
+ ("h6 input text ignored", "agent_bus/hooks.py", "text = given if isinstance(given, str) and given.strip() else last_text(records)", "text = last_text(records)", "test_h6_stop_uses"),
+ ("h6 background ignored", "agent_bus/hooks.py", '    if data.get("background_tasks"):', "    if False:", "test_h6_stop_with_background"),
+ ("h6 background always skips", "agent_bus/hooks.py", '    if data.get("background_tasks"):', '    if "background_tasks" in data:', "test_h6_stop_with_background"),
  ("h3 hook can raise", "agent_bus/hooks.py", "    except Exception as e:  # never break the session", "    except ZeroDivisionError as e:  # never break the session", "test_h3_"),
  ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),
 ]

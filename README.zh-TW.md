@@ -171,7 +171,7 @@ bus gc                          # 沒有對應任務的報告資料夾（試跑�
 | Hook | 命令 | 作用 |
 |---|---|---|
 | `PreToolUse`，matcher `AskUserQuestion` | `bus hook pretool` | 任務進行中拒絕提問對話框，並要模型改用 `task_update(id, "blocked", 問題)` 問派任務的一方 |
-| `Stop` | `bus hook stop` | 一輪結束時若沒有任務更新、且最後一段文字在提問（結尾附近有 `?`），把任務設為 `blocked`，附註是那段文字。沒有提問就結束的一輪（例如等背景工作）不受影響 |
+| `Stop` | `bus hook stop` | 一輪結束時若沒有任務更新、且最後一段文字在提問（結尾附近有 `?`），把任務設為 `blocked`，附註是那段文字。沒有提問就結束的一輪，或背景工作還在執行時，不受影響 |
 
 派任務的一方用 `bus_send(to=<執行者>, task_id=N, text=...)` 回答，這則訊息會讓執行者開始新的一輪。hook 命令請用完整路徑（例如 `~/.local/bin/bus hook stop`），因為 hook 不一定拿到你 shell 的 `PATH`。
 

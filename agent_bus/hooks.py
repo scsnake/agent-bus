@@ -8,8 +8,11 @@ hook JSON on stdin. Neither may break the session: any error is logged and the h
 - stop: when the turn ends while this session owns a claimed or running task, the turn's last tool call
   was not a task_update for that task, and the turn's last text asks a question, set the task to blocked
   with that text as the note. So a question that the worker wrote as plain text still reaches the task
-  giver. A turn that ends without a question (a worker that waits for its background jobs) is left
-  alone: the sweep's silent notice covers a worker that then says nothing.
+  giver. A turn that ends without a question, or while the session has background work in flight
+  (Stop input `background_tasks`, which wakes the session again), is left alone: the sweep's silent
+  notice covers a worker that then says nothing. The text comes from the Stop input
+  `last_assistant_message`; the transcript is read for it only when the field is missing (seen
+  2026-12-07: at Stop time the transcript did not yet hold the turn's last message).
 """
 import glob
 import json
@@ -142,9 +145,12 @@ def stop(bus: Bus, data: dict, deliver=None) -> list[int]:
     tasks = owned_tasks(bus, address, ("claimed", "running")) if address else []
     if not tasks:
         return []
+    if data.get("background_tasks"):  # background work wakes the session again: it is not waiting on anyone
+        return []
     records = read_transcript(data.get("transcript_path"))
     tool = last_tool_use(records)
-    text = last_text(records)
+    given = data.get("last_assistant_message")
+    text = given if isinstance(given, str) and given.strip() else last_text(records)
     if not asks(text):
         return []
     blocked = []
