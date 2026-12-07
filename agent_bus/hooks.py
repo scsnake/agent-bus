@@ -5,12 +5,16 @@ hook JSON on stdin. Neither may break the session: any error is logged and the h
 
 - pretool: when this session owns an open bus task, deny AskUserQuestion and tell the model to ask the
   task giver with task_update(id, "blocked", question). Nobody answers a dialog in an unattended session.
-- stop: when the turn ends while this session owns a claimed or running task, and the turn's last tool
-  call was not a task_update for that task, set the task to blocked with the last assistant text as the
-  note. So a question that the worker wrote as plain text still reaches the task giver.
+- stop: when the turn ends while this session owns a claimed or running task, the turn's last tool call
+  was not a task_update for that task, and the turn's last text asks a question, set the task to blocked
+  with that text as the note. So a question that the worker wrote as plain text still reaches the task
+  giver. A turn that ends without a question (a worker that waits for its background jobs) is left
+  alone: the sweep's silent notice covers a worker that then says nothing.
 """
 import glob
 import json
+import re
+import traceback
 from pathlib import Path
 
 from .deliver import claude_sessions_dir, entry_alive
@@ -19,6 +23,8 @@ from .store import MAX_MESSAGE_CHARS, Bus, BusError
 
 ASK_TOOLS = ("AskUserQuestion",)
 UPDATE_TOOL_SUFFIX = "task_update"  # mcp__agent-bus__task_update; the CLI form is `bus ... task update N`
+QUESTION_TAIL = 400  # a question in the last 400 characters of the turn's text
+NOT_PROSE = re.compile(r"https?://\S+|`[^`\n]*`")  # a ? in a URL or in inline code is no question
 AUTO_PREFIX = "(auto: the worker's turn ended with no task update; its last message follows) "
 
 
@@ -99,8 +105,16 @@ def last_tool_use(records: list[dict]) -> dict | None:
     return None
 
 
+def asks(text: str) -> bool:
+    tail = NOT_PROSE.sub(" ", text)[-QUESTION_TAIL:]
+    return "?" in tail or "\uff1f" in tail
+
+
 def last_text(records: list[dict]) -> str:
+    """The last assistant text of the current turn."""
     for rec in reversed(records):
+        if turn_start(rec):
+            return ""
         if rec.get("type") == "assistant":
             text = "\n".join(p.get("text", "") for p in _parts(rec) if isinstance(p, dict) and p.get("type") == "text")
             if text.strip():
@@ -130,7 +144,9 @@ def stop(bus: Bus, data: dict, deliver=None) -> list[int]:
         return []
     records = read_transcript(data.get("transcript_path"))
     tool = last_tool_use(records)
-    text = last_text(records) or "(no text)"
+    text = last_text(records)
+    if not asks(text):
+        return []
     blocked = []
     for t in tasks:
         if reported(tool, t["id"]):
@@ -149,10 +165,10 @@ def stop(bus: Bus, data: dict, deliver=None) -> list[int]:
 
 def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
     """Entry for `bus hook <kind>`. Always exit 0: a hook error must never stop the session."""
-    b = None
+    b = bus
     try:
         data = json.loads(stdin.read() or "{}")
-        b = bus or Bus()
+        b = b or Bus()
         if kind == "pretool":
             out = pretool(b, data)
             if out:
@@ -161,7 +177,8 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
             stop(b, data, deliver=deliver)
     except Exception as e:  # never break the session
         try:
-            (b or Bus()).log("hook_error", kind=kind, error=str(e)[:300])
+            where = traceback.extract_tb(e.__traceback__)[-1]
+            (b or Bus()).log("hook_error", kind=kind, error=str(e)[:300], at=f"{Path(where.filename).name}:{where.lineno}")
         except Exception:
             pass
     return 0

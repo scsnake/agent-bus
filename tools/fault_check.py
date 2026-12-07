@@ -101,6 +101,10 @@ F = [
  ("h2 note not cut", "agent_bus/hooks.py", 'note = AUTO_PREFIX + (text if len(text) <= room else text[:room] + " [... cut]")', "note = AUTO_PREFIX + text", "test_h2_stop_long"),
  ("h2 earlier turn counts", "agent_bus/hooks.py", "        if turn_start(rec):\n            return None\n", "", "test_h2_stop_update_in_earlier"),
  ("h2 tool result ends turn", "agent_bus/hooks.py", 'p.get("type") != "tool_result" for p', "True for p", "test_h2_stop_keeps_task_reported_last or test_h2_stop_keeps_task_reported_by_cli"),
+ ("h5 any turn end blocks", "agent_bus/hooks.py", "    if not asks(text):\n        return []\n", "", "test_h5_stop_no_question"),
+ ("h5 ? in url counts", "agent_bus/hooks.py", 'tail = NOT_PROSE.sub(" ", text)[-QUESTION_TAIL:]', "tail = text[-QUESTION_TAIL:]", "test_h5_question_mark_in_url"),
+ ("h5 whole text searched", "agent_bus/hooks.py", 'tail = NOT_PROSE.sub(" ", text)[-QUESTION_TAIL:]', 'tail = NOT_PROSE.sub(" ", text)', "test_h5_question_mark_in_url"),
+ ("h5 text from earlier turn", "agent_bus/hooks.py", '        if turn_start(rec):\n            return ""\n', "", "test_h5_question_in_earlier"),
  ("h3 hook can raise", "agent_bus/hooks.py", "    except Exception as e:  # never break the session", "    except ZeroDivisionError as e:  # never break the session", "test_h3_"),
  ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),
 ]

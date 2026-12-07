@@ -176,6 +176,32 @@ def test_h2_stop_update_in_earlier_turn_does_not_count(bus, outbox, session, tmp
     assert hooks.stop(bus, data, deliver=outbox) == [tid2]  # tid is blocked now; the update named tid, not tid2
 
 
+def test_h5_stop_no_question_leaves_task(bus, outbox, session, tmp_path):
+    tid = claimed(bus, outbox, "running")
+    status = assistant({"type": "text", "text": "Probe outputs are set aside. Now I wait for the smoke test and the reviews."})
+    assert hooks.stop(bus, {"session_id": session, "transcript_path": transcript(tmp_path, status)}, deliver=outbox) == []
+    assert bus.task(tid)["state"] == "running"
+
+
+def test_h5_question_mark_in_url_or_code_is_no_question(bus, outbox, session, tmp_path):
+    tid = claimed(bus, outbox, "running")
+    text = "Fetched https://example.org/a?b=1 and ran `test -f x?`. Now I wait for the build."
+    status = assistant({"type": "text", "text": text})
+    assert hooks.stop(bus, {"session_id": session, "transcript_path": transcript(tmp_path, status)}, deliver=outbox) == []
+    assert hooks.asks("Use JSON or YAML\uff1f") and hooks.asks("Which one?\n\n1. JSON\n2. YAML")
+    assert not hooks.asks("Is it? " + "x" * 500)  # a ? far before the end of the text
+    assert bus.task(tid)["state"] == "running"
+
+
+def test_h5_question_in_earlier_turn_does_not_count(bus, outbox, session, tmp_path):
+    tid = claimed(bus, outbox, "running")
+    prompt = {"type": "user", "message": {"content": "[bus from agy:orch-1, task 1] use JSON"}}
+    tool = assistant({"type": "tool_use", "name": "Bash", "input": {"command": "make"}})
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, QUESTION, prompt, tool)}
+    assert hooks.stop(bus, data, deliver=outbox) == []
+    assert bus.task(tid)["state"] == "running"
+
+
 def test_h2_stop_keeps_task_reported_by_cli(bus, outbox, session, tmp_path):
     tid = claimed(bus, outbox, "running")
     bash = assistant({"type": "tool_use", "name": "Bash",
@@ -201,7 +227,7 @@ def test_h2_stop_ignores_blocked_and_unknown_session(bus, outbox, session, tmp_p
 
 def test_h2_stop_long_text_is_cut(bus, outbox, session, tmp_path):
     tid = claimed(bus, outbox, "running")
-    long = assistant({"type": "text", "text": "q" * 10_000})
+    long = assistant({"type": "text", "text": "q" * 10_000 + "?"})
     hooks.stop(bus, {"session_id": session, "transcript_path": transcript(tmp_path, long)}, deliver=outbox)
     assert bus.task(tid)["state"] == "blocked" and bus.task(tid)["note"].endswith("[... cut]")
 
@@ -210,6 +236,8 @@ def test_h3_cli_hook_never_fails(bus, monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", io.StringIO("not json"))
     assert cli.run(["hook", "stop"], bus=bus) == 0
     assert capsys.readouterr().out == ""
+    err = [json.loads(line) for line in open(bus.root / "bus.log") if '"hook_error"' in line][-1]
+    assert err["at"].startswith("__init__.py:") or err["at"].startswith("decoder.py:")
 
 
 def test_h3_cli_pretool_prints_decision(bus, outbox, session, monkeypatch, capsys):

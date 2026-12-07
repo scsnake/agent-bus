@@ -171,7 +171,7 @@ An unattended worker must not wait on the user. `bus hook` gives two Claude Code
 | Hook | Command | What it does |
 |---|---|---|
 | `PreToolUse`, matcher `AskUserQuestion` | `bus hook pretool` | Denies the question dialog during a task, and tells the model to ask the task giver with `task_update(id, "blocked", question)` |
-| `Stop` | `bus hook stop` | When a turn ends with no task update, sets the task to `blocked`. The note is the last assistant text, so a question in plain text reaches the task giver |
+| `Stop` | `bus hook stop` | When a turn ends with no task update and its last text asks a question (`?` near the end), sets the task to `blocked` with that text as the note. A turn that ends without a question, for example to wait for background jobs, is left alone |
 
 The task giver answers with `bus_send(to=<worker>, task_id=N, text=...)`. That message starts a new turn in the worker. Use full paths in the hook commands (for example `~/.local/bin/bus hook stop`), because a hook may not get your shell `PATH`.
 
