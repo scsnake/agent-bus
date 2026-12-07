@@ -59,6 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
     tm = sub.add_parser("timer", help="optional OS timer that runs the sweep every minute. Dry run unless --apply")
     tm.add_argument("action", choices=("install", "uninstall", "status"))
     tm.add_argument("--apply", action="store_true")
+    hk = sub.add_parser("hook", help="Claude Code hooks for bus workers: reads the hook JSON on stdin; always exits 0")
+    hk.add_argument("kind", choices=("pretool", "stop"))
     sub.add_parser("agy-capture", help="agy only: register this agy conversation (run from the agy agent's shell tool)")
     k = sub.add_parser("gc", help="manual cleanup: report folders with no task. Dry run unless --apply")
     k.add_argument("--apply", action="store_true")
@@ -67,6 +69,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
     a = build_parser().parse_args(argv)
+    if a.cmd == "hook":  # before Bus(): the hook handles its own errors and must never fail the session
+        from . import hooks
+        return hooks.run(a.kind, sys.stdin, sys.stdout, bus=bus, deliver=deliver)
     b = bus or Bus()
     try:
         if a.cmd not in ("sweep", "gc", "agy-capture"):

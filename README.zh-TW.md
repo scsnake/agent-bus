@@ -57,6 +57,7 @@
 - **回報會送回建立者。** 執行者把任務設為 `blocked`、`done` 或 `failed` 時，建立者會收到訊息。較長的報告存成檔案，放在 `~/.agent-bus/tasks/<id>/`。
 - **相依關係：** 任務可以等其他任務完成（`after`）。那些任務都 `done` 之後，才會喚醒執行者。
 - **偵測孤兒任務：** 已認領的任務有租期（15 分鐘），執行者每次更新都會延長租期。租期到了、而且執行者的工作階段已結束，任務就變成 `orphaned`，並通知建立者。
+- **沉默的執行者：** 租期到了、但執行者的工作階段還在，任務維持開啟；每次租期到期，建立者收到一次「silent」通知。執行者可能在等答覆。`blocked` 的任務不會通知，因為它在等建立者。
 - **不會累積殘檔。** 每筆紀錄都有結束時間。清理程序（sweep）每分鐘執行一次，先結束過期紀錄，之後再刪除。見[清理](#清理)。
 
 完整設計見 [DESIGN.md](DESIGN.md)（英文）。
@@ -162,6 +163,17 @@ bus send claude:<name> "Please check task 3"
 bus sweep --dry-run             # 顯示清理程序會做什麼
 bus gc                          # 沒有對應任務的報告資料夾（試跑）
 ```
+
+### Claude Code hooks（選用）
+
+無人看管的執行者不能停下來等使用者。`bus hook` 提供兩個 Claude Code hook。兩者都從 stdin 讀 hook JSON，一律以 0 結束；工作階段沒有未完成的任務時，什麼都不做。
+
+| Hook | 命令 | 作用 |
+|---|---|---|
+| `PreToolUse`，matcher `AskUserQuestion` | `bus hook pretool` | 任務進行中拒絕提問對話框，並要模型改用 `task_update(id, "blocked", 問題)` 問派任務的一方 |
+| `Stop` | `bus hook stop` | 一輪結束時若沒有任務更新，把任務設為 `blocked`，附註是最後一段助理文字；用一般文字提出的問題也會送到派任務的一方 |
+
+派任務的一方用 `bus_send(to=<執行者>, task_id=N, text=...)` 回答，這則訊息會讓執行者開始新的一輪。hook 命令請用完整路徑（例如 `~/.local/bin/bus hook stop`），因為 hook 不一定拿到你 shell 的 `PATH`。
 
 ## 清理
 

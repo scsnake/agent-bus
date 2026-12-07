@@ -611,6 +611,21 @@ Setup: agent-bus `af2c4b2` installed with `tools/install-agent-bus.sh` of the us
 
 Not tested: a Claude worker in default permission mode (allow rule only), the OS timer with the installed tool, and Codex as the task giver.
 
+### 7.12 A worker that waits on the user (2026-12-07)
+
+Problem: an orchestrator (for example agy) gives a task to a Claude Code worker. The worker stops to ask the user a question, and nobody answers. Its session is alive, so the sweep never orphans the task (Rule 2), and the creator is never told. Both sessions wait forever. The worker stops in one of two ways: a question as plain text at the end of a turn (the session is idle, so a bus message can still wake it), or a blocking dialog (`AskUserQuestion`, a permission prompt), which a bus message cannot answer.
+
+Changes:
+
+1. **Rule** (shared agent rules): during a bus task, do not ask the user and do not use `AskUserQuestion`. Ask the task giver with `task_update(id, "blocked", question)` and end the turn. The answer comes back as a bus message.
+2. **Hooks** (`bus hook pretool|stop`, Claude Code only, `agent_bus/hooks.py`). The hook finds its address from the Claude session registry: the live entry with the hook's `session_id`.
+   - `pretool` (PreToolUse, matcher `AskUserQuestion`): when the session owns a claimed, running or blocked task, return `permissionDecision: deny` with a reason that names the task and the `blocked` call.
+   - `stop` (Stop): for each claimed or running task of the session, if the current turn's last tool call is not a task update for it (`mcp__agent-bus__task_update` with that id, or `bus ... task update N` in Bash), set the task to `blocked` with the last assistant text as the note (cut to fit 4 KB). The turn starts at the last user record that is not a tool result. A task that is already `blocked` is left as it is, so the creator gets one notice.
+   - Both always exit 0 and log errors to the bus log: a hook must never break a session.
+3. **Silent-worker notice** (sweep): when a claimed or running task's lease has ended and its owner is alive (or unknown), tell the creator once per ended lease ("task N silent: ... It may wait for an answer"). The task stays open. New column `silent_at` = the lease end that was reported; a worker update gives a new lease and so allows a new notice. A `blocked` task is not silent: it waits for the creator. With unknown liveness, the task is still orphaned after `orphan_hard`.
+
+Not covered: a permission dialog. Start the worker in auto mode: default mode prompts for tools that the allow list does not cover, and bypass mode holds bus messages for the user.
+
 **POC 0 summary:** all three native methods deliver into an open, idle session and start a turn with no typing into a terminal. A busy agy session reads the message during its turn. A busy Codex session gets it at the next turn. A Claude session with only a background task takes it at once.
 
 ## 8. Later: team init command

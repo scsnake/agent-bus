@@ -1,0 +1,228 @@
+"""A worker that waits on the user (DESIGN.md 7.12): silent-worker notice, and the Claude Code hooks."""
+import io
+import json
+import os
+
+import pytest
+from conftest import HOUR
+
+from agent_bus import cli, hooks, ops
+from agent_bus.sweep import sweep
+
+ORCH, WORKER = "agy:orch-1", "claude:coder"
+LEASE = 15 * 60
+
+
+def claimed(bus, outbox, state="claimed"):
+    t = ops.create_task(bus, ORCH, WORKER, "x", deliver=outbox)["task"]
+    bus.claim_task(t["id"], WORKER)
+    if state != "claimed":
+        ops.update_task(bus, WORKER, t["id"], state, "note", deliver=outbox)
+    outbox.sent.clear()
+    return t["id"]
+
+
+def silent_notices(outbox):
+    return [s for s in outbox.sent if s[0] == ORCH and " silent: " in s[1]]
+
+
+# ---------- silent-worker notice (sweep) ----------
+
+def test_s1_alive_worker_lease_over_gets_one_notice(bus, clock, outbox):
+    tid = claimed(bus, outbox, "running")
+    clock.advance(LEASE + 1)
+    assert ("silent", tid) in sweep(bus, liveness=lambda a: True, deliver=outbox)
+    assert bus.task(tid)["state"] == "running"  # the task stays open
+    [(to, body, sender)] = silent_notices(outbox)
+    assert sender == "bus" and f"task {tid} silent: worker {WORKER} (alive)" in body
+    clock.advance(10 * 60)
+    assert ("silent", tid) not in sweep(bus, liveness=lambda a: True, deliver=outbox)
+    assert len(silent_notices(outbox)) == 1
+
+
+def test_s1_new_lease_new_notice(bus, clock, outbox):
+    tid = claimed(bus, outbox, "running")
+    clock.advance(LEASE + 1)
+    sweep(bus, liveness=lambda a: True, deliver=outbox)
+    ops.update_task(bus, WORKER, tid, "running", "back again", deliver=outbox)  # extends the lease
+    clock.advance(LEASE + 1)
+    assert ("silent", tid) in sweep(bus, liveness=lambda a: True, deliver=outbox)
+    assert len(silent_notices(outbox)) == 2
+
+
+def test_s1_claimed_only_is_also_silent(bus, clock, outbox):
+    tid = claimed(bus, outbox)
+    clock.advance(LEASE + 1)
+    assert ("silent", tid) in sweep(bus, liveness=lambda a: True, deliver=outbox)
+
+
+def test_s2_blocked_worker_is_not_silent(bus, clock, outbox):
+    tid = claimed(bus, outbox, "blocked")
+    clock.advance(LEASE + 1)
+    assert ("silent", tid) not in sweep(bus, liveness=lambda a: True, deliver=outbox)
+    assert silent_notices(outbox) == []
+
+
+def test_s3_unknown_liveness_silent_then_orphaned(bus, clock, outbox):
+    tid = claimed(bus, outbox, "running")
+    clock.advance(LEASE + 1)
+    assert ("silent", tid) in sweep(bus, liveness=lambda a: None, deliver=outbox)
+    assert "liveness unknown" in silent_notices(outbox)[0][1]
+    clock.advance(HOUR)
+    assert ("orphan", tid) in sweep(bus, liveness=lambda a: None, deliver=outbox)
+
+
+def test_s4_gone_worker_is_orphaned_not_silent(bus, clock, outbox):
+    tid = claimed(bus, outbox, "running")
+    clock.advance(LEASE + 1)
+    acts = sweep(bus, liveness=lambda a: False, deliver=outbox)
+    assert ("orphan", tid) in acts and ("silent", tid) not in acts
+
+
+def test_s5_dry_run_changes_nothing(bus, clock, outbox):
+    tid = claimed(bus, outbox, "running")
+    clock.advance(LEASE + 1)
+    assert ("silent", tid) in sweep(bus, liveness=lambda a: True, deliver=outbox, dry_run=True)
+    assert bus.task(tid)["silent_at"] is None and outbox.sent == []
+    assert ("silent", tid) in sweep(bus, liveness=lambda a: True, deliver=outbox)
+
+
+def test_s6_worker_reports_between_read_and_write(bus, clock, outbox):
+    """The liveness call runs after the read: a report made there must stop the notice."""
+    tid = claimed(bus, outbox, "running")
+    clock.advance(LEASE + 1)
+
+    def live_and_report(address):
+        ops.update_task(bus, WORKER, tid, "running", "still here", deliver=outbox)
+        return True
+
+    assert ("silent", tid) not in sweep(bus, liveness=live_and_report, deliver=outbox)
+    assert silent_notices(outbox) == []
+
+
+# ---------- hooks ----------
+
+@pytest.fixture
+def session(tmp_path, monkeypatch):
+    """A live Claude registry entry for this process, named coder, session id s-1."""
+    d = tmp_path / "claude" / "sessions"
+    d.mkdir(parents=True)
+    (d / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "s-1", "name": "coder"}))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    return "s-1"
+
+
+def transcript(tmp_path, *records):
+    f = tmp_path / "t.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in records))
+    return str(f)
+
+
+def assistant(*parts):
+    return {"type": "assistant", "message": {"content": list(parts)}}
+
+
+QUESTION = assistant({"type": "text", "text": "Should I use JSON or YAML for the config?"})
+
+
+def test_h1_pretool_denies_ask_during_task(bus, outbox, session):
+    tid = claimed(bus, outbox, "running")
+    out = hooks.pretool(bus, {"session_id": session, "tool_name": "AskUserQuestion"})
+    spec = out["hookSpecificOutput"]
+    assert spec["hookEventName"] == "PreToolUse" and spec["permissionDecision"] == "deny"
+    assert f'task_update({tid}, "blocked"' in spec["permissionDecisionReason"]
+
+
+def test_h1_pretool_allows_without_task(bus, session):
+    assert hooks.pretool(bus, {"session_id": session, "tool_name": "AskUserQuestion"}) is None
+
+
+def test_h1_pretool_ignores_other_tools_and_sessions(bus, outbox, session):
+    claimed(bus, outbox, "running")
+    assert hooks.pretool(bus, {"session_id": session, "tool_name": "Bash"}) is None
+    assert hooks.pretool(bus, {"session_id": "other", "tool_name": "AskUserQuestion"}) is None
+
+
+def test_h2_stop_blocks_task_with_last_text(bus, outbox, session, tmp_path):
+    tid = claimed(bus, outbox, "running")
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, QUESTION)}
+    assert hooks.stop(bus, data, deliver=outbox) == [tid]
+    t = bus.task(tid)
+    assert t["state"] == "blocked" and t["note"].startswith(hooks.AUTO_PREFIX)
+    assert "JSON or YAML" in t["note"]
+    assert outbox.sent[-1][0] == ORCH and f"task {tid} blocked" in outbox.sent[-1][1]
+
+
+def test_h2_stop_keeps_task_reported_last(bus, outbox, session, tmp_path):
+    tid = claimed(bus, outbox, "running")
+    update = assistant({"type": "tool_use", "name": "mcp__agent-bus__task_update",
+                        "input": {"task_id": tid, "state": "running", "note": "waiting for the build"}})
+    result = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, update, result, QUESTION)}
+    assert hooks.stop(bus, data, deliver=outbox) == []
+    assert bus.task(tid)["state"] == "running"
+
+
+def test_h2_stop_update_in_earlier_turn_does_not_count(bus, outbox, session, tmp_path):
+    tid = claimed(bus, outbox, "running")
+    update = assistant({"type": "tool_use", "name": "mcp__agent-bus__task_update", "input": {"task_id": tid}})
+    result = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}
+    prompt = {"type": "user", "message": {"content": "[bus from agy:orch-1, task 1] use JSON"}}
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, update, result, prompt, QUESTION)}
+    assert hooks.stop(bus, data, deliver=outbox) == [tid]
+    # the tool result inside the same turn is not a turn start
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, prompt, update, result, QUESTION)}
+    tid2 = claimed(bus, outbox, "running")
+    assert hooks.stop(bus, data, deliver=outbox) == [tid2]  # tid is blocked now; the update named tid, not tid2
+
+
+def test_h2_stop_keeps_task_reported_by_cli(bus, outbox, session, tmp_path):
+    tid = claimed(bus, outbox, "running")
+    bash = assistant({"type": "tool_use", "name": "Bash",
+                      "input": {"command": f'bus --as claude:coder task update {tid} running --note "wait"'}})
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, bash, QUESTION)}
+    assert hooks.stop(bus, data, deliver=outbox) == []
+
+
+def test_h2_stop_other_tool_last_still_blocks(bus, outbox, session, tmp_path):
+    tid = claimed(bus, outbox, "running")
+    other = assistant({"type": "tool_use", "name": "mcp__agent-bus__task_update", "input": {"task_id": tid + 99}})
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, other, QUESTION)}
+    assert hooks.stop(bus, data, deliver=outbox) == [tid]
+
+
+def test_h2_stop_ignores_blocked_and_unknown_session(bus, outbox, session, tmp_path):
+    claimed(bus, outbox, "blocked")
+    data = {"session_id": session, "transcript_path": transcript(tmp_path, QUESTION)}
+    assert hooks.stop(bus, data, deliver=outbox) == []
+    claimed(bus, outbox, "running")
+    assert hooks.stop(bus, {**data, "session_id": "nobody"}, deliver=outbox) == []
+
+
+def test_h2_stop_long_text_is_cut(bus, outbox, session, tmp_path):
+    tid = claimed(bus, outbox, "running")
+    long = assistant({"type": "text", "text": "q" * 10_000})
+    hooks.stop(bus, {"session_id": session, "transcript_path": transcript(tmp_path, long)}, deliver=outbox)
+    assert bus.task(tid)["state"] == "blocked" and bus.task(tid)["note"].endswith("[... cut]")
+
+
+def test_h3_cli_hook_never_fails(bus, monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", io.StringIO("not json"))
+    assert cli.run(["hook", "stop"], bus=bus) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_h3_cli_pretool_prints_decision(bus, outbox, session, monkeypatch, capsys):
+    claimed(bus, outbox, "running")
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": session, "tool_name": "AskUserQuestion"})))
+    assert cli.run(["hook", "pretool"], bus=bus) == 0
+    assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_h4_ended_session_has_no_address(bus, outbox, session, tmp_path):
+    d = tmp_path / "claude" / "sessions"
+    (d / f"{os.getpid()}.json").unlink()
+    (d / "999999.json").write_text(json.dumps({"pid": 999999, "sessionId": "s-1", "name": "coder"}))
+    claimed(bus, outbox, "running")
+    assert hooks.session_address("s-1") is None
+    assert hooks.pretool(bus, {"session_id": "s-1", "tool_name": "AskUserQuestion"}) is None

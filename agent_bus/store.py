@@ -118,7 +118,7 @@ class Bus:
         self.db.executescript(SCHEMA)
         self.migrate()
 
-    MIGRATIONS = (("after", "TEXT NOT NULL DEFAULT '[]'"), ("woken_at", "REAL"), ("stuck_at", "REAL"))
+    MIGRATIONS = (("after", "TEXT NOT NULL DEFAULT '[]'"), ("woken_at", "REAL"), ("stuck_at", "REAL"), ("silent_at", "REAL"))
 
     def migrate(self):
         """Add columns that databases made by older versions lack.
@@ -492,7 +492,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     ended_at REAL,
     after TEXT NOT NULL DEFAULT '[]',
     woken_at REAL,
-    stuck_at REAL
+    stuck_at REAL,
+    silent_at REAL
 );
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 CREATE TABLE IF NOT EXISTS messages (

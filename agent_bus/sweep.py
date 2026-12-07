@@ -88,6 +88,25 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
                         (now,)).fetchall():
         alive = alive_of(t["owner"])
         if not (alive is False or (alive is None and now - t["lease_until"] > s.orphan_hard)):
+            # Silent worker (DESIGN.md 7.12): alive or unknown, still claimed/running, lease over. Tell the
+            # creator once per lapsed lease (silent_at = that lease end); the task stays open. A blocked
+            # worker waits for the creator, so it is not silent.
+            if t["state"] in ("claimed", "running") and t["silent_at"] != t["lease_until"]:
+                if dry_run:
+                    actions.append(("silent", t["id"]))
+                    continue
+                with bus.tx():
+                    cur = db.execute("UPDATE tasks SET silent_at=lease_until WHERE id=? AND state=? AND lease_until=?"
+                                     " AND (silent_at IS NULL OR silent_at != lease_until)",
+                                     (t["id"], t["state"], t["lease_until"]))
+                    if cur.rowcount != 1:
+                        continue  # reported, extended or noticed meanwhile
+                    actions.append(("silent", t["id"]))
+                    mins = round((now - t["updated_at"]) / 60)
+                    notify(t["creator"], f"task {t['id']} silent: worker {t['owner']} "
+                                         f"({'alive' if alive else 'liveness unknown'}) sent no update for {mins} min "
+                                         f"(state {t['state']}). It may wait for an answer. Send it a short nudge with "
+                                         f"bus_send, cancel the task, or ask the user.", t["id"])
             continue
         if dry_run:
             actions.append(("orphan", t["id"]))

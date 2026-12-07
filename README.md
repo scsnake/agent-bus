@@ -57,6 +57,7 @@ To see the board, run `bus task list`. For agy, see [Install](#install), step 4.
 - **Reports go back to the creator.** When a worker sets `blocked`, `done` or `failed`, the creator gets a message. Long reports are saved as files in `~/.agent-bus/tasks/<id>/`.
 - **Dependencies:** a task can wait for other tasks (`after`). The worker is woken only when those tasks are `done`.
 - **Orphan detection:** a claimed task has a lease (15 min). Each worker update extends the lease. When the lease ends and the worker session has ended, the task becomes `orphaned` and the creator is told.
+- **Silent workers:** when the lease ends but the worker session is still alive, the task stays open and the creator gets one "silent" notice for each lease that ends. The worker may wait for an answer. A `blocked` task gets no notice: it waits for the creator.
 - **Nothing piles up.** Each record has an end time. A sweep runs every minute, ends old records and deletes them later. See [Cleanup](#cleanup).
 
 The full design is in [DESIGN.md](DESIGN.md).
@@ -162,6 +163,17 @@ bus send claude:<name> "Please check task 3"
 bus sweep --dry-run             # show what the sweep would do
 bus gc                          # report folders with no task (dry run)
 ```
+
+### Claude Code hooks (optional)
+
+An unattended worker must not wait on the user. `bus hook` gives two Claude Code hooks for this. Each reads the hook JSON on stdin, always exits 0, and does nothing in a session that owns no open task.
+
+| Hook | Command | What it does |
+|---|---|---|
+| `PreToolUse`, matcher `AskUserQuestion` | `bus hook pretool` | Denies the question dialog during a task, and tells the model to ask the task giver with `task_update(id, "blocked", question)` |
+| `Stop` | `bus hook stop` | When a turn ends with no task update, sets the task to `blocked`. The note is the last assistant text, so a question in plain text reaches the task giver |
+
+The task giver answers with `bus_send(to=<worker>, task_id=N, text=...)`. That message starts a new turn in the worker. Use full paths in the hook commands (for example `~/.local/bin/bus hook stop`), because a hook may not get your shell `PATH`.
 
 ## Cleanup
 
