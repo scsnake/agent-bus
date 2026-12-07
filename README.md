@@ -15,9 +15,8 @@ This example gives one task from a Claude Code session to a Codex session. Both 
 1. Install agent-bus and register it in Claude Code and Codex:
 
    ```sh
-   git clone <this repo> ~/agent-bus
-   cd ~/agent-bus && uv sync
-   BUS="$PWD/.venv/bin/agent-bus-mcp"
+   uv tool install git+https://github.com/scsnake/agent-bus
+   BUS="$(command -v agent-bus-mcp)"
    claude mcp add --scope user agent-bus -- "$BUS" --agent claude
    codex mcp add agent-bus -- "$BUS" --agent codex
    ```
@@ -41,7 +40,7 @@ This example gives one task from a Claude Code session to a Codex session. Both 
 
 Result: the Codex session gets a message that starts with `[bus from claude:lead, task 1] New task 1`. Codex claims the task, does the work and reports. Claude gets the report and continues.
 
-To see the board, run `uv run bus task list` in `~/agent-bus`. For agy, see [Install](#install), step 5.
+To see the board, run `bus task list`. For agy, see [Install](#install), step 4.
 
 ## How it works
 
@@ -76,53 +75,45 @@ The package has no runtime dependencies. It uses only the Python standard librar
 
 ## Install
 
-1. Get the code and make its environment:
+1. Install the `bus` and `agent-bus-mcp` commands:
 
    ```sh
-   git clone <this repo> agent-bus
-   cd agent-bus
-   uv sync
+   uv tool install git+https://github.com/scsnake/agent-bus
    ```
+
+   uv puts both commands in `~/.local/bin`. To update later, run `uv tool upgrade agent-bus`.
 
    > **Note:** on Linux, `uv` and the agent CLIs are often in `~/.local/bin`. A non-login shell (for example `ssh host cmd`) may not have that folder on `PATH`. If you get "command not found", run `export PATH="$HOME/.local/bin:$PATH"`.
 
-2. Check the tests:
-
-   ```sh
-   uv run pytest
-   ```
-
-3. Register the MCP server in each CLI that you use. Use the absolute path of your clone.
+2. Register the MCP server in each CLI that you use. Use the absolute path: a CLI can start MCP servers with a short `PATH`.
 
    > **Warning:** back up each CLI's config file before you change it.
 
    ```sh
-   BUS="$PWD/.venv/bin/agent-bus-mcp"
+   BUS="$(command -v agent-bus-mcp)"
    claude mcp add --scope user agent-bus -- "$BUS" --agent claude
    codex mcp add agent-bus -- "$BUS" --agent codex
    ```
 
-   For agy, add this entry under `mcpServers` in `~/.gemini/config/mcp_config.json`:
+   For agy, add this entry under `mcpServers` in `~/.gemini/config/mcp_config.json`. Use the output of `command -v agent-bus-mcp` as `command`:
 
    ```json
    "agent-bus": {
-     "command": "/absolute/path/to/agent-bus/.venv/bin/agent-bus-mcp",
+     "command": "/home/you/.local/bin/agent-bus-mcp",
      "args": ["--agent", "agy"],
      "disabled": false
    }
    ```
 
-4. Start new sessions. Sessions that were open before step 3 do not have the tools.
+3. Start new sessions. Sessions that were open before step 2 do not have the tools.
 
-5. In each agy conversation that will receive tasks, ask the agent to run this once:
+4. In each agy conversation that will receive tasks, ask the agent to run this once:
 
    ```sh
-   sh /absolute/path/to/agent-bus/scripts/agy_capture.sh
+   bus agy-capture
    ```
 
-   agy gives its send token only to commands that its agent runs. The script saves the token in `~/.agent-bus/agy/<conversation id>.env` (mode 600). The sweep deletes the file after that agy process ends.
-
-There is no install script yet.
+   agy gives its send token only to commands that its agent runs. The command saves the token in `~/.agent-bus/agy/<conversation id>.env` (mode 600) and prints the conversation's address. It never prints the token. The sweep deletes the file after that agy process ends.
 
 ## Use
 
@@ -132,7 +123,7 @@ There is no install script yet.
 - Claude Code: the session name. Claude detects its own address.
 - Claude and Codex session names can use letters (any language), digits, spaces and `_ . @ + -`, up to 128 characters. The first character must be a letter, a digit or `_`. The bus cannot address a session with other characters in its name (for example quotes).
 - Codex: the thread id, or the exact session name. Codex cannot detect its own address (see [Limits](#limits)). The wake message tells the worker its address, and the worker passes it as `me`.
-- agy: the conversation id. `agy_capture.sh` prints it.
+- agy: the conversation id. `bus agy-capture` prints it.
 
 ### Give tasks from one session
 
@@ -161,15 +152,15 @@ Each tool also takes `me`. It is used only when the server cannot detect the ses
 
 ### Command line
 
-The same functions are in the `bus` command (`uv run bus ...`). The default sender is `user:cli`. Change it with `--as`.
+The same functions are in the `bus` command (`bus ...`). The default sender is `user:cli`. Change it with `--as`.
 
 ```sh
-uv run bus status                      # counts by state, oldest record of each state
-uv run bus task list
-uv run bus task create codex:<thread> "Add tests" --body-file task.md
-uv run bus send claude:<name> "Please check task 3"
-uv run bus sweep --dry-run             # show what the sweep would do
-uv run bus gc                          # report folders with no task (dry run)
+bus status                      # counts by state, oldest record of each state
+bus task list
+bus task create codex:<thread> "Add tests" --body-file task.md
+bus send claude:<name> "Please check task 3"
+bus sweep --dry-run             # show what the sweep would do
+bus gc                          # report folders with no task (dry run)
 ```
 
 ## Cleanup
@@ -193,9 +184,9 @@ The sweep ends and deletes records after their end time:
 2. **Optional:** an OS timer runs the sweep every minute when no session is open:
 
    ```sh
-   uv run bus timer install           # shows what it will do; changes nothing
-   uv run bus timer install --apply   # macOS: launchd agent; Linux: systemd user timer
-   uv run bus timer uninstall --apply
+   bus timer install           # shows what it will do; changes nothing
+   bus timer install --apply   # macOS: launchd agent; Linux: systemd user timer
+   bus timer uninstall --apply
    ```
 
    On other systems, `bus timer install` prints the cron or Task Scheduler steps.
@@ -226,6 +217,7 @@ Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are i
 | `retry_after` | 120 | Retry a failed delivery after this time (minimum 80) |
 | `max_attempts` | 5 | Delivery attempts before a message waits for its end |
 | `lock_ttl` | 120 | Sweep lock end after its last renewal (minimum 80) |
+| `argv_text` | `"pointer"` | Codex and agy sends: `"pointer"` puts only the sender, the ids and the recipient's address in the command arguments, and the agent reads the text with `bus_inbox`. `"full"` puts the whole text there (see [Security](#security)) |
 
 Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AGENT_BUS_TIMER=0` (no sweep timer in the MCP server).
 
@@ -233,7 +225,8 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 
 - **Same user, same computer.** The bus folder is mode 700, and `bus.db` and token files are mode 600. Any process of your user can read the bus and send messages into your sessions.
 - **A message starts a turn in the receiver's session.** The receiver can run tools. Give tasks only to sessions with permission settings that you accept for that work.
-- > **Warning: shared computers.** `codex queue` and `agy agentapi send-message` take the message text as a command argument. While the command runs, other users on the same computer can read the arguments with `ps`, unless `/proc` is mounted with `hidepid` (Linux). Do not send secrets in bus messages on a shared computer.
+- **Command arguments.** `codex queue` and `agy agentapi send-message` take their text as a command argument. While the command runs, other users on the same computer can read the arguments with `ps`, unless `/proc` is mounted with `hidepid` (Linux). So by default (`argv_text: "pointer"`), the bus sends them only a pointer: the sender, the task and message ids, and the recipient's address. The agent reads the text with `bus_inbox`. Claude sends use a socket and always carry the full text.
+  > **Warning:** do not set `argv_text` to `"full"` on a shared computer. Session names and addresses are still visible in the pointer.
 - The agy token file holds the agy send token for one conversation. The sweep deletes it after that agy process ends.
 - The `me` argument is trusted only when the server cannot detect the session's address. The log marks it as self-declared.
 
@@ -260,21 +253,25 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 2. If you installed the OS timer, remove it:
 
    ```sh
-   uv run bus timer uninstall --apply
+   bus timer uninstall --apply
    ```
 
-3. > **Warning:** the next step deletes all tasks, messages and reports.
+3. Remove the commands: `uv tool uninstall agent-bus`.
+
+4. > **Warning:** the next step deletes all tasks, messages and reports.
 
    Delete the bus folder: `~/.agent-bus` (or your `AGENT_BUS_DIR`).
 
 ## Development
 
 ```sh
-uv run pytest                          # 123 tests
+git clone https://github.com/scsnake/agent-bus && cd agent-bus
+uv sync
+uv run pytest                          # all tests
 uv run python tools/fault_check.py     # puts old bugs back; each must make its test fail
 ```
 
-The race tests open two connections to one database and force a bad order at a fixed point. DESIGN.md sections 7.6–7.8 list the review findings and their fixes.
+The race tests open two connections to one database and force a bad order at a fixed point. DESIGN.md sections 7.6–7.10 list the review and test findings and their fixes.
 
 ## Credits
 

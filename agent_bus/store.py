@@ -50,6 +50,10 @@ class Settings:
     retry_after: float = 120  # a failed delivery is tried again after this long (> DELIVERY_TIMEOUT)
     max_attempts: int = 5  # then it waits for its end time and bounces
     lock_ttl: float = 120  # the sweep lock ends this long after its last renewal (> one delivery timeout)
+    # Codex and agy sends put the text in process arguments, which other users of a shared host can read
+    # with ps. "pointer": send only the sender, the ids and the recipient's address; the agent reads the
+    # text with bus_inbox. "full": send the text itself. Claude sends use a socket, never arguments.
+    argv_text: str = "pointer"
 
     @classmethod
     def load(cls, root: Path) -> "Settings":
@@ -67,6 +71,8 @@ class Settings:
 
     def check(self):
         """A retry or a new sweep must never start while one delivery can still be running."""
+        if self.argv_text not in ("pointer", "full"):
+            raise ValueError(f"setting argv_text must be 'pointer' or 'full', not {self.argv_text!r}")
         for k in ("retry_after", "lock_ttl"):
             if getattr(self, k) < MIN_RETRY_AFTER:
                 raise ValueError(f"setting {k} must be at least {MIN_RETRY_AFTER} s (delivery timeout "

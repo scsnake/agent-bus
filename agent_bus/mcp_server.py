@@ -88,7 +88,7 @@ class Server:
 
     def me(self, args) -> str:
         if not self.detected and self.agent == "agy":
-            # The agy token file can appear after the server starts (agy_capture.sh runs later): try again.
+            # The agy token file can appear after the server starts (`bus agy-capture` runs later): try again.
             self.detected = detect_identity(self.agent, self.bus)
         if self.detected:
             return self.detected

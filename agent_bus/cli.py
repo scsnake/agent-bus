@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from . import ops
-from .deliver import check_platform, send
+from .deliver import agy_capture, check_platform, send
 from .store import Bus, BusError
 from .sweep import gc, maybe_sweep, run_sweep
 
@@ -59,6 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     tm = sub.add_parser("timer", help="optional OS timer that runs the sweep every minute. Dry run unless --apply")
     tm.add_argument("action", choices=("install", "uninstall", "status"))
     tm.add_argument("--apply", action="store_true")
+    sub.add_parser("agy-capture", help="agy only: register this agy conversation (run from the agy agent's shell tool)")
     k = sub.add_parser("gc", help="manual cleanup: report folders with no task. Dry run unless --apply")
     k.add_argument("--apply", action="store_true")
     return p
@@ -68,9 +69,11 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
     a = build_parser().parse_args(argv)
     b = bus or Bus()
     try:
-        if a.cmd not in ("sweep", "gc"):
+        if a.cmd not in ("sweep", "gc", "agy-capture"):
             maybe_sweep(b, deliver=deliver)
-        if a.cmd == "status":
+        if a.cmd == "agy-capture":
+            out(agy_capture(b.root))
+        elif a.cmd == "status":
             out(b.status())
         elif a.cmd == "send":
             m = send(b, a.who, a.to, a.text, task_id=a.task, deliver=deliver)

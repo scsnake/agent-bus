@@ -378,7 +378,7 @@ Built: package `agent_bus/` (standard library only, Python 3.11+), run with uv.
 | `agent_bus/sweep.py` | `sweep` (Rules 2, 3, 6 and log size), `maybe_sweep` (at most once a minute), `gc` (dry run by default) |
 | `agent_bus/mcp_server.py` | stdio MCP server, extends `poc0/bus_mcp.py`: `bus_whoami`, `bus_send`, `bus_inbox`, `bus_ack`, `task_create`, `task_get`, `task_list`, `task_claim`, `task_update`, `task_cancel`. Optional `me` argument only when identity is not detected; it must start with the server's own agent kind |
 | `agent_bus/cli.py` | `bus status / send / inbox / task create|get|list|claim|update|cancel / sweep [--dry-run] / gc [--apply]` |
-| `scripts/agy_capture.sh` | Per-conversation agy token file `$AGENT_BUS_DIR/agy/<conversation>.env` with the agy PID |
+| `bus agy-capture` (was `scripts/agy_capture.sh`, section 7.10) | Per-conversation agy token file `$AGENT_BUS_DIR/agy/<conversation>.env` with the agy PID |
 | `tests/` | 33 tests (`uv run pytest`): 19 for the sweep, 14 for the board, the MCP server and the CLI |
 
 Checks:
@@ -584,6 +584,15 @@ Issues found and fixed (`0358bfe`, `d49e798`, each with tests and fault rows):
 macOS `procStart` (checked after the fix): a UTC `asctime` string with second resolution, for example `"Sat Dec  5 15:50:41 2026"`. `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID)` gives `kp_proc.p_starttime` at offset 0 of `kinfo_proc`; `time.asctime(time.gmtime(tv_sec))` matched all 22 live sessions. Not built yet: macOS still uses the PID-only check.
 
 Windows (read on one host, not tested): `messagingSocketPath` is a named pipe (`\\.\pipe\LOCAL\cc-msg-<hex>`), `procStart` is a FILETIME integer, `pidDomain` is `win32:<host>`. Python's `os.kill(pid, 0)` on Windows sends `CTRL_C_EVENT` (value 0) to the process group, so `pid_alive()` must never run there. Version 0.1 refuses to start on Windows.
+
+### 7.10 Install as a uv tool, and pointer mode (2026-12-07)
+
+Two changes so that the bus can be installed with `uv tool install` and used on a shared host.
+
+1. **`bus agy-capture` replaces `scripts/agy_capture.sh`.** The wheel holds only `agent_bus/`, so an installed tool had no script to run. The agy agent runs `bus agy-capture` from its shell tool; the command inherits the `ANTIGRAVITY_*` variables from that shell. Same file and rules as the script: the conversation id is checked as a file name, the nearest `agy` parent process gives the PID, the file is written as a temporary file with `fchmod 600` before the token goes in (a default ACL replaces the open mode), then renamed. New: the command never prints the token. Tests: `tests/test_agy_capture.py`. The real process-tree test starts a shell through a symlink named `agy`: macOS kills a copy of `/bin/sh` (code signature).
+2. **Pointer mode (`argv_text`, default `"pointer"`).** `codex queue` and `agy agentapi send-message` take the text as a command argument, which other users can read on a host whose `/proc` has no `hidepid` (section 7.9). In pointer mode, the wake text for Codex and agy holds only the header (sender, task id), the message id and the recipient's address; the agent reads the text with `bus_inbox` and acks it. Task titles and bodies never reach the arguments. Claude sends use a socket and keep the full text. `"full"` keeps the old behavior for single-user hosts. Retries from the sweep take the same path. Tests: `tests/test_pointer.py`, with fake `codex` and `agy` commands that record their real arguments.
+
+Cost of pointer mode: one more tool call for the receiver, and the receiver must have the MCP tools. Sender and recipient addresses (session names) stay visible in the arguments.
 
 **POC 0 summary:** all three native methods deliver into an open, idle session and start a turn with no typing into a terminal. A busy agy session reads the message during its turn. A busy Codex session gets it at the next turn. A Claude session with only a background task takes it at once.
 

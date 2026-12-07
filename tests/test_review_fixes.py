@@ -861,19 +861,11 @@ def test_l1_bus_modes_under_default_acl(tmp_path):
 
 
 def test_l1_agy_token_mode_under_default_acl(tmp_path):
-    import shutil
-    import subprocess
+    from agent_bus.deliver import agy_capture
     root = acl_dir(tmp_path) / "bus"
-    agy = tmp_path / "bin" / "agy"  # a shell named agy: the script looks for an agy parent process
-    agy.parent.mkdir()
-    shutil.copy("/bin/sh", agy)
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "AGENT_BUS_DIR": str(root),
-           "ANTIGRAVITY_CSRF_TOKEN": "test-token", "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+    env = {"ANTIGRAVITY_CSRF_TOKEN": "test-token", "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
            "ANTIGRAVITY_CONVERSATION_ID": "c1"}
-    r = subprocess.run([str(agy), str(ROOT / "scripts" / "agy_capture.sh")], env=env, capture_output=True, text=True)
-    if r.returncode != 0 and "no agy parent" in r.stderr:
-        pytest.skip("this ps does not show the copied shell as agy")
-    assert r.returncode == 0, r.stderr
+    agy_capture(root, env=env, chain=[(os.getpid(), "agy")])
     assert "ANTIGRAVITY_CSRF_TOKEN=test-token" in (root / "agy" / "c1.env").read_text()
     assert private_modes(root) == []
 

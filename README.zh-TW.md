@@ -15,9 +15,8 @@
 1. 安裝 agent-bus，並在 Claude Code 與 Codex 註冊：
 
    ```sh
-   git clone <this repo> ~/agent-bus
-   cd ~/agent-bus && uv sync
-   BUS="$PWD/.venv/bin/agent-bus-mcp"
+   uv tool install git+https://github.com/scsnake/agent-bus
+   BUS="$(command -v agent-bus-mcp)"
    claude mcp add --scope user agent-bus -- "$BUS" --agent claude
    codex mcp add agent-bus -- "$BUS" --agent codex
    ```
@@ -41,7 +40,7 @@
 
 結果：Codex 工作階段會收到一則以 `[bus from claude:lead, task 1] New task 1` 開頭的訊息。Codex 認領任務、完成工作並回報。Claude 收到回報後繼續。
 
-要看任務看板，在 `~/agent-bus` 執行 `uv run bus task list`。agy 的設定見[安裝](#安裝)第 5 步。
+要看任務看板，執行 `bus task list`。agy 的設定見[安裝](#安裝)第 4 步。
 
 ## 運作方式
 
@@ -76,53 +75,45 @@
 
 ## 安裝
 
-1. 取得程式碼並建立環境：
+1. 安裝 `bus` 與 `agent-bus-mcp` 兩個命令：
 
    ```sh
-   git clone <this repo> agent-bus
-   cd agent-bus
-   uv sync
+   uv tool install git+https://github.com/scsnake/agent-bus
    ```
+
+   uv 會把兩個命令放在 `~/.local/bin`。之後要更新，執行 `uv tool upgrade agent-bus`。
 
    > **注意：** 在 Linux 上，`uv` 與各代理 CLI 常裝在 `~/.local/bin`。非登入 shell（例如 `ssh host cmd`）的 `PATH` 可能沒有這個資料夾。如果出現 "command not found"，請執行 `export PATH="$HOME/.local/bin:$PATH"`。
 
-2. 執行測試：
-
-   ```sh
-   uv run pytest
-   ```
-
-3. 在要用的每個 CLI 註冊 MCP 伺服器。請用你 clone 下來的絕對路徑。
+2. 在要用的每個 CLI 註冊 MCP 伺服器。請用絕對路徑：CLI 啟動 MCP 伺服器時，`PATH` 可能較短。
 
    > **警告：** 修改前先備份每個 CLI 的設定檔。
 
    ```sh
-   BUS="$PWD/.venv/bin/agent-bus-mcp"
+   BUS="$(command -v agent-bus-mcp)"
    claude mcp add --scope user agent-bus -- "$BUS" --agent claude
    codex mcp add agent-bus -- "$BUS" --agent codex
    ```
 
-   agy 則在 `~/.gemini/config/mcp_config.json` 的 `mcpServers` 下加入：
+   agy 則在 `~/.gemini/config/mcp_config.json` 的 `mcpServers` 下加入以下項目，`command` 填 `command -v agent-bus-mcp` 的輸出：
 
    ```json
    "agent-bus": {
-     "command": "/absolute/path/to/agent-bus/.venv/bin/agent-bus-mcp",
+     "command": "/home/you/.local/bin/agent-bus-mcp",
      "args": ["--agent", "agy"],
      "disabled": false
    }
    ```
 
-4. 開新的工作階段。第 3 步之前就開著的工作階段沒有這些工具。
+3. 開新的工作階段。第 2 步之前就開著的工作階段沒有這些工具。
 
-5. 每個要接任務的 agy 對話，請代理先執行一次：
+4. 每個要接任務的 agy 對話，請代理先執行一次：
 
    ```sh
-   sh /absolute/path/to/agent-bus/scripts/agy_capture.sh
+   bus agy-capture
    ```
 
-   agy 只把傳送用的 token 交給它的代理所執行的命令。這個指令稿把 token 存到 `~/.agent-bus/agy/<conversation id>.env`（權限 600）。該 agy 程序結束後，清理程序會刪除這個檔案。
-
-目前還沒有安裝指令稿。
+   agy 只把傳送用的 token 交給它的代理所執行的命令。這個命令把 token 存到 `~/.agent-bus/agy/<conversation id>.env`（權限 600），並印出這個對話的位址，但不會印出 token。該 agy 程序結束後，清理程序會刪除這個檔案。
 
 ## 使用
 
@@ -132,7 +123,7 @@
 - Claude Code：工作階段名稱。Claude 能自己偵測位址。
 - Claude 與 Codex 的工作階段名稱可用字母（任何語言）、數字、空格與 `_ . @ + -`，最多 128 個字元，第一個字元須是字母、數字或 `_`。名稱含其他字元（例如引號）的工作階段，匯流排無法定址。
 - Codex：thread id 或完整的工作階段名稱。Codex 無法偵測自己的位址（見[限制](#限制)）。喚醒訊息會告訴執行者它的位址，執行者再以 `me` 傳入。
-- agy：conversation id，`agy_capture.sh` 會印出來。
+- agy：conversation id，`bus agy-capture` 會印出來。
 
 ### 從一個工作階段分派任務
 
@@ -161,15 +152,15 @@
 
 ### 命令列
 
-同樣的功能也在 `bus` 命令中（`uv run bus ...`）。預設寄件者是 `user:cli`，可用 `--as` 改。
+同樣的功能也在 `bus` 命令中（`bus ...`）。預設寄件者是 `user:cli`，可用 `--as` 改。
 
 ```sh
-uv run bus status                      # 各狀態的數量，以及各狀態最舊的紀錄
-uv run bus task list
-uv run bus task create codex:<thread> "Add tests" --body-file task.md
-uv run bus send claude:<name> "Please check task 3"
-uv run bus sweep --dry-run             # 顯示清理程序會做什麼
-uv run bus gc                          # 沒有對應任務的報告資料夾（試跑）
+bus status                      # 各狀態的數量，以及各狀態最舊的紀錄
+bus task list
+bus task create codex:<thread> "Add tests" --body-file task.md
+bus send claude:<name> "Please check task 3"
+bus sweep --dry-run             # 顯示清理程序會做什麼
+bus gc                          # 沒有對應任務的報告資料夾（試跑）
 ```
 
 ## 清理
@@ -193,9 +184,9 @@ uv run bus gc                          # 沒有對應任務的報告資料夾（
 2. **可選：** 沒有工作階段開著時，由作業系統的計時器每分鐘執行：
 
    ```sh
-   uv run bus timer install           # 只顯示會做的事，不做任何變更
-   uv run bus timer install --apply   # macOS：launchd agent；Linux：systemd user timer
-   uv run bus timer uninstall --apply
+   bus timer install           # 只顯示會做的事，不做任何變更
+   bus timer install --apply   # macOS：launchd agent；Linux：systemd user timer
+   bus timer uninstall --apply
    ```
 
    在其他系統上，`bus timer install` 會印出 cron 或工作排程器的設定步驟。
@@ -226,6 +217,7 @@ uv run bus gc                          # 沒有對應任務的報告資料夾（
 | `retry_after` | 120 | 傳送失敗後多久重試（最小 80） |
 | `max_attempts` | 5 | 訊息改為等待到期前的傳送次數 |
 | `lock_ttl` | 120 | 清理鎖在最後一次續約後的有效時間（最小 80） |
+| `argv_text` | `"pointer"` | 傳給 Codex 與 agy 的內容：`"pointer"` 只在命令參數中放寄件者、編號與收件者位址，代理再用 `bus_inbox` 讀全文；`"full"` 放入全文（見[安全](#安全)） |
 
 環境變數：`AGENT_BUS_DIR`（匯流排資料夾，預設 `~/.agent-bus`）、`AGENT_BUS_TIMER=0`（MCP 伺服器不啟動清理計時器）。
 
@@ -233,7 +225,8 @@ uv run bus gc                          # 沒有對應任務的報告資料夾（
 
 - **同一個使用者、同一台電腦。** 匯流排資料夾權限是 700，`bus.db` 與 token 檔是 600。你這個使用者的任何程序都能讀取匯流排，也能送訊息到你的工作階段。
 - **一則訊息會在接收端開始一輪對話。** 接收端可以執行工具。只把任務交給權限設定適合這項工作的工作階段。
-- > **警告：共用電腦。** `codex queue` 與 `agy agentapi send-message` 把訊息文字當成命令參數。命令執行期間，同一台電腦的其他使用者可以用 `ps` 看到參數，除非 `/proc` 以 `hidepid` 掛載（Linux）。在共用電腦上不要用匯流排訊息傳送機密。
+- **命令參數。** `codex queue` 與 `agy agentapi send-message` 把文字當成命令參數。命令執行期間，同一台電腦的其他使用者可以用 `ps` 看到參數，除非 `/proc` 以 `hidepid` 掛載（Linux）。所以預設（`argv_text: "pointer"`）只傳一個指標給它們：寄件者、任務與訊息編號，以及收件者位址。代理再用 `bus_inbox` 讀全文。Claude 走 socket，一律傳送全文。
+  > **警告：** 在共用電腦上不要把 `argv_text` 設為 `"full"`。指標中仍看得到工作階段名稱與位址。
 - agy token 檔存有一個對話的 agy 傳送 token。該 agy 程序結束後，清理程序會刪除它。
 - 只有伺服器無法偵測工作階段位址時，才採用 `me` 參數，日誌會標記為自行宣告。
 
@@ -260,21 +253,25 @@ uv run bus gc                          # 沒有對應任務的報告資料夾（
 2. 如果裝了作業系統計時器，將它移除：
 
    ```sh
-   uv run bus timer uninstall --apply
+   bus timer uninstall --apply
    ```
 
-3. > **警告：** 下一步會刪除所有任務、訊息與報告。
+3. 移除命令：`uv tool uninstall agent-bus`。
+
+4. > **警告：** 下一步會刪除所有任務、訊息與報告。
 
    刪除匯流排資料夾：`~/.agent-bus`（或你設定的 `AGENT_BUS_DIR`）。
 
 ## 開發
 
 ```sh
-uv run pytest                          # 123 項測試
+git clone https://github.com/scsnake/agent-bus && cd agent-bus
+uv sync
+uv run pytest                          # 全部測試
 uv run python tools/fault_check.py     # 把舊錯誤放回去；每一個都必須讓對應測試失敗
 ```
 
-競態測試會對同一個資料庫開兩個連線，並在固定位置強制產生錯誤的執行順序。DESIGN.md 第 7.6–7.8 節列出審查發現與修正。
+競態測試會對同一個資料庫開兩個連線，並在固定位置強制產生錯誤的執行順序。DESIGN.md 第 7.6–7.10 節列出審查與測試的發現及修正。
 
 ## 致謝
 

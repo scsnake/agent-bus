@@ -5,7 +5,7 @@ Addresses:
                           message format are internal, from agent-intercom docs/live-push.md)
   codex:<thread-id|name>  codex queue --thread ... --message ...
   agy:<conversation-id>   agy agentapi send-message (hidden subcommand; needs a token file that the
-                          agy agent writes with scripts/agy_capture.sh)
+                          agy agent writes with `bus agy-capture`)
 """
 import glob
 import hashlib
@@ -150,10 +150,45 @@ def read_env_file(path: Path) -> dict:
     return out
 
 
+AGY_VARS = ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_CONVERSATION_ID")
+
+
+def agy_capture(root: Path, env=None, chain=None) -> dict:
+    """Write the agy token file for the calling conversation: $root/agy/<conversation>.env, mode 600.
+
+    Run by the agy agent itself (`bus agy-capture` from its shell tool): agy exports the ANTIGRAVITY_*
+    variables only there. The file holds the PID of the agy process, so the sweep deletes it when that
+    agy ends (DESIGN.md Rule 2). The token is never printed.
+    """
+    env = os.environ if env is None else env
+    missing = [k for k in AGY_VARS if not env.get(k)]
+    if missing:
+        raise BusError(f"{', '.join(missing)} not set: run `bus agy-capture` from the agy agent's shell tool")
+    conv = env["ANTIGRAVITY_CONVERSATION_ID"]
+    f = agy_token_file(root, conv)  # checks the conversation id: it becomes a file name
+    chain = parent_chain() if chain is None else chain
+    agy_pid = next((pid for pid, comm in chain if comm.endswith("agy")), None)
+    if agy_pid is None:
+        raise BusError("no agy parent process found: run `bus agy-capture` from the agy agent's shell tool")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    os.chmod(f.parent, 0o700)
+    tmp = f.parent / f".{conv}.env.tmp{os.getpid()}"
+    text = "".join(f"{k}={env[k]}\n" for k in AGY_VARS[:2]) + f"PID={agy_pid}\n"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)  # before the token goes in: a default ACL on a parent folder replaces the mode
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, f)
+    return {"conversation": conv, "address": f"agy:{conv}", "pid": agy_pid, "file": str(f)}
+
+
 def send_agy(conv: str, text: str, sender: str, root: Path) -> str:
     f = agy_token_file(root, conv)
     if not f.exists():
-        raise BusError(f"no token for agy conversation {conv}: the agy agent must run scripts/agy_capture.sh once")
+        raise BusError(f"no token for agy conversation {conv}: the agy agent must run `bus agy-capture` once")
     vals = read_env_file(f)
     if not pid_alive(vals.get("PID")):
         raise BusError(f"agy conversation {conv}: its agy process ended")
@@ -167,10 +202,20 @@ def send_agy(conv: str, text: str, sender: str, root: Path) -> str:
 
 # ---------- common ----------
 
-def deliver_raw(bus: Bus, recipient: str, text: str, sender: str) -> str:
+def pointer_text(sender: str, recipient: str, msg_id: str, task_id=None) -> str:
+    """The wake text when argv_text is "pointer": ids and addresses only, never the message text."""
+    return (f"{header(sender, task_id)} Message {msg_id} waits for you on agent-bus. Call bus_inbox to read it "
+            f"(your address is {recipient}: pass it as `me` if a tool shows you as unknown), then bus_ack it.")
+
+
+def deliver_raw(bus: Bus, recipient: str, text: str, sender: str, msg_id: str | None = None, task_id=None) -> str:
     kind, target = split_address(recipient)
     if kind == "claude":
         return send_claude(target, text, sender)
+    if bus.settings.argv_text == "pointer":  # codex and agy: the text would be in process arguments
+        if msg_id is None:
+            raise BusError("pointer mode needs the message id")
+        text = pointer_text(sender, recipient, msg_id, task_id)
     if kind == "codex":
         return send_codex(target, text, sender)
     return send_agy(target, text, sender, bus.root)
@@ -221,7 +266,7 @@ def attempt(bus: Bus, m: dict, deliver=None) -> dict:
     """
     if not bus.claim_attempt(m):
         return bus.message(m["id"])
-    fn = deliver or (lambda r, b, s: deliver_raw(bus, r, b, s))
+    fn = deliver or (lambda r, b, s: deliver_raw(bus, r, b, s, msg_id=m["id"], task_id=m["task_id"]))
     retry = m["attempts"] > 0
     try:
         fn(m["recipient"], m["body"], m["sender"])
