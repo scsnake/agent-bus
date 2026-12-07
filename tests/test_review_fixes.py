@@ -818,3 +818,75 @@ def test_c5_tmp_file_that_vanishes_during_cleanup(bus, clock, outbox, monkeypatc
     monkeypatch.setattr(pathlib.Path, "stat", stat)
     sweep(bus, liveness=lambda a: True, deliver=outbox)  # no error
     assert len(seen) == 2
+
+
+# ---------- Linux test on Ubuntu (2026-12-07): modes under a default ACL, timer PATH ----------
+
+ROOT = __import__("pathlib").Path(__file__).resolve().parent.parent
+
+
+def acl_dir(tmp_path):
+    """A folder with a default ACL that gives the group rwx, as some shared data folders have.
+
+    With a default ACL, Linux ignores the umask for new files. Skip where setfacl or ACLs are missing.
+    """
+    import shutil
+    import subprocess
+    if not shutil.which("setfacl"):
+        pytest.skip("setfacl is not installed")
+    d = tmp_path / "acl"
+    d.mkdir()
+    r = subprocess.run(["setfacl", "-d", "-m", "u::rwx,g::rwx,o::---", str(d)], capture_output=True)
+    old = os.umask(0o077)
+    try:
+        probe = d / "probe"
+        probe.mkdir()
+        inherited = probe.stat().st_mode & 0o070
+    finally:
+        os.umask(old)
+    if r.returncode != 0 or not inherited:
+        pytest.skip("no default ACL support here")
+    return d
+
+
+def private_modes(root):
+    """Paths under root (root included) that give any access to group or others."""
+    return [(str(p), oct(p.stat().st_mode & 0o777)) for p in [root, *root.rglob("*")] if p.stat().st_mode & 0o077]
+
+
+def test_l1_bus_modes_under_default_acl(tmp_path):
+    b = Bus(root=acl_dir(tmp_path) / "bus")
+    b.db.execute("PRAGMA wal_checkpoint")
+    assert private_modes(b.root) == []
+
+
+def test_l1_agy_token_mode_under_default_acl(tmp_path):
+    import shutil
+    import subprocess
+    root = acl_dir(tmp_path) / "bus"
+    agy = tmp_path / "bin" / "agy"  # a shell named agy: the script looks for an agy parent process
+    agy.parent.mkdir()
+    shutil.copy("/bin/sh", agy)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "AGENT_BUS_DIR": str(root),
+           "ANTIGRAVITY_CSRF_TOKEN": "test-token", "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+           "ANTIGRAVITY_CONVERSATION_ID": "c1"}
+    r = subprocess.run([str(agy), str(ROOT / "scripts" / "agy_capture.sh")], env=env, capture_output=True, text=True)
+    if r.returncode != 0 and "no agy parent" in r.stderr:
+        pytest.skip("this ps does not show the copied shell as agy")
+    assert r.returncode == 0, r.stderr
+    assert "ANTIGRAVITY_CSRF_TOKEN=test-token" in (root / "agy" / "c1.env").read_text()
+    assert private_modes(root) == []
+
+
+def test_l4_timer_path_without_tool_dir_on_path(tmp_path, monkeypatch):
+    """The install shell lacks ~/.local/bin on PATH: the unit still gets the folder that delivery uses."""
+    from agent_bus import deliver
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "codex").write_text("#!/bin/sh\n")
+    (tools / "codex").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setattr(deliver, "EXTRA_PATH", [str(tools)])
+    service = timer.plan("install", home=tmp_path, platform="linux")["write"]
+    text = next(v for k, v in service.items() if k.endswith(".service"))
+    assert f'Environment="PATH={tools}:/usr/bin:/bin:/usr/sbin:/sbin"' in text

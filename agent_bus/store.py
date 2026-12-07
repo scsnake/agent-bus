@@ -99,6 +99,7 @@ class Bus:
             self.settings = Settings.load(self.root)
         os.chmod(self.root, 0o700)
         (self.root / "tasks").mkdir(exist_ok=True)
+        os.chmod(self.root / "tasks", 0o700)  # a default ACL on a parent folder replaces the umask
         db = self.root / "bus.db"
         new = not db.exists()
         self.db = sqlite3.connect(db, timeout=BUSY_TIMEOUT, isolation_level=None)  # autocommit; explicit BEGIN when needed

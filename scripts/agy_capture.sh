@@ -18,10 +18,13 @@ umask 077
 mkdir -p "$root/agy"
 chmod 700 "$root" "$root/agy"
 f="$root/agy/$ANTIGRAVITY_CONVERSATION_ID.env"
+tmp="$root/agy/.$ANTIGRAVITY_CONVERSATION_ID.env.tmp$$"
+: > "$tmp"
+chmod 600 "$tmp"  # before the token goes in: a default ACL on a parent folder replaces the umask
 {
   printf 'ANTIGRAVITY_LS_ADDRESS=%s\n' "$ANTIGRAVITY_LS_ADDRESS"
   printf 'ANTIGRAVITY_CSRF_TOKEN=%s\n' "$ANTIGRAVITY_CSRF_TOKEN"
   printf 'PID=%s\n' "$agy_pid"
-} > "$root/agy/.$ANTIGRAVITY_CONVERSATION_ID.env.tmp$$"
-mv "$root/agy/.$ANTIGRAVITY_CONVERSATION_ID.env.tmp$$" "$f"
+} > "$tmp"
+mv "$tmp" "$f"
 echo "agent-bus: registered agy conversation $ANTIGRAVITY_CONVERSATION_ID (pid $agy_pid)"

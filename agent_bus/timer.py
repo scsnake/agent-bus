@@ -7,11 +7,11 @@ macOS: a launchd agent. Linux: a systemd user timer. Others: printed steps (cron
 Scheduler), never applied. Dry run unless apply=True.
 """
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+from . import deliver
 from .store import bus_dir
 
 LABEL = "io.github.agent-bus.sweep"
@@ -29,7 +29,9 @@ def sweep_command() -> list[str]:
 def _env() -> dict:
     # Redelivery calls codex and agy, so the timer needs the usual tool folders on PATH.
     # Only the folders of the agent CLIs and the system folders, not the whole shell PATH.
-    tools = [str(Path(w).parent) for w in (shutil.which(n) for n in ("codex", "agy", "claude")) if w]
+    # deliver.which(): the same lookup as delivery, so a shell without ~/.local/bin on PATH still finds them.
+    found = (deliver.which(n) for n in ("codex", "agy", "claude"))
+    tools = [str(Path(w).parent) for w in found if os.path.isabs(w)]
     path = os.pathsep.join(dict.fromkeys(tools + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]))
     env = {"PATH": path}
     # Folders that the bus and the agent CLIs read: the timer must see the same ones as the sessions.

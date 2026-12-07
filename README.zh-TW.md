@@ -6,11 +6,11 @@
 
 一個工作階段把任務交給另一個工作階段。接手的一方認領任務、完成工作，再回報結果。有事要做時，匯流排會喚醒該工作階段。你不必切到另一個終端機打字。
 
-> **狀態：早期概念驗證（0.1.0）。** 只在 macOS 上測試過，版本為 Claude Code 2.1.337、Codex CLI 0.174.0、agy 1.5.25。Linux 尚未測試，不支援 Windows。傳送方式用到各 CLI 中新加入、隱藏或內部的功能（見[限制](#限制)），任何一次 CLI 更新都可能讓它失效。
+> **狀態：早期概念驗證（0.1.0）。** 在 macOS 上測試過，版本為 Claude Code 2.1.337、Codex CLI 0.174.0、agy 1.5.25。在 Linux（Ubuntu，kernel 6.8）上，測試、建置與試執行（dry run）都通過，但尚未測試實際傳送。不支援 Windows。傳送方式用到各 CLI 中新加入、隱藏或內部的功能（見[限制](#限制)），任何一次 CLI 更新都可能讓它失效。
 
 ## 快速開始
 
-這個範例從一個 Claude Code 工作階段交一項任務給一個 Codex 工作階段。兩個工作階段在同一台 Mac、同一個測試 repo 中執行。
+這個範例從一個 Claude Code 工作階段交一項任務給一個 Codex 工作階段。兩個工作階段在同一台電腦（macOS 或 Linux）、同一個測試 repo 中執行。
 
 1. 安裝 agent-bus，並在 Claude Code 與 Codex 註冊：
 
@@ -64,7 +64,7 @@
 
 ## 需求
 
-- macOS（已測試）。Linux 可能可用，但尚未測試。
+- macOS（已測試），或 Linux（測試與試執行通過，尚未測試實際傳送）。
 - Python 3.11 以上，以及 [uv](https://docs.astral.sh/uv/)。
 - 下列 CLI 至少一個，並已登入：
   - Claude Code 2.1.224 以上（跨工作階段訊息）。
@@ -82,6 +82,8 @@
    cd agent-bus
    uv sync
    ```
+
+   > **注意：** 在 Linux 上，`uv` 與各代理 CLI 常裝在 `~/.local/bin`。非登入 shell（例如 `ssh host cmd`）的 `PATH` 可能沒有這個資料夾。如果出現 "command not found"，請執行 `export PATH="$HOME/.local/bin:$PATH"`。
 
 2. 執行測試：
 
@@ -127,6 +129,7 @@
 
 - 在任一工作階段請代理呼叫 `bus_whoami`。
 - Claude Code：工作階段名稱。Claude 能自己偵測位址。
+- Claude 與 Codex 的工作階段名稱可用字母（任何語言）、數字、空格與 `_ . @ + -`，最多 128 個字元，第一個字元須是字母、數字或 `_`。名稱含其他字元（例如引號）的工作階段，匯流排無法定址。
 - Codex：thread id 或完整的工作階段名稱。Codex 無法偵測自己的位址（見[限制](#限制)）。喚醒訊息會告訴執行者它的位址，執行者再以 `me` 傳入。
 - agy：conversation id，`agy_capture.sh` 會印出來。
 
@@ -195,6 +198,9 @@ uv run bus gc                          # 沒有對應任務的報告資料夾（
    ```
 
    在其他系統上，`bus timer install` 會印出 cron 或工作排程器的設定步驟。
+
+   - 請在找得到各代理 CLI 的 shell 中執行 `bus timer install`。計時器的 `PATH` 會包含這些 CLI 所在的資料夾，另外也會找 `~/.local/bin`、`/usr/local/bin` 與 `/opt/homebrew/bin`。
+   - Linux：systemd user timer 只在你登入時執行。若要在登出後也執行，請執行一次 `loginctl enable-linger`。
 
 ## 設定
 

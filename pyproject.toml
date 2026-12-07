@@ -18,5 +18,10 @@ dev = ["pytest>=8"]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+# An explicit list: hatchling reads .gitignore but not .git/info/exclude, so untracked files would go in.
+[tool.hatch.build.targets.sdist]
+include = ["/agent_bus", "/tests", "/tools", "/scripts", "/poc0", "/README.md", "/README.zh-TW.md",
+           "/DESIGN.md", "/LICENSE", "/uv.lock", "/.gitignore"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

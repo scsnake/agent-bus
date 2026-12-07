@@ -56,6 +56,9 @@ F = [
  ("c4 old report kept", "agent_bus/store.py", "commit=lambda: self._drop_report(task_id, old_path)", "commit=None", "test_c4_new_report"),
  ("c5 rotate not tolerant", "agent_bus/sweep.py", "    except FileNotFoundError:\n        pass", "    except ZeroDivisionError:\n        pass", "test_c5_log"),
  ("c5 tmp cleanup not tolerant", "agent_bus/sweep.py", "        except FileNotFoundError:  # another sweep", "        except ZeroDivisionError:  # another sweep", "test_c5_tmp"),
+ ("l1 tasks mode not set", "agent_bus/store.py", "        os.chmod(self.root / \"tasks\", 0o700)", "        pass", "test_l1_bus"),
+ ("l1 agy token mode not set", "scripts/agy_capture.sh", "chmod 600 \"$tmp\"", "# chmod 600 \"$tmp\"", "test_l1_agy"),
+ ("l4 timer PATH no fallback", "agent_bus/timer.py", "    found = (deliver.which(n) for n", "    found = (__import__('shutil').which(n) or n for n", "test_l4_"),
  ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),
 ]
 import os

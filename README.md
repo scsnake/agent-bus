@@ -6,11 +6,11 @@ A local task bus between AI coding agent sessions: **Claude Code**, **Codex CLI*
 
 One session gives a task to another session. The worker claims the task, does the work and reports the result. The bus wakes each session when it has something to do. You do not type into the other terminal.
 
-> **Status: early proof of concept (0.1.0).** Tested on macOS only, with Claude Code 2.1.337, Codex CLI 0.174.0 and agy 1.5.25. Linux is not tested yet. Windows is not supported. The send methods use features that are new, hidden or internal in each CLI (see [Limits](#limits)). They can change in any CLI update.
+> **Status: early proof of concept (0.1.0).** Tested on macOS, with Claude Code 2.1.337, Codex CLI 0.174.0 and agy 1.5.25. On Linux (Ubuntu, kernel 6.8), the tests, the build and the dry runs pass. Live sends are not tested on Linux yet. Windows is not supported. The send methods use features that are new, hidden or internal in each CLI (see [Limits](#limits)). They can change in any CLI update.
 
 ## Quick start
 
-This example gives one task from a Claude Code session to a Codex session. Both sessions run on one Mac, in one test repo.
+This example gives one task from a Claude Code session to a Codex session. Both sessions run on one computer (macOS or Linux), in one test repo.
 
 1. Install agent-bus and register it in Claude Code and Codex:
 
@@ -64,7 +64,7 @@ The full design is in [DESIGN.md](DESIGN.md).
 
 ## Requirements
 
-- macOS (tested). Linux may work but is not tested.
+- macOS (tested), or Linux (tests and dry runs pass; live sends not tested yet).
 - Python 3.11 or later, and [uv](https://docs.astral.sh/uv/).
 - One or more of these CLIs, logged in:
   - Claude Code 2.1.224 or later (cross-session messaging).
@@ -82,6 +82,8 @@ The package has no runtime dependencies. It uses only the Python standard librar
    cd agent-bus
    uv sync
    ```
+
+   > **Note:** on Linux, `uv` and the agent CLIs are often in `~/.local/bin`. A non-login shell (for example `ssh host cmd`) may not have that folder on `PATH`. If you get "command not found", run `export PATH="$HOME/.local/bin:$PATH"`.
 
 2. Check the tests:
 
@@ -127,6 +129,7 @@ There is no install script yet.
 
 - In any session, ask the agent to call `bus_whoami`.
 - Claude Code: the session name. Claude detects its own address.
+- Claude and Codex session names can use letters (any language), digits, spaces and `_ . @ + -`, up to 128 characters. The first character must be a letter, a digit or `_`. The bus cannot address a session with other characters in its name (for example quotes).
 - Codex: the thread id, or the exact session name. Codex cannot detect its own address (see [Limits](#limits)). The wake message tells the worker its address, and the worker passes it as `me`.
 - agy: the conversation id. `agy_capture.sh` prints it.
 
@@ -195,6 +198,9 @@ The sweep ends and deletes records after their end time:
    ```
 
    On other systems, `bus timer install` prints the cron or Task Scheduler steps.
+
+   - Run `bus timer install` from a shell that finds the agent CLIs. The timer gets their folders on its `PATH`. It also looks in `~/.local/bin`, `/usr/local/bin` and `/opt/homebrew/bin`.
+   - Linux: a systemd user timer runs only while you are logged in. To run it when you are logged out, run `loginctl enable-linger` once.
 
 ## Settings
 
