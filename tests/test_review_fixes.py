@@ -901,13 +901,18 @@ def claude_registry(tmp_path, monkeypatch, **fields):
 def needs_proc():
     from agent_bus.deliver import proc_start
     if proc_start(os.getpid()) is None:
-        pytest.skip("no /proc start time on this system")
+        pytest.skip("proc_start(os.getpid()) is None: no start-time check on this system")
     return proc_start(os.getpid())
+
+
+def other_start(start):
+    """A start time in the same format as start, but a different one (Linux: ticks; macOS: a UTC date)."""
+    return str(int(start) + 1) if start.isdigit() else "Thu Jan  1 00:00:00 1970"
 
 
 def test_l2_stale_entry_for_reused_pid_is_not_live(bus, tmp_path, monkeypatch):
     start = needs_proc()
-    claude_registry(tmp_path, monkeypatch, procStart=str(int(start) + 1))  # the PID now runs another process
+    claude_registry(tmp_path, monkeypatch, procStart=other_start(start))  # the PID now runs another process
     assert liveness(bus, "claude:w1") is False
     claude_registry(tmp_path, monkeypatch, procStart=start)
     assert liveness(bus, "claude:w1") is True
@@ -926,7 +931,7 @@ def test_l2_identity_skips_stale_entry(tmp_path, monkeypatch):
     from agent_bus import deliver
     start = needs_proc()
     monkeypatch.setattr(deliver, "parent_chain", lambda: [(os.getpid(), "claude")])
-    claude_registry(tmp_path, monkeypatch, procStart=str(int(start) + 1))
+    claude_registry(tmp_path, monkeypatch, procStart=other_start(start))
     assert deliver.detect_identity("claude") is None
     claude_registry(tmp_path, monkeypatch, procStart=start)
     assert deliver.detect_identity("claude") == "claude:w1"
@@ -949,6 +954,63 @@ def test_l2_proc_start_is_the_start_time(tmp_path):
         start = proc_start(p.pid)
         assert start is not None and start.isdigit()
         assert abs(int(start) - up * tick) < 2 * tick  # the child started less than 2 s ago
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_l2_start_compare_ignores_space_padding(bus, tmp_path, monkeypatch):
+    from agent_bus import deliver
+    monkeypatch.setattr(deliver, "proc_start", lambda pid: "Sat Dec 5 15:50:41 2026")
+    claude_registry(tmp_path, monkeypatch, procStart="Sat Dec  5 15:50:41 2026")  # the day padded with a space
+    assert liveness(bus, "claude:w1") is True
+    claude_registry(tmp_path, monkeypatch, procStart="Sat Dec  5 15:50:42 2026")  # one second later: another process
+    assert liveness(bus, "claude:w1") is False
+
+
+def test_l2_darwin_start_from_sysctl(monkeypatch):
+    """The macOS branch with a fake libc, so it runs on every system. The time zone is not UTC on purpose."""
+    import ctypes
+    import struct
+    import time
+    from agent_bus.oslayer import posix
+    zone = hasattr(time, "tzset")  # Windows has no tzset: the test runs, but in the local time zone
+    if zone:
+        monkeypatch.setenv("TZ", "Asia/Taipei")
+        time.tzset()
+    calls, sec = [], 1796485841  # Sat Dec  5 15:50:41 2026 UTC
+
+    class Libc:
+        def sysctl(self, mib, n, buf, size_ref, newp, newlen):
+            calls.append(list(mib)[:n])
+            if mib[3] == 404:  # a dead PID: no entry
+                size_ref._obj.value = 0
+                return 0
+            ctypes.memmove(buf, struct.pack("qi", sec, 81324), 12)
+            size_ref._obj.value = 648
+            return 0
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: Libc())
+    try:
+        assert posix.darwin_start(11595) == "Sat Dec  5 15:50:41 2026"
+        assert calls == [[1, 14, 1, 11595]]  # CTL_KERN, KERN_PROC, KERN_PROC_PID, pid
+        assert posix.darwin_start(404) is None
+        assert posix.darwin_start("x") is None
+    finally:
+        monkeypatch.undo()
+        if zone:
+            time.tzset()
+
+
+@pytest.mark.skipif(__import__("sys").platform != "darwin", reason="macOS only")
+def test_l2_darwin_start_matches_ps():
+    """Checked against ps, not against proc_start itself."""
+    import subprocess
+    from agent_bus.deliver import proc_start
+    p = subprocess.Popen(["sleep", "5"])
+    try:
+        env = dict(os.environ, TZ="UTC", LC_ALL="C")
+        ps = subprocess.run(["ps", "-o", "lstart=", "-p", str(p.pid)], env=env, capture_output=True, text=True).stdout
+        assert " ".join(proc_start(p.pid).split()) == " ".join(ps.split())
     finally:
         p.kill()
         p.wait()

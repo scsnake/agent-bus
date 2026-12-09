@@ -2,6 +2,8 @@
 import os
 import socket
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 
@@ -16,11 +18,35 @@ def pid_alive(pid) -> bool:
 
 
 def proc_start(pid) -> str | None:
-    """Linux: field 22 of /proc/<pid>/stat (clock ticks after boot). macOS: None (no check yet)."""
+    """The process start time as Claude Code writes it in procStart, or None when it cannot be read.
+
+    Linux: field 22 of /proc/<pid>/stat (clock ticks after boot).
+    macOS: kinfo_proc.kp_proc.p_starttime from sysctl, as a UTC asctime string (second resolution).
+    """
+    if sys.platform == "darwin":
+        return darwin_start(pid)
     try:
         stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
         return stat[stat.rindex(")") + 2:].split()[19]  # comm can hold spaces and ')': split after the last ')'
     except (OSError, ValueError, TypeError, IndexError):
+        return None
+
+
+def darwin_start(pid) -> str | None:
+    """macOS: sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid) gives a kinfo_proc. Its first field,
+    kp_proc.p_un.__p_starttime, is a struct timeval: tv_sec is the first 8 bytes. None for a dead PID."""
+    import ctypes
+    import ctypes.util
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 4)(1, 14, 1, int(pid))  # CTL_KERN, KERN_PROC, KERN_PROC_PID
+        buf = ctypes.create_string_buffer(1024)  # kinfo_proc is 648 bytes
+        size = ctypes.c_size_t(len(buf))
+        if libc.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) != 0 or size.value < 16:
+            return None
+        sec = ctypes.c_long.from_buffer_copy(buf.raw[:8]).value
+        return time.asctime(time.gmtime(sec)) if sec > 0 else None
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         return None
 
 

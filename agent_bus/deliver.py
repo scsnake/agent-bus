@@ -59,7 +59,9 @@ def entry_alive(e: dict) -> bool:
     if not pid_alive(e.get("pid")):
         return False
     want, now = e.get("procStart"), proc_start(e.get("pid"))
-    return want is None or now is None or str(want) == now
+    if want is None or now is None:
+        return True
+    return " ".join(str(want).split()) == " ".join(now.split())  # same text; macOS pads the day with a space
 
 
 # Targets go into file names (agy token files) and command arguments, so they are checked before
