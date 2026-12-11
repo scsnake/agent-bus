@@ -57,6 +57,9 @@ class Settings:
     # with ps. "pointer": send only the sender, the ids and the recipient's address; the agent reads the
     # text with bus_inbox. "full": send the text itself. Claude sends use a socket, never arguments.
     argv_text: str = "pointer"
+    # This device's name in cross-device addresses (<device>/<kind>:<target>, DESIGN.md 9.1). Not used for
+    # delivery yet (9.8 phase 0); "local" until the device joins a relay.
+    device_id: str = "local"
 
     @classmethod
     def load(cls, root: Path) -> "Settings":
@@ -71,8 +74,10 @@ class Settings:
                 if k not in types:
                     raise ValueError(f"{f}: unknown setting {k!r}")
                 want = types[k]
-                # bool is an int in Python, and int(2.5) is 2: refuse both, do not round.
-                if isinstance(v, bool) or (want is int and isinstance(v, float) and not v.is_integer()):
+                # bool is an int in Python, and int(2.5) is 2: refuse both, do not round. A text setting
+                # takes only text: str(5) would make a number into a device name.
+                if isinstance(v, bool) or (want is int and isinstance(v, float) and not v.is_integer()) \
+                        or (want is str and not isinstance(v, str)):
                     raise ValueError(f"{f}: setting {k!r} must be a {want.__name__}, not {v!r}")
                 try:
                     setattr(s, k, want(v))
@@ -85,13 +90,17 @@ class Settings:
         """Every time and count is a finite number above 0: NaN, inf, 0 or a negative value would make records
         end at once or never, and the sweep run never or all the time. A retry or a new sweep must never
         start while one delivery can still be running."""
-        for k, v in vars(self).items():
-            if k == "argv_text":
+        for f in fields(self):
+            if f.type not in (int, float):
                 continue
+            k, v = f.name, getattr(self, f.name)
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
                 raise ValueError(f"setting {k} must be a finite number above 0, not {v!r}")
         if self.argv_text not in ("pointer", "full"):
             raise ValueError(f"setting argv_text must be 'pointer' or 'full', not {self.argv_text!r}")
+        from .address import DEVICE_RE  # address imports store
+        if not isinstance(self.device_id, str) or not DEVICE_RE.fullmatch(self.device_id):
+            raise ValueError(f"setting device_id must be 1-32 of a-z, 0-9 and '-' (not first), not {self.device_id!r}")
         for k in ("retry_after", "lock_ttl"):
             if getattr(self, k) < MIN_RETRY_AFTER:
                 raise ValueError(f"setting {k} must be at least {MIN_RETRY_AFTER} s (delivery timeout "

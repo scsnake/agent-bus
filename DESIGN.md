@@ -45,7 +45,7 @@ Scope:
    Built 2026-12-11 (9.8 phase 0, 7.14): `agent_bus/adapters/` has one module per CLI, with `KIND`, `ARGV_TEXT`, `send`, `liveness` and `identity`. Not built yet: `discover` and `state`. agy's `setup` is `bus agy-capture` (`adapters/agy.py`).
 4. **No personal values in code or defaults.** Device names, host names, paths and services come from the config file. Data goes in `$AGENT_BUS_DIR` (default `~/.agent-bus`). Examples in docs use neutral names, for example `laptop` and `server`.
 5. **Undocumented interfaces are marked and checked.** Each adapter checks the CLI version and its features at start. If a method fails, it uses the next choice and logs why. `bus doctor` shows which method works for each agent.
-   Not built yet: there is no version check, no fallback method and no `bus doctor`. Today each agent has one method, and a failed delivery is retried, then bounced to the sender.
+   Not built yet: there is no version check and no fallback method. `bus doctor` (7.16) shows each CLI's path and version, but does not compare the version with a known list. Today each agent has one method, and a failed delivery is retried, then bounced to the sender.
 6. **Safe defaults for a stranger.**
    - Delivery into a session is off until the user turns it on for that agent.
    - Only listed senders are accepted.
@@ -699,6 +699,19 @@ Four more items of 9.8 phase 0. After each step: all tests, then `tools/fault_ch
 
 Results on macOS after step 4: 242 passed, 3 skipped (Linux only). Fault rows: 144 of 148 caught; the 4 misses are the Linux-only rows. After steps 1–3: 136 of 140, 139 of 143, 142 of 146, with the same 4 misses.
 
+### 7.16 Phase 0, last items (2026-12-11)
+
+The last four items of 9.8 phase 0. After each step: all tests, then `tools/fault_check.py`. Tests: `tests/test_service.py`.
+
+| Step | Change | Tests, fault rows |
+|---|---|---|
+| 1 | Service layer: `ops` has every bus operation, now also `status`, `send_message`, `inbox` and `ack`. `cli.py` and `mcp_server.py` only parse their input, find the caller's address and call one `ops` function. `bus inbox` and `bus_inbox` now give the same fields (`ops.INBOX_FIELDS`: the MCP tool gains `created_at` and `expires_at`; the CLI no longer prints every column) | `test_svc_cli_and_mcp_give_the_same_results`; `test_svc_front_ends_call_only_ops` (an AST check: no board call outside `ops` in the two front ends); 4 rows |
+| 2 | `device_id` in `Settings`, default `local`. 1 to 32 of `a`–`z`, `0`–`9` and `-`, not `-` first (`address.DEVICE_RE`), so it cannot hold `/` or `:`. Not used for delivery yet; `bus_whoami` shows it. A text setting now takes only text from `config.json` (`5` is not the name `"5"`) | `test_dev_*` (19 cases); 5 rows |
+| 3 | `bus doctor` (`agent_bus/doctor.py`): the folder access (POSIX: no group or other bits on the folder, `tasks` and `bus.db`; Windows: the `.acl-set` mark, `oslayer.private_problem`), the settings (a bad `config.json` is a finding, not a crash), `bus.db` (WAL, counts), the last sweep, the OS timer, and the path and `--version` of each CLI. A CLI that is not installed, and no OS timer, only inform. A failed check gives exit 1. The folder checks run before the bus is opened, because opening sets the folder mode again | `test_doc_*` (7 tests, a fake runner: no real CLI runs); 8 rows |
+| 4 | `cli.run` and `hooks.run` close the `Bus` they opened, also after an error. `hooks.run` also closes the `Bus` that it opens only to log an error. A `Bus` from the caller stays open | `test_close_*` (9 cases); 5 rows |
+
+Results on macOS after step 4: 280 passed, 3 skipped (Linux only). Fault rows: 166 of 170 caught; the 4 misses are the Linux-only rows. After steps 1–3: 148 of 152, 153 of 157, 161 of 165, with the same 4 misses. `bus doctor` on the real Mac bus: all checks pass; no OS timer (information only).
+
 ## 8. Later: team init command
 
 Status: requested 2026-12-07, do after POC 2. Not part of POC 0–2.
@@ -889,7 +902,7 @@ Each phase ends with all unit tests and fault rows passing on macOS, Linux and W
 
 **Phase 0: refactors in the local code (no schema change).** Useful before a public release even with no cross-device work.
 
-Status 2026-12-11: the first three items are done (7.14). From the small items: `tmp_name()` in `agy_capture` (7.14); the in-call sweep, `--agent` in `main()`, the `Settings` checks and the one-transaction `create_task` (7.15). Open: the service layer, `device_id`, `bus doctor`, and closing the `Bus` in `cli.run` and `hooks.run`.
+Status 2026-12-11: done. The first three items (7.14); the small items (7.14, 7.15); the service layer, `device_id`, the first `bus doctor` and closing the `Bus` in `cli.run` and `hooks.run` (7.16). Not built from the adapter interface: `discover` and `state` (1.1 rule 3).
 
 - `agent_bus/address.py`: `parse_address`, `format_address`, `routable`, `header`, `split_address`. It still refuses a device part.
 - `agent_bus/adapters/{claude,codex,agy}.py` with one interface (`discover`, `state`, `send`, `identity`, `setup`; 1.1 rule 3), and `agent_bus/delivery.py` (queue, attempt, pointer text). `deliver.py` goes away. `check_platform` and `utf8_stdio` move to `oslayer`.

@@ -1,7 +1,8 @@
 """bus: command line for agent-bus (DESIGN.md 3.1).
 
 Every command that changes the board takes --as <address> (default user:cli). A user:* sender
-gets no notices back, because it has no session to deliver to.
+gets no notices back, because it has no session to deliver to. Each bus operation is one call to the
+service layer (ops), the same call as in the MCP server.
 """
 import argparse
 import json
@@ -10,7 +11,6 @@ from pathlib import Path
 
 from . import ops
 from .adapters.agy import agy_capture
-from .delivery import send
 from .oslayer import check_platform
 from .store import Bus, BusError
 from .sweep import gc, maybe_sweep, run_sweep
@@ -66,6 +66,8 @@ def build_parser() -> argparse.ArgumentParser:
     hk = sub.add_parser("hook", help="Claude Code hooks for bus workers: reads the hook JSON on stdin; always exits 0")
     hk.add_argument("kind", choices=("pretool", "stop"))
     sub.add_parser("agy-capture", help="agy only: register this agy conversation (run from the agy agent's shell tool)")
+    sub.add_parser("doctor", help="check this device's bus: settings, folder access, bus.db, timer and the CLIs. "
+                                  "Exit 1 when a check fails")
     k = sub.add_parser("gc", help="manual cleanup: report folders with no task. Dry run unless --apply")
     k.add_argument("--apply", action="store_true")
     return p
@@ -76,21 +78,25 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
     if a.cmd == "hook":  # before Bus(): the hook handles its own errors and must never fail the session
         from . import hooks
         return hooks.run(a.kind, sys.stdin, sys.stdout, bus=bus, deliver=deliver)
-    b = bus or Bus()
+    if a.cmd == "doctor":  # before Bus(): a bad config.json is one of its findings, not a crash
+        from . import doctor
+        r = doctor.run(bus.root if bus else None)
+        out(r)
+        return 0 if r["ok"] else 1
+    b = bus or Bus()  # a Bus that run() opened, run() closes (the caller closes its own)
     try:
         if a.cmd not in ("sweep", "gc", "agy-capture"):
             maybe_sweep(b, deliver=deliver)
         if a.cmd == "agy-capture":
             out(agy_capture(b.root))
         elif a.cmd == "status":
-            out(b.status())
+            out(ops.status(b))
         elif a.cmd == "send":
-            m = send(b, a.who, a.to, a.text, task_id=a.task, deliver=deliver)
-            out({"id": m["id"], "state": m["state"], "error": m["error"]})
+            out(ops.send_message(b, a.who, a.to, a.text, task_id=a.task, deliver=deliver))
         elif a.cmd == "inbox":
-            out(b.inbox(a.who))
+            out(ops.inbox(b, a.who))
         elif a.cmd == "ack":
-            out({"id": a.message_id, "state": b.ack(a.message_id, a.who)["state"]})
+            out(ops.ack(b, a.who, a.message_id))
         elif a.cmd == "task":
             if a.tcmd == "create":
                 body = a.body_file.read_text(encoding="utf-8") if a.body_file else a.body
@@ -126,6 +132,9 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
     except BusError as e:
         print(f"bus: {e}", file=sys.stderr)
         return 1
+    finally:
+        if bus is None:
+            b.close()
 
 
 def main():

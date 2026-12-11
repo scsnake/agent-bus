@@ -10,6 +10,7 @@ so the tests run the Windows code on macOS and Linux with a fake kernel32 (tests
                           without ".exe" on Windows, so "agy" and "claude" match on every system
   post_local(ep, data, t) write bytes to a local endpoint: a Unix socket path or a Windows named pipe
   private_dir(path, top)  make a folder private to this user (POSIX: mode 700; Windows: ACL on the top folder)
+  private_problem(p, top) None when private_dir (or write_private) made p private, else what is wrong
   write_private(path, s)  write a new file that only this user can read
   replace(src, dst)       os.replace, with retries on Windows while another process has a file open
   command(name, which)    the argv prefix that starts a CLI without a shell or a batch file
@@ -52,6 +53,10 @@ def post_local(endpoint: str, data: bytes, timeout: float = 10) -> None:
 
 def private_dir(path, top: bool = False) -> None:
     impl.private_dir(path, top)
+
+
+def private_problem(path, top: bool = False) -> str | None:
+    return impl.private_problem(path, top)
 
 
 def write_private(path, text: str) -> None:

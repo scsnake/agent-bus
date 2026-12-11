@@ -1,4 +1,7 @@
-"""Task operations with their wake messages and notices. Used by the CLI, the MCP server and the sweep.
+"""The service layer: every bus operation of the CLI and the MCP server (DESIGN.md 9.8, 7.16), and the task
+operations with their wake messages and notices (also used by the sweep and the hooks). cli.py and
+mcp_server.py only parse their input, find the caller's address and call one function here, so both give
+the same result for the same operation.
 
 Pattern for every change that sends a message (DESIGN.md 7.6):
 1. One write transaction: the conditional state change, plus the message row (state 'queued').
@@ -7,10 +10,29 @@ A crash between 1 and 2 loses nothing: the sweep tries queued messages again, an
 queued tasks whose start was never handled.
 """
 from .address import routable, split_address
-from .delivery import CUT_MARK, attempt, queue_message
+from .delivery import CUT_MARK, attempt, queue_message, send
 from .store import FINAL_TASK_STATES, MAX_MESSAGE_CHARS, Bus
 
 NOTIFY_STATES = ("blocked", "done", "failed")
+INBOX_FIELDS = ("id", "sender", "task_id", "body", "state", "created_at", "expires_at")
+
+
+def status(bus: Bus) -> dict:
+    return bus.status()
+
+
+def send_message(bus: Bus, who: str, to: str, text: str, task_id: int | None = None, deliver=None) -> dict:
+    m = send(bus, who, to, text, task_id=task_id, deliver=deliver)
+    return {"id": m["id"], "state": m["state"], "error": m["error"]}
+
+
+def inbox(bus: Bus, who: str) -> list[dict]:
+    """The unacknowledged messages to who, with the same fields for the CLI and the MCP server."""
+    return [{k: m[k] for k in INBOX_FIELDS} for m in bus.inbox(who)]
+
+
+def ack(bus: Bus, who: str, message_id: str) -> dict:
+    return {"id": message_id, "state": bus.ack(message_id, who)["state"]}
 
 
 def wake_text(t: dict) -> str:

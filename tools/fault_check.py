@@ -1,5 +1,5 @@
 """Fault check for the review fixes (DESIGN.md 7.6, 7.7, 7.8, 7.13), the platform fixes (7.9), the Windows layer (10)
-and phase 0 (7.14, 7.15).
+and phase 0 (7.14, 7.15, 7.16).
 
 Sections 7.6–7.9. For each fix: put the old behavior back in the source, run the tests for that fix, then restore the file.
 Each row must report CAUGHT (its tests fail with the fault). Run from anywhere: uv run python tools/fault_check.py
@@ -168,6 +168,28 @@ F = [
  ("p0 create_task two transactions", "agent_bus/ops.py", "    with bus.tx():  # the insert and the start commit together", f"    with {NULL}:  # the insert and the start commit together", "test_p0_create_task_failure"),
  ("p0 wake sent inside the tx", "agent_bus/ops.py", "            ev = _start(bus, t)\n", "            ev = _start(bus, t)\n            attempt(bus, ev[2], deliver) if ev and ev[2] else None\n", "test_p0_create_task_delivers_after"),
  ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),
+ ("svc cli inbox raw rows", "agent_bus/cli.py", "out(ops.inbox(b, a.who))", "out(b.inbox(a.who))", "test_svc_cli_and_mcp"),
+ ("svc mcp inbox own fields", "agent_bus/mcp_server.py", "return ops.inbox(b, me)", "return [{k: m[k] for k in (\"id\", \"sender\", \"task_id\", \"body\", \"state\")} for m in b.inbox(me)]", "test_svc_cli_and_mcp"),
+ ("svc mcp send full row", "agent_bus/mcp_server.py", "return ops.send_message(b, me, args[\"to\"], args[\"text\"], task_id=args.get(\"task_id\"), deliver=d)", "return __import__(\"agent_bus.delivery\").delivery.send(b, me, args[\"to\"], args[\"text\"], task_id=args.get(\"task_id\"), deliver=d)", "test_svc_cli_and_mcp"),
+ ("svc cli ack past ops", "agent_bus/cli.py", "out(ops.ack(b, a.who, a.message_id))", "out({\"id\": a.message_id, \"state\": b.ack(a.message_id, a.who)[\"state\"]})", "test_svc_front_ends"),
+ ("dev name not checked", "agent_bus/store.py", "        if not isinstance(self.device_id, str) or not DEVICE_RE.fullmatch(self.device_id):", "        if False:", "test_dev_bad_names"),
+ ("dev number taken as text", "agent_bus/store.py", " \\\n                        or (want is str and not isinstance(v, str)):", ":", "test_dev_bad_names"),
+ ("dev name may hold a slash", "agent_bus/address.py", "DEVICE_RE = re.compile(r\"[a-z0-9][a-z0-9-]{0,31}\")", "DEVICE_RE = re.compile(r\"[a-z0-9][a-z0-9/-]{0,31}\")", "test_dev_bad_names"),
+ ("dev check only at load", "agent_bus/store.py", "        from .address import DEVICE_RE  # address imports store\n        if not", "        from .address import DEVICE_RE  # address imports store\n        if True:\n            pass\n        elif not", "test_dev_check_refuses"),
+ ("dev whoami no device", "agent_bus/mcp_server.py", ",\n                    \"device\": b.settings.device_id}", "}", "test_dev_whoami"),
+ ("doc folder mode not checked", "agent_bus/oslayer/posix.py", "access (want 700, 600 for a file)\" if mode & 0o077 else None", "access (want 700, 600 for a file)\" if False else None", "test_doc_open_folder"),
+ ("doc acl mark not checked", "agent_bus/oslayer/windows.py", "    if top and not (Path(path) / ACL_MARK).exists():", "    if False:", "test_doc_windows_acl"),
+ ("doc bad config crashes", "agent_bus/doctor.py", "    except (ValueError, OSError) as e:\n        checks.append(check(\"settings\", False", "    except ZeroDivisionError as e:\n        checks.append(check(\"settings\", False", "test_doc_bad_settings"),
+ ("doc cli exit code ignored", "agent_bus/doctor.py", "    if code:\n        return check(f\"cli {name}\", False", "    if False:\n        return check(f\"cli {name}\", False", "test_doc_cli_error"),
+ ("doc cli timeout crashes", "agent_bus/doctor.py", "    except subprocess.TimeoutExpired:\n        return check(f\"cli {name}\", False", "    except ZeroDivisionError:\n        return check(f\"cli {name}\", False", "test_doc_cli_error"),
+ ("doc missing cli fails", "agent_bus/doctor.py", "return check(f\"cli {name}\", None, \"not installed", "return check(f\"cli {name}\", False, \"not installed", "test_doc_missing_cli"),
+ ("doc ok ignores failures", "agent_bus/doctor.py", "\"ok\": all(c[\"ok\"] is not False for c in checks)", "\"ok\": True", "test_doc_"),
+ ("doc exit 0 on failure", "agent_bus/cli.py", "        return 0 if r[\"ok\"] else 1", "        return 0", "test_doc_bad_settings"),
+ ("cls cli never closes", "agent_bus/cli.py", "    finally:\n        if bus is None:\n            b.close()\n", "", "test_close_cli_run_closes"),
+ ("cls cli closes a given bus", "agent_bus/cli.py", "        if bus is None:\n            b.close()", "        if True:\n            b.close()", "test_close_cli_run_keeps"),
+ ("cls hook never closes", "agent_bus/hooks.py", "        if b is not None and b is not bus:", "        if False:", "test_close_hook_closes"),
+ ("cls hook closes a given bus", "agent_bus/hooks.py", "        if b is not None and b is not bus:", "        if b is not None:", "test_close_hook_keeps"),
+ ("cls hook log bus not kept", "agent_bus/hooks.py", "            b = b or Bus()\n            b.log(", "            (b or Bus()).log(", "test_close_hook_closes_the_bus_it_opened_only"),
 ]
 import os
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")

@@ -242,6 +242,13 @@ def private_dir(path, top: bool = False) -> None:
     mark.write_text("icacls /inheritance:r, this user and SYSTEM only\n", encoding="utf-8")
 
 
+def private_problem(path, top: bool = False) -> str | None:
+    """bus doctor: the top folder needs the mark of a done private_dir; what is in it inherits that ACL."""
+    if top and not (Path(path) / ACL_MARK).exists():
+        return f"no {ACL_MARK} mark: the private ACL was not set (the next bus start sets it)"
+    return None
+
+
 def write_private(path, text: str) -> None:
     """The file inherits the private ACL of its folder (private_dir)."""
     with open(path, "w", encoding="utf-8", newline="") as f:

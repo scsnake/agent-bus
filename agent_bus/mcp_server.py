@@ -16,7 +16,7 @@ import threading
 from . import ops
 from .address import split_address
 from .adapters import claude
-from .delivery import detect_identity, send
+from .delivery import detect_identity
 from .oslayer import check_platform
 from .store import Bus, BusError
 from .sweep import maybe_sweep
@@ -134,14 +134,14 @@ class Server:
         if self.timer_thread is None or not self.timer_thread.is_alive():  # no timer (AGENT_BUS_TIMER=0, tests)
             maybe_sweep(b, deliver=d)
         if name == "bus_whoami":
-            return {"address": me, "detected": bool(self.detected), "agent": self.agent, "bus_dir": str(b.root)}
+            return {"address": me, "detected": bool(self.detected), "agent": self.agent, "bus_dir": str(b.root),
+                    "device": b.settings.device_id}
         if name == "bus_send":
-            m = send(b, me, args["to"], args["text"], task_id=args.get("task_id"), deliver=d)
-            return {"id": m["id"], "state": m["state"], "error": m["error"]}
+            return ops.send_message(b, me, args["to"], args["text"], task_id=args.get("task_id"), deliver=d)
         if name == "bus_inbox":
-            return [{k: m[k] for k in ("id", "sender", "task_id", "body", "state")} for m in b.inbox(me)]
+            return ops.inbox(b, me)
         if name == "bus_ack":
-            return {"id": args["message_id"], "state": b.ack(args["message_id"], me)["state"]}
+            return ops.ack(b, me, args["message_id"])
         if name == "task_create":
             return ops.create_task(b, me, args["to"], args["title"], args.get("body", ""), args.get("after") or (),
                                    deliver=d)

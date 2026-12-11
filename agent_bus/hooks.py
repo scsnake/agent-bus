@@ -172,7 +172,8 @@ def stop(bus: Bus, data: dict, deliver=None, plan: tuple[str, str] | None = None
 
 
 def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
-    """Entry for `bus hook <kind>`. Always exit 0: a hook error must never stop the session."""
+    """Entry for `bus hook <kind>`. Always exit 0: a hook error must never stop the session.
+    A Bus that this function opens, it closes (also after an error); the caller closes its own."""
     b = bus
     try:
         data = json.loads(stdin.read() or "{}")
@@ -193,7 +194,14 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
     except Exception as e:  # never break the session
         try:
             where = traceback.extract_tb(e.__traceback__)[-1]
-            (b or Bus()).log("hook_error", kind=kind, error=str(e)[:300], at=f"{Path(where.filename).name}:{where.lineno}")
+            b = b or Bus()
+            b.log("hook_error", kind=kind, error=str(e)[:300], at=f"{Path(where.filename).name}:{where.lineno}")
         except Exception:
             pass
+    finally:
+        if b is not None and b is not bus:
+            try:
+                b.close()
+            except Exception:
+                pass
     return 0

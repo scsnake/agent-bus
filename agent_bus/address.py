@@ -22,6 +22,8 @@ TARGET_RE = {
 
 
 DEVICE_SEP = "/"  # reserved: <device>/<kind>:<target> for cross-device delivery (DESIGN.md 9, 10.6)
+# The device part (Settings.device_id): no DEVICE_SEP, no ':', no leading '-'; it can go into file names.
+DEVICE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
 def split_address(address: str) -> tuple[str, str]:

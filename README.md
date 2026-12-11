@@ -164,6 +164,7 @@ bus --as claude:<name> inbox    # unacknowledged messages to that address
 bus --as claude:<name> ack <message id>
 bus sweep --dry-run             # show what the sweep would do
 bus gc                          # report folders with no task (dry run)
+bus doctor                      # check settings, folder access, bus.db, the timer and the CLIs
 ```
 
 ### Claude Code hooks (optional)
@@ -232,6 +233,7 @@ Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are i
 | `max_attempts` | 5 | Delivery attempts before a message waits for its end |
 | `lock_ttl` | 120 | Sweep lock end after its last renewal (minimum 80) |
 | `argv_text` | `"pointer"` | Codex and agy sends: `"pointer"` puts only the sender, the ids and the recipient's address in the command arguments, and the agent reads the text with `bus_inbox`. `"full"` puts the whole text there (see [Security](#security)) |
+| `device_id` | `"local"` | This device's name for cross-device delivery (not used yet). 1 to 32 of `a`–`z`, `0`–`9` and `-`, not `-` first |
 
 Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AGENT_BUS_TIMER=0` (no sweep timer in the MCP server).
 
@@ -252,7 +254,7 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 - **Do not rename a Claude worker during a task.** The bus stores the address `claude:<name>` in the task. After `/rename`, the session gets a new address, but the task still has the old one. The worker's `task_update` calls then fail, its inbox misses messages to the old name, and the sweep can orphan the task. Rename a session only when it owns no open task.
 - **Codex liveness is unknown.** A Codex task is orphaned only `orphan_hard` (1 h) after its lease ends.
 - **Approvals.** In default permission modes, each bus tool call can ask for approval. Unattended teams need an allow-list for the `agent-bus` tools.
-- **Not built yet:** an install and uninstall script, `bus doctor`, a sender allow list (DESIGN.md section 1.1, rule 6), a team start command (section 8), cross-device delivery (section 9), worktrees for parallel edits, and loop limits.
+- **Not built yet:** an install and uninstall script, the version checks of `bus doctor` (DESIGN.md section 1.1, rule 5), a sender allow list (rule 6), a team start command (section 8), cross-device delivery (section 9), worktrees for parallel edits, and loop limits.
 
 ## Uninstall
 

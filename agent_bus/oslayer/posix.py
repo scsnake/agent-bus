@@ -75,6 +75,12 @@ def private_dir(path, top: bool = False) -> None:
     os.chmod(path, 0o700)  # each time: a default ACL on a parent folder replaces the umask
 
 
+def private_problem(path, top: bool = False) -> str | None:
+    """Group or others can read, write or enter it (bus doctor)."""
+    mode = os.stat(path).st_mode & 0o777
+    return f"mode {mode:o}: group or others have access (want 700, 600 for a file)" if mode & 0o077 else None
+
+
 def write_private(path, text: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
