@@ -7,8 +7,9 @@ import sys
 
 import pytest
 
-from agent_bus import cli, deliver
-from agent_bus.deliver import agy_capture
+from agent_bus import cli, oslayer
+from agent_bus.adapters import agy as ad_agy
+from agent_bus.adapters.agy import agy_capture
 from agent_bus.store import Bus, BusError
 
 ENV = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "secret-token",
@@ -18,7 +19,7 @@ AGY = [(4242, "zsh"), (4243, "agy"), (1, "launchd")]
 
 @pytest.mark.skipif(os.name == "nt", reason="file modes: Windows uses the folder ACL (test_windows.py)")
 def test_cap1_writes_private_token_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(deliver, "proc_start", lambda pid: None)  # no start time: no START line
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)  # no start time: no START line
     root = tmp_path / "bus"
     root.mkdir()
     r = agy_capture(root, env=ENV, chain=AGY)
@@ -36,10 +37,10 @@ def test_cap1_result_has_no_token(tmp_path):
 
 
 def test_cap1_second_capture_replaces(tmp_path, monkeypatch):
-    monkeypatch.setattr(deliver, "proc_start", lambda pid: None)  # PID 9 is real on Linux (a kernel thread)
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)  # PID 9 is real on Linux (a kernel thread)
     agy_capture(tmp_path, env=ENV, chain=AGY)
     agy_capture(tmp_path, env={**ENV, "ANTIGRAVITY_CSRF_TOKEN": "new"}, chain=[(9, "agy")])
-    assert deliver.read_env_file(tmp_path / "agy" / "conv-1.env") == {
+    assert ad_agy.read_env_file(tmp_path / "agy" / "conv-1.env") == {
         "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "new", "PID": "9"}
 
 
@@ -66,7 +67,7 @@ def test_cap2_no_agy_parent(tmp_path):
 def test_cap3_cli_prints_no_token(tmp_path, monkeypatch, capsys):
     for k, v in ENV.items():
         monkeypatch.setenv(k, v)
-    monkeypatch.setattr(deliver, "parent_chain", lambda *a, **k: AGY)
+    monkeypatch.setattr(oslayer, "parent_chain", lambda *a, **k: AGY)
     assert cli.run(["agy-capture"], bus=Bus(root=tmp_path / "bus")) == 0
     out = capsys.readouterr().out
     assert json.loads(out)["address"] == "agy:conv-1"
@@ -96,6 +97,6 @@ def test_cap4_real_parent_chain(tmp_path):
     if r.returncode != 0 or "no agy parent" in r.stderr:
         pytest.skip(f"this ps does not show the copied shell as agy: {r.stderr.strip()[:100]}")
     shell = r.stdout.strip().splitlines()[-1].split("=")[1]
-    vals = deliver.read_env_file(tmp_path / "bus" / "agy" / "conv-1.env")
+    vals = ad_agy.read_env_file(tmp_path / "bus" / "agy" / "conv-1.env")
     assert vals["PID"] == shell
     assert "secret-token" not in r.stdout

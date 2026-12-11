@@ -14,8 +14,12 @@ so the tests run the Windows code on macOS and Linux with a fake kernel32 (tests
   replace(src, dst)       os.replace, with retries on Windows while another process has a file open
   command(name, which)    the argv prefix that starts a CLI without a shell or a batch file
   extra_path()            folders where the CLIs install themselves, for a short PATH
+  which(name)             the full path of a CLI: PATH first, then extra_path(); the bare name if not found
+  check_platform()        exit on an unsupported system, and switch stdin and stdout to UTF-8
 """
 import os
+import shutil
+import sys
 
 from . import posix, windows
 
@@ -64,3 +68,26 @@ def command(name: str, which) -> list[str]:
 
 def extra_path() -> list[str]:
     return impl.extra_path()
+
+
+def which(name: str) -> str:
+    return shutil.which(name) or shutil.which(name, path=os.pathsep.join(extra_path())) or name
+
+
+def check_platform() -> None:
+    """Exit at once on an unsupported system, and read and write UTF-8 on stdin and stdout.
+    Called first by every entry point."""
+    why = supported()
+    if why:
+        raise SystemExit(why)
+    utf8_stdio()
+
+
+def utf8_stdio() -> None:
+    """MCP, hooks and JSON output are UTF-8 with "\n" line ends. Windows Python uses the ANSI code page
+    (for example cp950) for pipes, and "\r\n" for text output."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace", newline="\n" if stream is not sys.stdin else None)
+        except (AttributeError, ValueError, OSError):  # not a text stream (tests), or already read from
+            pass

@@ -6,18 +6,11 @@ Pattern for every change that sends a message (DESIGN.md 7.6):
 A crash between 1 and 2 loses nothing: the sweep tries queued messages again, and start_ready finds
 queued tasks whose start was never handled.
 """
-from .deliver import CUT_MARK, attempt, queue_message, split_address
-from .store import FINAL_TASK_STATES, MAX_MESSAGE_CHARS, Bus, BusError
+from .address import routable, split_address
+from .delivery import CUT_MARK, attempt, queue_message
+from .store import FINAL_TASK_STATES, MAX_MESSAGE_CHARS, Bus
 
 NOTIFY_STATES = ("blocked", "done", "failed")
-
-
-def routable(address: str | None) -> bool:
-    try:
-        split_address(address or "")
-        return True
-    except BusError:
-        return False
 
 
 def wake_text(t: dict) -> str:
@@ -25,11 +18,6 @@ def wake_text(t: dict) -> str:
     return (f"New task {i}: {t['title']}. Call task_get({i}) for the details, task_claim({i}) to start, "
             f"and task_update({i}, state, note, report) to report (state: running, blocked, done or failed). "
             f"Your bus address is {to}: pass it as `me` if a tool shows you as unknown.")
-
-
-def _state_of(bus: Bus, task_id: int) -> str:
-    row = bus.db.execute("SELECT state FROM tasks WHERE id=?", (int(task_id),)).fetchone()
-    return row["state"] if row else "gone"
 
 
 def _start(bus: Bus, d: dict) -> tuple[str, int, dict | None] | None:
@@ -47,7 +35,7 @@ def _start(bus: Bus, d: dict) -> tuple[str, int, dict | None] | None:
                 return None
             m = None
             if routable(d["creator"]):
-                why = ", ".join(f"task {i} is {_state_of(bus, i)}" for i in ids)
+                why = ", ".join(f"task {i} is {bus.task_state(i)}" for i in ids)
                 m = queue_message(bus, "bus", d["creator"], f"task {d['id']} cannot start: {why}. "
                                   f"Cancel task {d['id']} or re-plan.", task_id=d["id"], cut=True)
         return "stuck", d["id"], m
@@ -60,12 +48,9 @@ def start_ready(bus: Bus, only_after: int | None = None) -> list[tuple[str, int,
     only_after: only the dependents of this task (called when it ends). The sweep calls it with None, which
     also recovers a start that a crash lost.
     """
-    # A woken task's dependencies are all done, and a stuck one's can never be: both are handled for good.
-    rows = bus.db.execute("SELECT id FROM tasks WHERE state='queued' AND woken_at IS NULL AND stuck_at IS NULL"
-                          " ORDER BY id").fetchall()
     events = []
-    for r in rows:
-        d = bus.task(r["id"])
+    for task_id in bus.unstarted_task_ids():
+        d = bus.task(task_id)
         if only_after is not None and only_after not in d["after"]:
             continue
         ev = _start(bus, d)

@@ -19,14 +19,14 @@ session address, the question) and opens the bus only when it may act.
   when the field is missing (seen 2026-12-07: at Stop time the transcript did not yet hold the turn's last
   message).
 """
-import glob
 import json
 import re
 import traceback
 from pathlib import Path
 
-from .deliver import claude_sessions_dir, entry_alive
-from .ops import routable, update_task
+from .adapters import claude
+from .address import routable
+from .ops import update_task
 from .store import MAX_MESSAGE_CHARS, Bus, BusError
 
 ASK_TOOLS = ("AskUserQuestion",)
@@ -43,26 +43,10 @@ def session_address(session_id: str | None) -> str | None:
     """claude:<name> of the live registry entry with this session id, or None."""
     if not session_id:
         return None
-    for path in glob.glob(str(claude_sessions_dir() / "*.json")):
-        try:
-            with open(path, encoding="utf-8") as f:
-                e = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(e, dict):
-            continue
-        if e.get("sessionId") == session_id and e.get("name") and entry_alive(e):
-            address = f"claude:{e['name']}"
-            return address if routable(address) else None
+    for e in claude.find_entries(lambda e: e.get("sessionId") == session_id and e.get("name")):
+        address = f"claude:{e['name']}"
+        return address if routable(address) else None
     return None
-
-
-def owned_tasks(bus: Bus, address: str, states: tuple) -> list[dict]:
-    """Open tasks of this owner: claimed and running ones first, then blocked; oldest first in each."""
-    marks = ",".join("?" * len(states))
-    return [dict(r) for r in bus.db.execute(
-        f"SELECT * FROM tasks WHERE owner=? AND state IN ({marks}) "
-        "ORDER BY CASE state WHEN 'blocked' THEN 1 ELSE 0 END, id", (address, *states))]
 
 
 def question_tasks(tasks: list[dict], text: str) -> list[dict]:
@@ -87,7 +71,7 @@ def pretool(bus: Bus, data: dict, address: str | None = None) -> dict | None:
     if data.get("tool_name") not in ASK_TOOLS:
         return None
     address = address or session_address(data.get("session_id"))
-    tasks = owned_tasks(bus, address, ("claimed", "running", "blocked")) if address else []
+    tasks = bus.owned_tasks(address, ("claimed", "running", "blocked")) if address else []
     if not tasks:
         return None
     t = tasks[0]
@@ -171,7 +155,7 @@ def stop(bus: Bus, data: dict, deliver=None, plan: tuple[str, str] | None = None
     if not plan:
         return []
     address, text = plan
-    tasks = question_tasks(owned_tasks(bus, address, ("claimed", "running")), text)
+    tasks = question_tasks(bus.owned_tasks(address, ("claimed", "running")), text)
     room = MAX_MESSAGE_CHARS - len(AUTO_PREFIX) - len(CUT) - 300  # 300: notice header and prefix
     # Keep the end: the question is there.
     note = AUTO_PREFIX + (text if len(text) <= room else CUT + text[-room:])

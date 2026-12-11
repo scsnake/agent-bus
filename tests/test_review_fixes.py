@@ -11,9 +11,10 @@ from contextlib import contextmanager
 import pytest
 from conftest import DAY, HOUR
 
-from agent_bus import ops, timer
+from agent_bus import delivery, ops, oslayer, timer
+from agent_bus.address import split_address
 from agent_bus.cli import run
-from agent_bus.deliver import CUT_MARK, attempt, liveness, send, split_address
+from agent_bus.delivery import CUT_MARK, attempt, liveness, send
 from agent_bus.mcp_server import Server
 from agent_bus.store import DELIVERY_TIMEOUT, MAX_MESSAGE_CHARS, Bus, BusError, Settings, tmp_name
 from agent_bus.sweep import LOCK, run_sweep, sweep
@@ -701,7 +702,7 @@ def _hold_write_lock(root, clock, seconds=9):
 
 
 def test_c1_sent_but_save_waited_is_not_a_failed_attempt(bus, outbox):
-    from agent_bus.deliver import queue_message
+    from agent_bus.delivery import queue_message
     m = queue_message(bus, ORCH, W1, "hi")
     real, calls = bus.mark_delivered, []
 
@@ -716,7 +717,7 @@ def test_c1_sent_but_save_waited_is_not_a_failed_attempt(bus, outbox):
 
 
 def test_c1_save_never_possible_is_logged_not_failed(bus, outbox):
-    from agent_bus.deliver import queue_message
+    from agent_bus.delivery import queue_message
     m = queue_message(bus, ORCH, W1, "hi")
 
     def locked(mid):
@@ -728,7 +729,7 @@ def test_c1_save_never_possible_is_logged_not_failed(bus, outbox):
 
 
 def test_c2_attempt_time_is_taken_after_the_lock_wait(two, clock):
-    from agent_bus.deliver import queue_message
+    from agent_bus.delivery import queue_message
     a, _ = two
     m = queue_message(a, ORCH, W1, "hi")
     t0 = clock()
@@ -862,7 +863,7 @@ def test_l1_bus_modes_under_default_acl(tmp_path):
 
 
 def test_l1_agy_token_mode_under_default_acl(tmp_path):
-    from agent_bus.deliver import agy_capture
+    from agent_bus.adapters.agy import agy_capture
     root = acl_dir(tmp_path) / "bus"
     env = {"ANTIGRAVITY_CSRF_TOKEN": "test-token", "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
            "ANTIGRAVITY_CONVERSATION_ID": "c1"}
@@ -874,13 +875,12 @@ def test_l1_agy_token_mode_under_default_acl(tmp_path):
 @pytest.mark.skipif(os.name == "nt", reason="launchd and systemd files are built on those systems")
 def test_l4_timer_path_without_tool_dir_on_path(tmp_path, monkeypatch):
     """The install shell lacks ~/.local/bin on PATH: the unit still gets the folder that delivery uses."""
-    from agent_bus import deliver
     tools = tmp_path / "tools"
     tools.mkdir()
     (tools / "codex").write_text("#!/bin/sh\n")
     (tools / "codex").chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-    monkeypatch.setattr(deliver, "EXTRA_PATH", [str(tools)])
+    monkeypatch.setattr(oslayer, "extra_path", lambda: [str(tools)])
     service = timer.plan("install", home=tmp_path, platform="linux")["write"]
     text = next(v for k, v in service.items() if k.endswith(".service"))
     assert f'Environment="PATH={tools}:/usr/bin:/bin:/usr/sbin:/sbin"' in text
@@ -899,7 +899,7 @@ def claude_registry(tmp_path, monkeypatch, **fields):
 
 
 def needs_proc():
-    from agent_bus.deliver import proc_start
+    from agent_bus.oslayer import proc_start
     if proc_start(os.getpid()) is None:
         pytest.skip("proc_start(os.getpid()) is None: no start-time check on this system")
     return proc_start(os.getpid())
@@ -919,22 +919,20 @@ def test_l2_stale_entry_for_reused_pid_is_not_live(bus, tmp_path, monkeypatch):
 
 
 def test_l2_entry_without_start_time_uses_pid_only(bus, tmp_path, monkeypatch):
-    from agent_bus import deliver
     claude_registry(tmp_path, monkeypatch)  # no procStart field
     assert liveness(bus, "claude:w1") is True
     claude_registry(tmp_path, monkeypatch, procStart="999")
-    monkeypatch.setattr(deliver, "proc_start", lambda pid: None)  # a system without /proc: no check
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)  # a system without /proc: no check
     assert liveness(bus, "claude:w1") is True
 
 
 def test_l2_identity_skips_stale_entry(tmp_path, monkeypatch):
-    from agent_bus import deliver
     start = needs_proc()
-    monkeypatch.setattr(deliver, "parent_chain", lambda: [(os.getpid(), "claude")])
+    monkeypatch.setattr(oslayer, "parent_chain", lambda: [(os.getpid(), "claude")])
     claude_registry(tmp_path, monkeypatch, procStart=other_start(start))
-    assert deliver.detect_identity("claude") is None
+    assert delivery.detect_identity("claude") is None
     claude_registry(tmp_path, monkeypatch, procStart=start)
-    assert deliver.detect_identity("claude") == "claude:w1"
+    assert delivery.detect_identity("claude") == "claude:w1"
 
 
 @pytest.mark.skipif(not os.path.exists("/proc/uptime"), reason="Linux /proc only")
@@ -943,7 +941,7 @@ def test_l2_proc_start_is_the_start_time(tmp_path):
     import shutil
     import subprocess
     import time
-    from agent_bus.deliver import proc_start
+    from agent_bus.oslayer import proc_start
     needs_proc()
     prog = tmp_path / "a) b c"
     shutil.copy(shutil.which("sleep"), prog)
@@ -960,8 +958,7 @@ def test_l2_proc_start_is_the_start_time(tmp_path):
 
 
 def test_l2_start_compare_ignores_space_padding(bus, tmp_path, monkeypatch):
-    from agent_bus import deliver
-    monkeypatch.setattr(deliver, "proc_start", lambda pid: "Sat Dec 5 15:50:41 2026")
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: "Sat Dec 5 15:50:41 2026")
     claude_registry(tmp_path, monkeypatch, procStart="Sat Dec  5 15:50:41 2026")  # the day padded with a space
     assert liveness(bus, "claude:w1") is True
     claude_registry(tmp_path, monkeypatch, procStart="Sat Dec  5 15:50:42 2026")  # one second later: another process
@@ -1005,7 +1002,7 @@ def test_l2_darwin_start_from_sysctl(monkeypatch):
 def test_l2_darwin_start_matches_ps():
     """Checked against ps, not against proc_start itself."""
     import subprocess
-    from agent_bus.deliver import proc_start
+    from agent_bus.oslayer import proc_start
     p = subprocess.Popen(["sleep", "5"])
     try:
         env = dict(os.environ, TZ="UTC", LC_ALL="C")

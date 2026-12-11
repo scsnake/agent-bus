@@ -9,7 +9,7 @@ import pytest
 from conftest import HOUR
 
 from agent_bus import ops, timer
-from agent_bus.deliver import send
+from agent_bus.delivery import send
 from agent_bus.mcp_server import Server
 from agent_bus.store import Bus, Settings
 from agent_bus.sweep import claim_sweep, maybe_sweep, sweep

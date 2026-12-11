@@ -49,8 +49,10 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
     Every change is conditional on the row as it was read (a worker can update a task while the sweep
     runs), and its notice row is stored in the same transaction. Deliveries come last.
     """
-    from .deliver import attempt, liveness as real_liveness, queue_message, read_env_file, token_alive
-    from .ops import deliver_events, routable, start_ready  # late import: they import store
+    from .adapters.agy import read_env_file, token_alive
+    from .delivery import attempt, liveness as real_liveness, queue_message
+    from .address import routable
+    from .ops import deliver_events, start_ready  # late import: they import store
 
     live = liveness or (lambda a: real_liveness(bus, a))
     now, s, db = bus.now(), bus.settings, bus.db

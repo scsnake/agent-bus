@@ -13,7 +13,10 @@ import sys
 import threading
 
 from . import ops
-from .deliver import check_platform, claude_session_name, claude_session_pid, detect_identity, send, split_address
+from .address import split_address
+from .adapters import claude
+from .delivery import detect_identity, send
+from .oslayer import check_platform
 from .store import Bus, BusError
 from .sweep import maybe_sweep
 
@@ -72,7 +75,7 @@ class Server:
         self.stop = threading.Event()
         # Claude: keep the session PID, and read its name again on each call (me): a /rename after the
         # server started must not leave the session on its old address (live test on Windows, DESIGN.md 10).
-        self.claude_pid = claude_session_pid() if agent == "claude" else None
+        self.claude_pid = claude.claude_session_pid() if agent == "claude" else None
         self.detected = detect_identity(agent, self.bus)
 
     def start_timer(self) -> threading.Thread:
@@ -100,10 +103,10 @@ class Server:
 
     def me(self, args) -> str:
         if self.agent == "claude" and not self.claude_pid:  # the session file can appear after the server starts
-            self.claude_pid = claude_session_pid()
+            self.claude_pid = claude.claude_session_pid()
             self.detected = self.detected or detect_identity(self.agent, self.bus)
         if self.claude_pid:
-            name = claude_session_name(self.claude_pid)
+            name = claude.claude_session_name(self.claude_pid)
             if name and f"claude:{name}" != self.detected:
                 self.bus.log("renamed", agent=self.agent, old=self.detected, new=f"claude:{name}")
                 self.detected = f"claude:{name}"

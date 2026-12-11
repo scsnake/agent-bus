@@ -8,8 +8,9 @@ import sys
 
 import pytest
 
-from agent_bus import deliver, ops, oslayer
-from agent_bus.deliver import send
+from agent_bus import delivery, ops, oslayer
+from agent_bus.adapters import claude as ad_claude
+from agent_bus.delivery import send
 from agent_bus.mcp_server import Server
 from agent_bus.store import Bus, Settings
 
@@ -77,7 +78,7 @@ def test_p2_inbox_gives_full_text(tmp_path, fake_clis):
 def test_p3_claude_gets_full_text_in_pointer_mode(tmp_path, monkeypatch):
     b = make_bus(tmp_path)
     seen = []
-    monkeypatch.setattr(deliver, "send_claude", lambda target, text, sender: seen.append(text) or "ok")
+    monkeypatch.setattr(ad_claude, "send_claude", lambda target, text, sender: seen.append(text) or "ok")
     assert send(b, "codex:t1", "claude:lead", f"result {SECRET}")["state"] == "delivered"
     assert SECRET in seen[0]
 
@@ -90,7 +91,7 @@ def test_p3_retry_is_also_a_pointer(tmp_path, fake_clis, monkeypatch):
     m = send(b, "claude:lead", "codex:t1", f"please do {SECRET}")
     assert m["state"] == "queued"
     monkeypatch.setattr(oslayer, "command", real)
-    assert deliver.redeliver(b, b.message(m["id"]))["state"] == "delivered"
+    assert delivery.redeliver(b, b.message(m["id"]))["state"] == "delivered"
     assert SECRET not in fake_clis.read_text()
 
 

@@ -9,7 +9,9 @@ import sys
 from pathlib import Path
 
 from . import ops
-from .deliver import agy_capture, check_platform, send
+from .adapters.agy import agy_capture
+from .delivery import send
+from .oslayer import check_platform
 from .store import Bus, BusError
 from .sweep import gc, maybe_sweep, run_sweep
 

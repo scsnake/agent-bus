@@ -42,7 +42,7 @@ Scope:
 
 2. **The core works with no optional tool.** agent-hover, iTerm2, tmux and a hub are optional. With none of them, the bus still works on one computer through native delivery and its own hook.
 3. **One adapter per agent CLI.** Each adapter has these functions: `discover`, `state`, `send`, `identity`, and `setup` (for example agy token capture). Then a new CLI (for example Gemini CLI, Cursor CLI, opencode or Copilot CLI) is one new file. See agent-intercom `docs/adding-an-agent.md` for a similar checklist.
-   Not built yet: the three adapters are functions in one module, `deliver.py`. The split is phase 0 of section 9.7.
+   Built 2026-12-11 (9.8 phase 0, 7.14): `agent_bus/adapters/` has one module per CLI, with `KIND`, `ARGV_TEXT`, `send`, `liveness` and `identity`. Not built yet: `discover` and `state`. agy's `setup` is `bus agy-capture` (`adapters/agy.py`).
 4. **No personal values in code or defaults.** Device names, host names, paths and services come from the config file. Data goes in `$AGENT_BUS_DIR` (default `~/.agent-bus`). Examples in docs use neutral names, for example `laptop` and `server`.
 5. **Undocumented interfaces are marked and checked.** Each adapter checks the CLI version and its features at start. If a method fails, it uses the next choice and logs why. `bus doctor` shows which method works for each agent.
    Not built yet: there is no version check, no fallback method and no `bus doctor`. Today each agent has one method, and a failed delivery is retried, then bounced to the sender.
@@ -665,6 +665,27 @@ Rated lower than agy rated it: the sweep inside an MCP call (`Server.call`) runs
 
 Results on macOS after the fixes: 220 passed, 5 skipped (Linux only). Fault rows: 128 of 134 caught; the 6 misses are the Linux-only rows, whose tests skip on macOS.
 
+### 7.14 Phase 0 refactor (2026-12-11)
+
+The first three items of 9.8 phase 0. No behavior change, no schema change. After each step: all tests, then `tools/fault_check.py`.
+
+| Step | Change |
+|---|---|
+| 1 | `agent_bus/address.py`: `KINDS`, `TARGET_RE`, `DEVICE_SEP`, `split_address`, `routable` (was in `ops.py`) and `header` |
+| 2 | `deliver.py` removed. `agent_bus/adapters/` has `claude.py`, `codex.py` and `agy.py`, one module per CLI. `adapters/__init__.py` documents the interface and maps a kind to its module. `agent_bus/delivery.py` has the CLI-neutral part: `queue_message`, `attempt`, `send`, `redeliver`, `deliver_raw` (pointer mode for adapters with `ARGV_TEXT`), `liveness` and `detect_identity`. `check_platform`, `utf8_stdio` and `which` moved to `oslayer` |
+| 3 | No SQL outside `store.py` and `sweep.py`. New `Bus` methods: `task_state` (was `ops._state_of`), `unstarted_task_ids` (the query of `ops.start_ready`) and `owned_tasks` (was in `hooks.py`) |
+
+Small changes that came with the moves:
+
+- The adapters call `oslayer.pid_alive`, `oslayer.proc_start` and `oslayer.parent_chain` at call time. The tests replace these on `oslayer`, not on a re-export (an item of the 7.13 review).
+- `oslayer.which` reads `extra_path()` at each call. The old `EXTRA_PATH` was read once at import.
+- `hooks.session_address` and `claude_entry` use one registry scan, `adapters.claude.find_entries(match)`. The match runs before the process check, so the Stop hook still checks only the entry of its own session.
+- `agy_capture` names its temporary file with `store.tmp_name()` (thread id and random part, Rule 6).
+
+Not moved: `sweep.py` still has its own SQL. Each sweep rule is one conditional statement that reads like the rule, and its fault rows point at that text. Moving it is open.
+
+Results on macOS after each step: 225 passed, 3 skipped (Linux only). Fault rows: 133 of 137 caught after each step; the 4 misses are the Linux-only rows, whose tests skip on macOS. Rows that pointed at moved code were moved to the new file with the same search text, or, where a line changed, given the new text.
+
 ## 8. Later: team init command
 
 Status: requested 2026-12-07, do after POC 2. Not part of POC 0–2.
@@ -855,6 +876,8 @@ Each phase ends with all unit tests and fault rows passing on macOS, Linux and W
 
 **Phase 0: refactors in the local code (no schema change).** Useful before a public release even with no cross-device work.
 
+Status 2026-12-11: the first three items are done (7.14), and `tmp_name()` in `agy_capture` from the small items. The others are open.
+
 - `agent_bus/address.py`: `parse_address`, `format_address`, `routable`, `header`, `split_address`. It still refuses a device part.
 - `agent_bus/adapters/{claude,codex,agy}.py` with one interface (`discover`, `state`, `send`, `identity`, `setup`; 1.1 rule 3), and `agent_bus/delivery.py` (queue, attempt, pointer text). `deliver.py` goes away. `check_platform` and `utf8_stdio` move to `oslayer`.
 - All SQL in `store.py`: the raw queries in `ops.py` (`_state_of`, `start_ready`) and `hooks.py` (`owned_tasks`) become `Bus` methods. `hooks.session_address` and `deliver.claude_entry` share one registry scan.
@@ -1028,7 +1051,7 @@ For later systems and for cross-device delivery (section 9):
 | Point | Where | How to extend |
 |---|---|---|
 | A new operating system | `agent_bus/oslayer/` | Add one module with the same functions. Select it in `oslayer/__init__.py`. Add a fake-based test file as for Windows |
-| A new agent CLI | `deliver.py` today; one adapter per CLI is the target (rule 3 in 1.1) | Add the address kind, its target rule, send, liveness and identity. Moving each CLI to its own adapter file is phase 0 of 9.8 |
+| A new agent CLI | `agent_bus/adapters/` (one module per CLI, 7.14) | Add one module with `KIND`, `ARGV_TEXT`, `send`, `liveness` and `identity`, list it in `adapters/__init__.py`, and add its kind and target rule in `address.py` |
 | A cross-device relay | `deliver_raw` is the only place where a message leaves the bus | Enough for messages only. Tasks also need an authority per task, mirror rows, global task ids and report blobs, so the board, the notices and the sweep do change (9.7 gaps 1–3, corrected 2026-12-10) |
 | Addresses with a device | `split_address` | `<device>/<kind>:<target>` is reserved: `/` before the first `:` is refused now with "reserved for cross-device delivery". No local address uses that form |
 | Local endpoints | `oslayer.post_local` | Unix socket or named pipe today. A TCP endpoint for a hub (9.2) is a new transport, not a change here |

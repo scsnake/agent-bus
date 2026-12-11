@@ -6,7 +6,7 @@ import subprocess
 from conftest import DAY, HOUR
 
 from agent_bus import ops
-from agent_bus.deliver import send
+from agent_bus.delivery import send
 from agent_bus.sweep import gc, maybe_sweep, sweep
 
 ORCH, WORKER = "claude:orch", "codex:w1"

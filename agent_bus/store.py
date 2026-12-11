@@ -278,6 +278,25 @@ class Bus:
         t["after"] = json.loads(t.get("after") or "[]")
         return t
 
+    def task_state(self, task_id: int) -> str:
+        """The state of a task, or "gone" when the sweep deleted it."""
+        row = self.db.execute("SELECT state FROM tasks WHERE id=?", (int(task_id),)).fetchone()
+        return row["state"] if row else "gone"
+
+    def unstarted_task_ids(self) -> list[int]:
+        """Queued tasks whose start was not handled yet: neither woken nor reported stuck (ops.start_ready).
+        A woken task's dependencies are all done, and a stuck one's can never be: both are handled for good."""
+        return [r["id"] for r in self.db.execute("SELECT id FROM tasks WHERE state='queued' AND woken_at IS NULL"
+                                                 " AND stuck_at IS NULL ORDER BY id")]
+
+    def owned_tasks(self, owner: str, states: tuple) -> list[dict]:
+        """Open tasks of this owner in these states: claimed and running ones first, then blocked; oldest
+        first in each (hooks.py)."""
+        marks = ",".join("?" * len(states))
+        return [dict(r) for r in self.db.execute(
+            f"SELECT * FROM tasks WHERE owner=? AND state IN ({marks}) "
+            "ORDER BY CASE state WHEN 'blocked' THEN 1 ELSE 0 END, id", (owner, *states))]
+
     def create_task(self, creator: str, assignee: str | None, title: str, body: str = "", after=()) -> dict:
         """The dependency check and the insert are one transaction: the sweep cannot archive a dependency between."""
         with self.tx():

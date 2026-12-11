@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_bus import cli, deliver, mcp_server, oslayer, sweep as sweep_mod
+from agent_bus import address, cli, delivery, mcp_server, oslayer, sweep as sweep_mod
+from agent_bus.adapters import agy as ad_agy, claude as ad_claude, codex as ad_codex
 from agent_bus.oslayer import posix, windows as win
 from agent_bus.store import Bus, BusError
 
@@ -270,10 +271,10 @@ def test_win_command_program_as_is():
 
 def test_win_codex_send_never_starts_the_shim(tmp_path, monkeypatch, k32):
     d, entry = npm_shim(tmp_path, node=True)
-    monkeypatch.setattr(deliver, "which", {"codex": str(d / "codex.cmd")}.get)
+    monkeypatch.setattr(oslayer, "which", {"codex": str(d / "codex.cmd")}.get)
     seen = []
     monkeypatch.setattr(subprocess, "run", lambda argv, **k: seen.append(argv) or subprocess.CompletedProcess(argv, 0, "ok", ""))
-    deliver.send_codex("th 1", "text with \" and %PATH% & | <>", "claude:a")
+    ad_codex.send_codex("th 1", "text with \" and %PATH% & | <>", "claude:a")
     assert seen[0][:2] == [str(d / "node.exe"), str(entry)]
     assert seen[0][2:] == ["queue", "--thread", "th 1", "--message", "text with \" and %PATH% & | <>"]
 
@@ -389,7 +390,7 @@ def test_win_claude_send_posts_to_pipe(tmp_path, monkeypatch, k32):
     k32.procs = {300: {"ppid": 1, "exe": "claude.exe", "start": 134411281512813746}}
     k32.pipes[PIPE] = True
     claude_entry(tmp_path / "sessions", 300, 134411281512813746)
-    assert deliver.send_claude("w1", "hello 中文", "agy:c1") == "posted to Claude session w1"
+    assert ad_claude.send_claude("w1", "hello 中文", "agy:c1") == "posted to Claude session w1"
     lines = [json.loads(x) for x in bytes(k32.written[PIPE]).decode("utf-8").splitlines()]
     assert lines[0] == {"type": "auth", "token": "tok"}
     assert lines[1]["message"]["content"] == "hello 中文" and lines[1]["from"] == "agent-bus:agy:c1"
@@ -399,7 +400,7 @@ def test_win_claude_entry_with_reused_pid_is_not_live(tmp_path, monkeypatch, k32
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     k32.procs = {300: {"ppid": 1, "exe": "notepad.exe", "start": 999}}  # PID 300 now names another process
     claude_entry(tmp_path / "sessions", 300, 134411281512813746)
-    assert deliver.claude_entry("w1") is None
+    assert ad_claude.claude_entry("w1") is None
 
 
 def test_win_identity_and_agy_capture(tmp_path, monkeypatch, k32):
@@ -413,19 +414,19 @@ def test_win_identity_and_agy_capture(tmp_path, monkeypatch, k32):
     monkeypatch.setattr(os, "getpid", lambda: 600)
     monkeypatch.setattr(os, "getppid", lambda: 500)
     claude_entry(tmp_path / "sessions", 300, 30)
-    assert deliver.detect_identity("claude") == "claude:w1"
+    assert delivery.detect_identity("claude") == "claude:w1"
     # agy: the shell tool runs under agy.exe
     k32.procs[500]["ppid"] = 700
     monkeypatch.setattr(win, "private_dir", lambda p, top=False: None)
     env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "secret", "ANTIGRAVITY_CONVERSATION_ID": "c-1"}
-    r = deliver.agy_capture(tmp_path / "bus", env=env)
+    r = ad_agy.agy_capture(tmp_path / "bus", env=env)
     assert r["pid"] == 700 and "secret" not in json.dumps(r)
-    vals = deliver.read_env_file(tmp_path / "bus" / "agy" / "c-1.env")
+    vals = ad_agy.read_env_file(tmp_path / "bus" / "agy" / "c-1.env")
     assert vals["PID"] == "700" and vals["START"] == "30"
-    assert deliver.token_alive(vals)
+    assert ad_agy.token_alive(vals)
     k32.procs[700]["start"] = 31  # agy ended and a newer process got PID 700
-    assert not deliver.token_alive(vals)
-    assert deliver.token_alive({"PID": "700"})  # an old file without START: PID only
+    assert not ad_agy.token_alive(vals)
+    assert ad_agy.token_alive({"PID": "700"})  # an old file without START: PID only
 
 
 # ---------- platform and addresses ----------
@@ -441,7 +442,7 @@ def test_platform_check_sets_utf8(monkeypatch):
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(raw, encoding="cp1252"))
     out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
     monkeypatch.setattr(sys, "stdout", out)
-    deliver.check_platform()
+    oslayer.check_platform()
     assert sys.stdin.encoding == "utf-8" and json.loads(sys.stdin.readline())["a"] == "中文"
     sys.stdout.write("中\n")
     sys.stdout.flush()
@@ -462,6 +463,6 @@ def test_platform_check_exits_on_unknown_system(monkeypatch, tmp_path):
 
 def test_address_device_part_is_reserved():
     with pytest.raises(BusError, match="reserved for cross-device"):
-        deliver.split_address("laptop/claude:w1")
+        address.split_address("laptop/claude:w1")
     with pytest.raises(BusError):
-        deliver.split_address("claude:a/b")  # '/' was never valid in a target
+        address.split_address("claude:a/b")  # '/' was never valid in a target

@@ -6,7 +6,8 @@ import os
 import pytest
 from conftest import HOUR
 
-from agent_bus import cli, hooks, ops
+from agent_bus import cli, delivery, hooks, ops, oslayer
+from agent_bus.adapters import claude as ad_claude
 from agent_bus.sweep import sweep
 
 ORCH, WORKER = "agy:orch-1", "claude:coder"
@@ -266,7 +267,7 @@ def test_h6_stop_with_background_work_leaves_task(bus, outbox, session, tmp_path
 def test_h7_stop_does_not_overwrite_a_newer_update(bus, outbox, session, tmp_path, monkeypatch, clock):
     """A worker update between the hook's read and its write wins (review finding 1)."""
     tid = claimed(bus, outbox, "running")
-    real = hooks.owned_tasks
+    real = bus.owned_tasks
 
     def read_and_update(*args):
         rows = real(*args)
@@ -274,7 +275,7 @@ def test_h7_stop_does_not_overwrite_a_newer_update(bus, outbox, session, tmp_pat
         ops.update_task(bus, WORKER, tid, "running", "build started in the background", deliver=outbox)
         return rows
 
-    monkeypatch.setattr(hooks, "owned_tasks", read_and_update)
+    monkeypatch.setattr(bus, "owned_tasks", read_and_update)
     assert hooks.stop(bus, {"session_id": session, "transcript_path": transcript(tmp_path, QUESTION)}, deliver=outbox) == []
     t = bus.task(tid)
     assert t["state"] == "running" and t["note"] == "build started in the background"
@@ -339,14 +340,13 @@ def test_h4_ended_session_has_no_address(bus, outbox, session, tmp_path):
 # ---------- r1: a Claude session renamed after its MCP server started (live test on Windows) ----------
 
 def test_r1_rename_after_start_is_seen(bus, tmp_path, monkeypatch):
-    from agent_bus import deliver
     from agent_bus.mcp_server import Server
     sessions = tmp_path / "claude" / "sessions"
     sessions.mkdir(parents=True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
-    monkeypatch.setattr(deliver, "parent_chain", lambda *a, **k: [(4242, "python"), (4243, "claude")])
-    monkeypatch.setattr(deliver, "pid_alive", lambda pid: str(pid) == "4243")
-    monkeypatch.setattr(deliver, "proc_start", lambda pid: None)
+    monkeypatch.setattr(oslayer, "parent_chain", lambda *a, **k: [(4242, "python"), (4243, "claude")])
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: str(pid) == "4243")
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
     entry = sessions / "4243.json"
     entry.write_text(json.dumps({"pid": 4243, "name": "documents-86", "sessionId": "s1"}), encoding="utf-8")
     s = Server(bus, agent="claude")
@@ -377,13 +377,12 @@ def test_r2_other_key_error_is_not_an_argument(bus, monkeypatch):
 
 
 def _claude_registry(tmp_path, monkeypatch):
-    from agent_bus import deliver
     sessions = tmp_path / "claude" / "sessions"
     sessions.mkdir(parents=True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
-    monkeypatch.setattr(deliver, "parent_chain", lambda *a, **k: [(4242, "python"), (4243, "claude")])
-    monkeypatch.setattr(deliver, "pid_alive", lambda pid: str(pid) == "4243")
-    monkeypatch.setattr(deliver, "proc_start", lambda pid: None)
+    monkeypatch.setattr(oslayer, "parent_chain", lambda *a, **k: [(4242, "python"), (4243, "claude")])
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: str(pid) == "4243")
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
     return sessions / "4243.json"
 
 
@@ -397,10 +396,9 @@ def test_r3_session_file_after_server_start(bus, tmp_path, monkeypatch):
 
 
 def test_r3_session_file_gone_between_reads(tmp_path, monkeypatch):
-    from agent_bus import deliver
-    monkeypatch.setattr(deliver, "claude_session_pid", lambda: 4243)
-    monkeypatch.setattr(deliver, "claude_session_name", lambda pid: None)
-    assert deliver.detect_identity("claude") is None  # never "claude:None"
+    monkeypatch.setattr(ad_claude, "claude_session_pid", lambda: 4243)
+    monkeypatch.setattr(ad_claude, "claude_session_name", lambda pid: None)
+    assert delivery.detect_identity("claude") is None  # never "claude:None"
 
 
 # ---------- structure review by agy (2026-12-10) ----------
@@ -435,7 +433,7 @@ def test_h9_stop_without_a_task_id_blocks_the_last_updated(bus, outbox, session,
 
 def test_r4_full_length_message_fits(bus, outbox):
     """The 4096 limit is on the text: the [bus from ...] header comes on top of it."""
-    from agent_bus.deliver import send
+    from agent_bus.delivery import send
     from agent_bus.store import MAX_MESSAGE_CHARS, BusError
     m = send(bus, ORCH, WORKER, "x" * MAX_MESSAGE_CHARS, task_id=7, deliver=outbox)
     assert m["state"] == "delivered" and outbox.sent[-1][1].endswith("x" * MAX_MESSAGE_CHARS)
@@ -444,7 +442,7 @@ def test_r4_full_length_message_fits(bus, outbox):
 
 
 def test_r5_cli_ack(bus, outbox, capsys):
-    from agent_bus.deliver import send
+    from agent_bus.delivery import send
     mid = send(bus, ORCH, WORKER, "hello", deliver=outbox)["id"]
     assert cli.run(["--as", ORCH, "ack", mid], bus=bus) == 1  # not the recipient
     assert "is for claude:coder" in capsys.readouterr().err
@@ -455,16 +453,15 @@ def test_r5_cli_ack(bus, outbox, capsys):
 
 def test_r6_agy_identity_checks_start(bus, monkeypatch):
     """A token file left by an old agy whose PID came back must not name the new agy (W13)."""
-    from agent_bus import deliver
     d = bus.root / "agy"
     d.mkdir(parents=True, exist_ok=True)
     (d / "c-old.env").write_text("PID=700\nSTART=30\n", encoding="utf-8")
-    monkeypatch.setattr(deliver, "parent_chain", lambda: [(os.getpid(), "python"), (700, "agy")])
-    monkeypatch.setattr(deliver, "pid_alive", lambda pid: str(pid) == "700")
-    monkeypatch.setattr(deliver, "proc_start", lambda pid: "31")  # a newer process got PID 700
-    assert deliver.detect_identity("agy", bus) is None
-    monkeypatch.setattr(deliver, "proc_start", lambda pid: "30")
-    assert deliver.detect_identity("agy", bus) == "agy:c-old"
+    monkeypatch.setattr(oslayer, "parent_chain", lambda: [(os.getpid(), "python"), (700, "agy")])
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: str(pid) == "700")
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: "31")  # a newer process got PID 700
+    assert delivery.detect_identity("agy", bus) is None
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: "30")
+    assert delivery.detect_identity("agy", bus) == "agy:c-old"
     (d / "c-old.env").write_text("PID=700\n", encoding="utf-8")  # an old file without START: PID only
-    monkeypatch.setattr(deliver, "proc_start", lambda pid: "31")
-    assert deliver.detect_identity("agy", bus) == "agy:c-old"
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: "31")
+    assert delivery.detect_identity("agy", bus) == "agy:c-old"
