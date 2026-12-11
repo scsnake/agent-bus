@@ -401,3 +401,70 @@ def test_r3_session_file_gone_between_reads(tmp_path, monkeypatch):
     monkeypatch.setattr(deliver, "claude_session_pid", lambda: 4243)
     monkeypatch.setattr(deliver, "claude_session_name", lambda pid: None)
     assert deliver.detect_identity("claude") is None  # never "claude:None"
+
+
+# ---------- structure review by agy (2026-12-10) ----------
+
+def test_h9_stop_blocks_only_the_named_task(bus, outbox, session, clock):
+    """Several open tasks: block the task the question names, not every task of the session."""
+    a = claimed(bus, outbox, "running")
+    clock.advance(1)
+    b = claimed(bus, outbox, "running")
+    data = {"session_id": session, "last_assistant_message": f"For task {a}: should I keep the old API?"}
+    assert hooks.stop(bus, data, deliver=outbox) == [a]
+    assert bus.task(a)["state"] == "blocked" and bus.task(b)["state"] == "running"
+    clock.advance(1)
+    c = claimed(bus, outbox, "running")
+    assert hooks.stop(bus, {**data, "last_assistant_message": f"#{c} JSON or YAML?"}, deliver=outbox) == [c]
+    assert bus.task(b)["state"] == "running"
+
+
+def test_h9_stop_without_a_task_id_blocks_the_last_updated(bus, outbox, session, clock):
+    a = claimed(bus, outbox, "running")
+    clock.advance(1)
+    b = claimed(bus, outbox, "running")
+    clock.advance(1)
+    ops.update_task(bus, WORKER, a, "running", "back on this one", deliver=outbox)
+    data = {"session_id": session, "last_assistant_message": "Which port, 8443 or 9443?"}
+    assert hooks.stop(bus, data, deliver=outbox) == [a]
+    assert bus.task(b)["state"] == "running"
+    # an id that the session does not own counts as no id
+    data["last_assistant_message"] = "Is task 999 the same as this?"
+    assert hooks.stop(bus, data, deliver=outbox) == [b]
+
+
+def test_r4_full_length_message_fits(bus, outbox):
+    """The 4096 limit is on the text: the [bus from ...] header comes on top of it."""
+    from agent_bus.deliver import send
+    from agent_bus.store import MAX_MESSAGE_CHARS, BusError
+    m = send(bus, ORCH, WORKER, "x" * MAX_MESSAGE_CHARS, task_id=7, deliver=outbox)
+    assert m["state"] == "delivered" and outbox.sent[-1][1].endswith("x" * MAX_MESSAGE_CHARS)
+    with pytest.raises(BusError, match="message too long"):
+        send(bus, ORCH, WORKER, "x" * (MAX_MESSAGE_CHARS + 1), deliver=outbox)
+
+
+def test_r5_cli_ack(bus, outbox, capsys):
+    from agent_bus.deliver import send
+    mid = send(bus, ORCH, WORKER, "hello", deliver=outbox)["id"]
+    assert cli.run(["--as", ORCH, "ack", mid], bus=bus) == 1  # not the recipient
+    assert "is for claude:coder" in capsys.readouterr().err
+    assert cli.run(["--as", WORKER, "ack", mid], bus=bus, deliver=outbox) == 0
+    assert json.loads(capsys.readouterr().out) == {"id": mid, "state": "acked"}
+    assert bus.inbox(WORKER) == []
+
+
+def test_r6_agy_identity_checks_start(bus, monkeypatch):
+    """A token file left by an old agy whose PID came back must not name the new agy (W13)."""
+    from agent_bus import deliver
+    d = bus.root / "agy"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "c-old.env").write_text("PID=700\nSTART=30\n", encoding="utf-8")
+    monkeypatch.setattr(deliver, "parent_chain", lambda: [(os.getpid(), "python"), (700, "agy")])
+    monkeypatch.setattr(deliver, "pid_alive", lambda pid: str(pid) == "700")
+    monkeypatch.setattr(deliver, "proc_start", lambda pid: "31")  # a newer process got PID 700
+    assert deliver.detect_identity("agy", bus) is None
+    monkeypatch.setattr(deliver, "proc_start", lambda pid: "30")
+    assert deliver.detect_identity("agy", bus) == "agy:c-old"
+    (d / "c-old.env").write_text("PID=700\n", encoding="utf-8")  # an old file without START: PID only
+    monkeypatch.setattr(deliver, "proc_start", lambda pid: "31")
+    assert deliver.detect_identity("agy", bus) == "agy:c-old"

@@ -268,12 +268,17 @@ def queue_message(bus: Bus, sender: str, recipient: str, text: str, task_id=None
 
     cut=True: shorten the text to fit the message limit. Used for notices that the bus makes after a
     change (a long note must not make the notice fail after the task already changed).
+
+    The limit (MAX_MESSAGE_CHARS) is on the text. The `[bus from ...]` header comes on top of it, so a
+    text of exactly the limit is accepted (README: bus_send takes up to 4096 characters).
     """
     split_address(recipient)
     head = f"{header(sender, task_id)} "
-    if cut and len(head) + len(text) > MAX_MESSAGE_CHARS:
-        text = text[:MAX_MESSAGE_CHARS - len(head) - len(CUT_MARK)] + CUT_MARK
-    return bus.add_message(sender, recipient, head + text, task_id)
+    if len(text) > MAX_MESSAGE_CHARS:
+        if not cut:
+            raise BusError(f"message too long ({len(text)} > {MAX_MESSAGE_CHARS} chars): put it in a task report")
+        text = text[:MAX_MESSAGE_CHARS - len(CUT_MARK)] + CUT_MARK
+    return bus.add_message(sender, recipient, head + text, task_id, limit=MAX_MESSAGE_CHARS + len(head))
 
 
 def attempt(bus: Bus, m: dict, deliver=None) -> dict:
@@ -343,7 +348,9 @@ def detect_identity(agent: str, bus: Bus | None = None) -> str | None:
     """The calling session's address, or None when it cannot be known.
 
     Claude: the registry entry of a parent claude process. agy: a token file whose PID is a parent agy
-    process. Codex: None, because MCP servers run under the shared app-server (DESIGN.md 7.1 test 4).
+    process and whose START (when the file has it) is that process's start time, so a file left by an
+    old agy whose PID came back does not name the new one (Windows reuses PIDs soon; DESIGN.md 10.2 W13).
+    Codex: None, because MCP servers run under the shared app-server (DESIGN.md 7.1 test 4).
     """
     if agent == "claude":
         pid = claude_session_pid()
@@ -354,7 +361,8 @@ def detect_identity(agent: str, bus: Bus | None = None) -> str | None:
         pids = {str(p) for p, comm in chain if comm.endswith("agy")}
         for f in (bus.root / "agy").glob("*.env") if (bus.root / "agy").is_dir() else []:
             try:
-                if read_env_file(f).get("PID") in pids:
+                vals = read_env_file(f)
+                if vals.get("PID") in pids and token_alive(vals):
                     return f"agy:{f.stem}"
             except OSError:
                 continue

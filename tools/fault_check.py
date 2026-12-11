@@ -1,4 +1,4 @@
-"""Fault check for the review fixes (DESIGN.md 7.6, 7.7, 7.8), the platform fixes (7.9) and the Windows layer (10).
+"""Fault check for the review fixes (DESIGN.md 7.6, 7.7, 7.8, 7.13), the platform fixes (7.9) and the Windows layer (10).
 
 Sections 7.6–7.9. For each fix: put the old behavior back in the source, run the tests for that fix, then restore the file.
 Each row must report CAUGHT (its tests fail with the fault). Run from anywhere: uv run python tools/fault_check.py
@@ -21,7 +21,7 @@ F = [
  ("4 no start recovery", "agent_bus/sweep.py", "        events = start_ready(bus)", "        events = []", "test_4_"),
  ("5 read/ack not in tx", "agent_bus/ops.py", "    with bus.tx():\n        t = bus.task(task_id)", f"    with {NULL}:\n        t = bus.task(task_id)", "test_5_"),
  ("6 wake not reserved", "agent_bus/store.py", "WHERE id=? AND state='queued' AND woken_at IS NULL", "WHERE id=? AND state='queued'", "test_6_"),
- ("7 notice not cut", "agent_bus/deliver.py", "    if cut and len(head)", "    if False and len(head)", "test_7_full_length_cancel"),
+ ("7 notice not cut", "agent_bus/deliver.py", "        text = text[:MAX_MESSAGE_CHARS - len(CUT_MARK)] + CUT_MARK", "        pass", "test_7_full_length_cancel"),
  ("7 ops note not cut", "agent_bus/ops.py", "                short = note if len(note) <= room else note[:room] + CUT_MARK", "                short = note", "test_7_full_length_note"),
  ("7 title not limited", "agent_bus/store.py", "        if len(title.strip()) > MAX_TITLE_CHARS:", "        if False:", "test_7_long_title"),
  ("8 retry not claimed", "agent_bus/store.py", "                                  \" AND attempts=? AND updated_at=?\", (now, m[\"id\"], m[\"attempts\"], m[\"updated_at\"]))\n        return cur.rowcount == 1", "                                  \" AND attempts=? AND updated_at=?\", (now, m[\"id\"], m[\"attempts\"], m[\"updated_at\"]))\n        return True", "test_8_"),
@@ -125,7 +125,7 @@ F = [
   "test_h1_pretool_ignores or test_h8_hook_opens_no_bus"),
  ("h1 any session", "agent_bus/hooks.py", 'if e.get("sessionId") == session_id and e.get("name")', 'if e.get("name")', "test_h1_pretool_ignores or test_h2_stop_ignores"),
  ("h4 ended session", "agent_bus/hooks.py", ' and entry_alive(e):', ":", "test_h4_"),
- ("h2 blocked again", "agent_bus/hooks.py", 'tasks = owned_tasks(bus, address, ("claimed", "running"))\n', 'tasks = owned_tasks(bus, address, ("claimed", "running", "blocked"))\n', "test_h2_stop_ignores"),
+ ("h2 blocked again", "agent_bus/hooks.py", 'question_tasks(owned_tasks(bus, address, ("claimed", "running")), text)\n', 'question_tasks(owned_tasks(bus, address, ("claimed", "running", "blocked")), text)\n', "test_h2_stop_ignores"),
  ("h2 note keeps the start", "agent_bus/hooks.py", "note = AUTO_PREFIX + (text if len(text) <= room else CUT + text[-room:])", "note = AUTO_PREFIX + (text if len(text) <= room else text[:room] + CUT)", "test_h2_stop_long"),
  ("h2 note not cut", "agent_bus/hooks.py", "note = AUTO_PREFIX + (text if len(text) <= room else CUT + text[-room:])", "note = AUTO_PREFIX + text", "test_h2_stop_long"),
  ("h2 tool result ends turn", "agent_bus/hooks.py", 'p.get("type") != "tool_result" for p', "True for p", "test_h8_question_before_a_tool_result"),
@@ -147,6 +147,11 @@ F = [
  ("h8 stop opens bus early", "agent_bus/hooks.py", "            plan = stop_plan(data)\n            if plan:\n                b = b or Bus()", "            b = b or Bus()\n            plan = stop_plan(data)\n            if plan:", "test_h8_hook_opens_no_bus"),
  ("h8 pretool opens bus early", "agent_bus/hooks.py", "            address = pretool_address(data)\n            if address:\n                b = b or Bus()", "            b = b or Bus()\n            address = pretool_address(data)\n            if address:", "test_h8_hook_opens_no_bus"),
  ("h3 hook can raise", "agent_bus/hooks.py", "    except Exception as e:  # never break the session", "    except ZeroDivisionError as e:  # never break the session", "test_h3_"),
+ ("r4 header in the limit", "agent_bus/deliver.py", "limit=MAX_MESSAGE_CHARS + len(head))", "limit=MAX_MESSAGE_CHARS)", "test_r4_"),
+ ("r5 no bus ack", "agent_bus/cli.py", "        elif a.cmd == \"ack\":\n", "        elif False:\n", "test_r5_"),
+ ("r6 agy START unchecked", "agent_bus/deliver.py", "if vals.get(\"PID\") in pids and token_alive(vals):", "if vals.get(\"PID\") in pids:", "test_r6_"),
+ ("h9 stop blocks every task", "agent_bus/hooks.py", "    tasks = question_tasks(owned_tasks(bus, address, (\"claimed\", \"running\")), text)", "    tasks = owned_tasks(bus, address, (\"claimed\", \"running\"))", "test_h9_"),
+ ("h9 named ids ignored", "agent_bus/hooks.py", "    return named or [max(", "    return [max(", "test_h9_stop_blocks_only_the_named"),
  ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),
 ]
 import os

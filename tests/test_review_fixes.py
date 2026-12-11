@@ -281,7 +281,8 @@ def test_7_full_length_cancel_note_is_cut(bus, outbox):
     t = ops.cancel_task(bus, ORCH, tid, "n" * MAX_MESSAGE_CHARS, deliver=outbox)
     assert t["state"] == "cancelled"
     to, body, _ = outbox.sent[-1]
-    assert to == W1 and len(body) == MAX_MESSAGE_CHARS and body.endswith(CUT_MARK)
+    text = body.split("] ", 1)[1]  # the limit is on the text; the [bus from ...] header comes on top
+    assert to == W1 and len(text) == MAX_MESSAGE_CHARS and body.endswith(CUT_MARK)
 
 
 def test_7_long_title_refused_before_anything_is_stored(bus, outbox):

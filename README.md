@@ -6,7 +6,7 @@ A local task bus between AI coding agent sessions: **Claude Code**, **Codex CLI*
 
 One session gives a task to another session. The worker claims the task, does the work and reports the result. The bus wakes each session when it has something to do. You do not type into the other terminal.
 
-> **Status: early proof of concept (0.1.0).** Tested on macOS, with Claude Code 2.1.337, Codex CLI 0.174.0 and agy 1.5.25. On Linux (Ubuntu, kernel 6.8), the tests, the build, the systemd timer, and live sends to Claude Code and agy pass. `codex queue` is not tested on Linux yet. On Windows 10 (22H2), the tests and a live test with all three CLIs pass (DESIGN.md section 10). Windows 11 is not tested yet. The send methods use features that are new, hidden or internal in each CLI (see [Limits](#limits)). They can change in any CLI update.
+> **Status: early proof of concept (0.1.0).** Tested on macOS, with Claude Code 2.1.337, Codex CLI 0.174.0 and agy 1.5.25. On Linux (Ubuntu, kernel 6.8), the tests, the build, the systemd timer, and live tasks to all three CLIs pass (DESIGN.md section 7.11). On Windows 10 (22H2), the tests and a live test with all three CLIs pass (DESIGN.md section 10). Windows 11 is not tested yet. The send methods use features that are new, hidden or internal in each CLI (see [Limits](#limits)). They can change in any CLI update.
 
 ## Quick start
 
@@ -64,7 +64,7 @@ The full design is in [DESIGN.md](DESIGN.md).
 
 ## Requirements
 
-- macOS (tested), or Linux (tested; `codex queue` sends not tested yet).
+- macOS (tested), or Linux (tested).
 - Windows 10 or 11 (tested on Windows 10 22H2). agent-bus uses kernel32 calls there, never `os.kill(pid, 0)` (on Windows, signal 0 is `CTRL_C_EVENT`, which would interrupt the target session). Claude Code is reached through its named pipe, and Codex through `node` and its JS file, never through `codex.cmd`. `~/.agent-bus` gets an ACL for your user and SYSTEM only. Keep it on a local disk. To upgrade, close the sessions that use agent-bus first: Windows cannot replace `agent-bus-mcp.exe` while it runs.
 - Python 3.11 or later, and [uv](https://docs.astral.sh/uv/).
 - One or more of these CLIs, logged in:
@@ -160,6 +160,8 @@ bus status                      # counts by state, oldest record of each state
 bus task list
 bus task create codex:<thread> "Add tests" --body-file task.md
 bus send claude:<name> "Please check task 3"
+bus --as claude:<name> inbox    # unacknowledged messages to that address
+bus --as claude:<name> ack <message id>
 bus sweep --dry-run             # show what the sweep would do
 bus gc                          # report folders with no task (dry run)
 ```
@@ -171,7 +173,7 @@ An unattended worker must not wait on the user. `bus hook` gives two Claude Code
 | Hook | Command | What it does |
 |---|---|---|
 | `PreToolUse`, matcher `AskUserQuestion` | `bus hook pretool` | Denies the question dialog during a task, and tells the model to ask the task giver with `task_update(id, "blocked", question)` |
-| `Stop` | `bus hook stop` | When a turn's last text asks a question (`?` near the end, not in code or a URL) and the task is still claimed or running, sets the task to `blocked` with that text as the note. A turn that ends without a question, or while background jobs run, is left alone |
+| `Stop` | `bus hook stop` | When a turn's last text asks a question (`?` near the end, not in code or a URL) and the task is still claimed or running, sets the task to `blocked` with that text as the note. If the session owns several such tasks, only the one the question is about changes: the task that the text names (`task 17` or `#17`), else the task updated last. A turn that ends without a question, or while background jobs run, is left alone |
 
 The task giver answers with `bus_send(to=<worker>, task_id=N, text=...)`. That message starts a new turn in the worker. Use full paths in the hook commands (for example `~/.local/bin/bus hook stop`), because a hook may not get your shell `PATH`.
 
@@ -247,9 +249,10 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 - **Local only.** All sessions must run on one computer, as the same user. Cross-device use is a later design (DESIGN.md section 9).
 - **Internal interfaces.** The Claude socket message format, the agy `agentapi` subcommand and the agy token capture are not public APIs. A CLI update can break them.
 - **Codex identity.** A Codex MCP server runs under the shared `codex app-server`. It cannot tell which thread called it. Codex workers pass their address as `me`.
+- **Do not rename a Claude worker during a task.** The bus stores the address `claude:<name>` in the task. After `/rename`, the session gets a new address, but the task still has the old one. The worker's `task_update` calls then fail, its inbox misses messages to the old name, and the sweep can orphan the task. Rename a session only when it owns no open task.
 - **Codex liveness is unknown.** A Codex task is orphaned only `orphan_hard` (1 h) after its lease ends.
 - **Approvals.** In default permission modes, each bus tool call can ask for approval. Unattended teams need an allow-list for the `agent-bus` tools.
-- **Not built yet:** an install and uninstall script, a team start command (DESIGN.md section 8), a stop hook, worktrees for parallel edits, and loop limits.
+- **Not built yet:** an install and uninstall script, `bus doctor`, a sender allow list (DESIGN.md section 1.1, rule 6), a team start command (section 8), cross-device delivery (section 9), worktrees for parallel edits, and loop limits.
 
 ## Uninstall
 

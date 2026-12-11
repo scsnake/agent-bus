@@ -8,7 +8,9 @@ session address, the question) and opens the bus only when it may act.
 - pretool: when this session owns an open bus task, deny AskUserQuestion and tell the model to ask the
   task giver with task_update(id, "blocked", question). Nobody answers a dialog in an unattended session.
 - stop: when the turn's last text asks a question and this session owns a claimed or running task, set
-  the task to blocked with that text as the note. So a question that the worker wrote as plain text still
+  the task to blocked with that text as the note. With several such tasks, only the task that the
+  question is about is blocked (question_tasks): the tasks the text names ("task 17", "#17"), else the
+  one updated last. So a question that the worker wrote as plain text still
   reaches the task giver. A successful blocked/done/failed update already took the task out of that set;
   a `running` update does not tell the task giver anything, so it does not stop the hook. A turn that ends
   without a question, or while the session has background work in flight (Stop input `background_tasks`,
@@ -34,6 +36,7 @@ QUESTION_TAIL = 400  # a question in the last 400 characters of the turn's text
 NOT_PROSE = re.compile(r"(?s:```.*?(?:```|\Z))|`[^`\n]*`|https?://\S+?(?=[?？.,!)\]]*(?:\s|$))")
 AUTO_PREFIX = "(auto: the worker's turn ended with this question, and the task is still open) "
 CUT = "[... cut] "
+TASK_REF = re.compile(r"(?i)\btask\s*#?\s*(\d+)\b|#(\d+)\b")
 
 
 def session_address(session_id: str | None) -> str | None:
@@ -60,6 +63,17 @@ def owned_tasks(bus: Bus, address: str, states: tuple) -> list[dict]:
     return [dict(r) for r in bus.db.execute(
         f"SELECT * FROM tasks WHERE owner=? AND state IN ({marks}) "
         "ORDER BY CASE state WHEN 'blocked' THEN 1 ELSE 0 END, id", (address, *states))]
+
+
+def question_tasks(tasks: list[dict], text: str) -> list[dict]:
+    """The open tasks that a question is about. One task: that task. Several: the ones the text names
+    ("task 17", "#17"); when it names none of them, the task updated last (claimed or sent `running`
+    last), which is most likely the one the worker works on now."""
+    if len(tasks) <= 1:
+        return tasks
+    ids = {int(a or b) for a, b in TASK_REF.findall(text)}
+    named = [t for t in tasks if t["id"] in ids]
+    return named or [max(tasks, key=lambda t: (t["updated_at"], t["id"]))]
 
 
 def pretool_address(data: dict) -> str | None:
@@ -151,12 +165,13 @@ def stop_plan(data: dict) -> tuple[str, str] | None:
 
 
 def stop(bus: Bus, data: dict, deliver=None, plan: tuple[str, str] | None = None) -> list[int]:
-    """Block each claimed or running task of this session when its turn ended with a question."""
+    """Block the claimed or running task of this session that the question is about (question_tasks)
+    when its turn ended with a question."""
     plan = plan or stop_plan(data)
     if not plan:
         return []
     address, text = plan
-    tasks = owned_tasks(bus, address, ("claimed", "running"))
+    tasks = question_tasks(owned_tasks(bus, address, ("claimed", "running")), text)
     room = MAX_MESSAGE_CHARS - len(AUTO_PREFIX) - len(CUT) - 300  # 300: notice header and prefix
     # Keep the end: the question is there.
     note = AUTO_PREFIX + (text if len(text) <= room else CUT + text[-room:])

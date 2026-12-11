@@ -6,7 +6,7 @@
 
 一個工作階段把任務交給另一個工作階段。接手的一方認領任務、完成工作，再回報結果。有事要做時，匯流排會喚醒該工作階段。你不必切到另一個終端機打字。
 
-> **狀態：早期概念驗證（0.1.0）。** 在 macOS 上測試過，版本為 Claude Code 2.1.337、Codex CLI 0.174.0、agy 1.5.25。在 Linux（Ubuntu，kernel 6.8）上，測試、建置、systemd 計時器，以及傳送到 Claude Code 與 agy 都通過，`codex queue` 尚未在 Linux 上測試。在 Windows 10（22H2）上，測試與三個 CLI 的實機測試都通過（見 DESIGN.md 第 10 節）。尚未在 Windows 11 上測試。傳送方式用到各 CLI 中新加入、隱藏或內部的功能（見[限制](#限制)），任何一次 CLI 更新都可能讓它失效。
+> **狀態：早期概念驗證（0.1.0）。** 在 macOS 上測試過，版本為 Claude Code 2.1.337、Codex CLI 0.174.0、agy 1.5.25。在 Linux（Ubuntu，kernel 6.8）上，測試、建置、systemd 計時器，以及對三個 CLI 的實機任務都通過（見 DESIGN.md 第 7.11 節）。在 Windows 10（22H2）上，測試與三個 CLI 的實機測試都通過（見 DESIGN.md 第 10 節）。尚未在 Windows 11 上測試。傳送方式用到各 CLI 中新加入、隱藏或內部的功能（見[限制](#限制)），任何一次 CLI 更新都可能讓它失效。
 
 ## 快速開始
 
@@ -64,7 +64,7 @@
 
 ## 需求
 
-- macOS（已測試），或 Linux（已測試，尚未測試 `codex queue` 傳送）。
+- macOS（已測試），或 Linux（已測試）。
 - Windows 10 或 11（已在 Windows 10 22H2 上測試）。agent-bus 在 Windows 上用 kernel32 呼叫，絕不用 `os.kill(pid, 0)`（在 Windows 上 signal 0 是 `CTRL_C_EVENT`，會中斷目標工作階段）。透過具名管道（named pipe）連到 Claude Code；Codex 則用 `node` 執行它的 JS 檔，絕不經過 `codex.cmd`。`~/.agent-bus` 的 ACL 只允許你的帳號與 SYSTEM。請放在本機磁碟。升級前，先關閉使用 agent-bus 的工作階段：`agent-bus-mcp.exe` 執行中時，Windows 無法取代它。
 - Python 3.11 以上，以及 [uv](https://docs.astral.sh/uv/)。
 - 下列 CLI 至少一個，並已登入：
@@ -160,6 +160,8 @@ bus status                      # 各狀態的數量，以及各狀態最舊的�
 bus task list
 bus task create codex:<thread> "Add tests" --body-file task.md
 bus send claude:<name> "Please check task 3"
+bus --as claude:<name> inbox    # 給該位址、尚未確認的訊息
+bus --as claude:<name> ack <訊息 id>
 bus sweep --dry-run             # 顯示清理程序會做什麼
 bus gc                          # 沒有對應任務的報告資料夾（試跑）
 ```
@@ -171,7 +173,7 @@ bus gc                          # 沒有對應任務的報告資料夾（試跑�
 | Hook | 命令 | 作用 |
 |---|---|---|
 | `PreToolUse`，matcher `AskUserQuestion` | `bus hook pretool` | 任務進行中拒絕提問對話框，並要模型改用 `task_update(id, "blocked", 問題)` 問派任務的一方 |
-| `Stop` | `bus hook stop` | 一輪結束時若最後一段文字在提問（結尾附近有 `?`，不算程式碼或網址裡的），且任務仍是 claimed 或 running，把任務設為 `blocked`，附註是那段文字。沒有提問就結束的一輪，或背景工作還在執行時，不受影響 |
+| `Stop` | `bus hook stop` | 一輪結束時若最後一段文字在提問（結尾附近有 `?`，不算程式碼或網址裡的），且任務仍是 claimed 或 running，把任務設為 `blocked`，附註是那段文字。若此工作階段有好幾個這樣的任務，只改問題所指的那一個：文字中提到的任務（`task 17` 或 `#17`），否則是最後更新的任務。沒有提問就結束的一輪，或背景工作還在執行時，不受影響 |
 
 派任務的一方用 `bus_send(to=<執行者>, task_id=N, text=...)` 回答，這則訊息會讓執行者開始新的一輪。hook 命令請用完整路徑（例如 `~/.local/bin/bus hook stop`），因為 hook 不一定拿到你 shell 的 `PATH`。
 
@@ -247,9 +249,10 @@ bus gc                          # 沒有對應任務的報告資料夾（試跑�
 - **只限本機。** 所有工作階段必須在同一台電腦、同一個使用者下執行。跨裝置是之後的設計（DESIGN.md 第 9 節）。
 - **內部介面。** Claude socket 的訊息格式、agy 的 `agentapi` 子命令與 agy token 的取得方式都不是公開 API，CLI 更新可能讓它們失效。
 - **Codex 身分。** Codex 的 MCP 伺服器在共用的 `codex app-server` 底下執行，無法得知是哪個 thread 呼叫它。Codex 執行者會以 `me` 傳入自己的位址。
+- **任務進行中不要重新命名 Claude 執行者。** 匯流排在任務中存的是位址 `claude:<名稱>`。`/rename` 之後工作階段有了新位址，但任務仍是舊位址，於是執行者的 `task_update` 會失敗、收件匣收不到寄給舊名稱的訊息，清理程序也可能把任務變成孤兒任務。只在工作階段沒有未完成任務時才重新命名。
 - **無法得知 Codex 是否存活。** Codex 的任務要在租期結束後再過 `orphan_hard`（1 小時）才會變成孤兒任務。
 - **核准。** 在預設權限模式下，每次呼叫匯流排工具都可能要求核准。無人看管的團隊需要為 `agent-bus` 工具設定允許清單。
-- **尚未實作：** 安裝與解除安裝指令稿、團隊啟動命令（DESIGN.md 第 8 節）、stop hook、平行編輯用的 worktree，以及迴圈上限。
+- **尚未實作：** 安裝與解除安裝指令稿、`bus doctor`、寄件者允許清單（DESIGN.md 第 1.1 節規則 6）、團隊啟動命令（第 8 節）、跨裝置傳送（第 9 節）、平行編輯用的 worktree，以及迴圈上限。
 
 ## 解除安裝
 

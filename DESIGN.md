@@ -1,6 +1,6 @@
 # agent-bus: design
 
-Status: design only, no code. Written 2026-12-07.
+Status: built and tested for one computer on macOS, Linux and Windows (sections 7 and 10). Team init (section 8) and cross-device agents (section 9) are designs only. Written 2026-12-07; status updated 2026-12-10.
 Tested with: Claude Code 2.1.337, Codex CLI 0.174.0, Antigravity CLI (`agy`) 1.5.25, on macOS.
 
 This repo is planned for public use. The design must not depend on one person's devices, network or terminal. See section 1.1.
@@ -42,11 +42,14 @@ Scope:
 
 2. **The core works with no optional tool.** agent-hover, iTerm2, tmux and a hub are optional. With none of them, the bus still works on one computer through native delivery and its own hook.
 3. **One adapter per agent CLI.** Each adapter has these functions: `discover`, `state`, `send`, `identity`, and `setup` (for example agy token capture). Then a new CLI (for example Gemini CLI, Cursor CLI, opencode or Copilot CLI) is one new file. See agent-intercom `docs/adding-an-agent.md` for a similar checklist.
+   Not built yet: the three adapters are functions in one module, `deliver.py`. The split is phase 0 of section 9.7.
 4. **No personal values in code or defaults.** Device names, host names, paths and services come from the config file. Data goes in `$AGENT_BUS_DIR` (default `~/.agent-bus`). Examples in docs use neutral names, for example `laptop` and `server`.
 5. **Undocumented interfaces are marked and checked.** Each adapter checks the CLI version and its features at start. If a method fails, it uses the next choice and logs why. `bus doctor` shows which method works for each agent.
+   Not built yet: there is no version check, no fallback method and no `bus doctor`. Today each agent has one method, and a failed delivery is retried, then bounced to the sender.
 6. **Safe defaults for a stranger.**
    - Delivery into a session is off until the user turns it on for that agent.
    - Only listed senders are accepted.
+   - Not built yet: these two switches. Today the MCP entry turns delivery on for that CLI, and every local session of the same user can send. The bus folder is private to that user (mode 700, or an ACL on Windows).
    - A message never approves a permission prompt.
    - The docs warn about prompt injection, and never suggest permission-skip modes.
 7. **Clean install and uninstall.** Back up each changed config file, and dry run by default (section 6, Rule 9).
@@ -216,7 +219,7 @@ Goal: no stale files, no files that pile up, and safe recovery after a crash.
 | Record | States | End |
 |---|---|---|
 | Message | queued → delivered → acked; or expired, bounced | `expires_at`, default 1 h. Receiver session ended → bounced, and the sender gets "undeliverable" |
-| Task | see 3.3 | A claim has a lease, default 15 min. Hook events of the worker (`PostToolUse`, `Stop`) extend it. Lease over and worker `ended` → `orphaned`, and the creator gets a message |
+| Task | see 3.3 | A claim has a lease, default 15 min. The worker's `task_claim` and `task_update` calls extend it (hook events do not: not built). Lease over and worker `ended` → `orphaned`, and the creator gets a message. Lease over and worker alive → one "silent" notice per lease (7.12) |
 | Session name | live → gone | Follows the agent-tabs state. A reused tab has a new `agent_session`: check it, not only the tab UUID |
 
 ### Rule 3: only the sweep deletes
@@ -246,6 +249,7 @@ Goal: no stale files, no files that pile up, and safe recovery after a crash.
 - "delivered": the bus typed or posted the message, or a hook showed it.
 - "acked": the agent called `bus_ack` or `task_update`.
 - Turn ended with no ack: send once more. Then bounce to the sender.
+- Not built yet: the resend at turn end. Today a delivery that fails is retried until `max_attempts`, then bounced. A delivered message with no ack stays in the inbox until `expires_at`, then the sweep marks it expired.
 
 ### Rule 6: atomic writes
 
@@ -620,7 +624,7 @@ Changes:
 1. **Rule** (shared agent rules): during a bus task, do not ask the user and do not use `AskUserQuestion`. Ask the task giver with `task_update(id, "blocked", question)` and end the turn. The answer comes back as a bus message.
 2. **Hooks** (`bus hook pretool|stop`, Claude Code only, `agent_bus/hooks.py`). The hook finds its address from the Claude session registry: the live entry with the hook's `session_id`.
    - `pretool` (PreToolUse, matcher `AskUserQuestion`): when the session owns a claimed, running or blocked task, return `permissionDecision: deny` with a reason that names the task and the `blocked` call.
-   - `stop` (Stop): when the turn's last assistant text asks a question (`?` or `？` in its last 400 characters, with fenced code, inline code and URLs removed), set each claimed or running task of the session to `blocked`, with that text as the note. A long note keeps its end, where the question is. A worker that sent `blocked`, `done` or `failed` in the turn no longer has the task in that set. A `running` update does not stop the hook, because it tells the task giver nothing. The hook changes a task only if nobody updated it after the hook read it (`if_updated_at`).
+   - `stop` (Stop): when the turn's last assistant text asks a question (`?` or `？` in its last 400 characters, with fenced code, inline code and URLs removed), set the claimed or running task that the question is about to `blocked`, with that text as the note. With one such task, that task. With several (changed 2026-12-10, 7.13): the tasks that the text names (`task 17`, `#17`), else the task updated last. The first version blocked every open task of the session. A long note keeps its end, where the question is. A worker that sent `blocked`, `done` or `failed` in the turn no longer has the task in that set. A `running` update does not stop the hook, because it tells the task giver nothing. The hook changes a task only if nobody updated it after the hook read it (`if_updated_at`).
    - Both hooks run in every Claude Code session, so each checks its tool, the session address and the question first, and opens the bus only when it may act.
    - Reviews (Codex, then agy) found: a worker update between read and write was overwritten; a `?` at the end of a URL or inside a fenced code block was read wrongly; a long note lost its end; a `running` update hid a question; every Stop opened SQLite and read the whole transcript. All are fixed and have tests.
    - The text comes from the Stop input `last_assistant_message` (Claude Code 2.1.337 sends it). In the live test the transcript did not yet hold the turn's last message when the hook ran, so a hook that read only the transcript missed a plain-text question. The hook also does nothing while the Stop input `background_tasks` is not empty: that work wakes the session again.
@@ -643,6 +647,23 @@ The silent-worker notice was not tested live (it needs 15 minutes of silence); t
 Not covered: a permission dialog. Start the worker in auto mode: default mode prompts for tools that the allow list does not cover, and bypass mode holds bus messages for the user.
 
 **POC 0 summary:** all three native methods deliver into an open, idle session and start a turn with no typing into a terminal. A busy agy session reads the message during its turn. A busy Codex session gets it at the next turn. A Claude session with only a background task takes it at once.
+
+### 7.13 Structure review by agy (2026-12-10)
+
+agy (Gemini 4 Neon, Medium) reviewed the whole structure at commit 855dc5f: DESIGN.md, README.md and all modules. Its input stopped about 29 KB before the end (the end of `store.py`, `sweep.py`, `timer.py`). Its cross-device findings are in 9.7 and 9.8. Fixed now, each with a test and a fault row:
+
+| # | Finding | Fix | Test, fault row |
+|---|---|---|---|
+| 1 | 9.1 used `<name>@<device>`, 10.6 and `split_address` reserve `<device>/<kind>:<target>`. Claude and Codex names can hold `@` | 9.1 now uses the `/` form | docs only |
+| 2 | After `/rename`, the stored rows keep the old address: the worker's `task_update` fails, its inbox misses messages, the sweep can orphan the task | Documented in the README limits: rename only with no open task. The `sessionId` identity is open question 7 in 9.6 | docs only |
+| 3 | `detect_identity` for agy compared only the PID, not `START` (W13). A token file of an old agy whose PID came back named the new agy | It also calls `token_alive()` | `test_r6_`; r6 |
+| 4 | `bus_send` with 4096 characters always failed: the `[bus from ...]` header counted in the limit | The limit is on the text; the header comes on top (`add_message(limit=...)`). A cut notice keeps 4096 characters of text | `test_r4_`, `test_7_full_length_cancel_note_is_cut`; r4, 7 |
+| 5 | The Stop hook set every claimed or running task of the session to `blocked` with the same question | `question_tasks`: the tasks the text names (`task 17`, `#17`), else the task updated last | `test_h9_` (2); h9 (2), h2 |
+| 6 | Docs did not match the code: DESIGN status line; README "stop hook not built", "`codex queue` not tested on Linux" (it passed in 7.11); 1.1 rules 3, 5, 6 and section 6 rules 2, 5 promised things that are not built; no `bus ack` command; no Windows classifier | Docs corrected (each unbuilt rule now says "Not built yet"); `bus ack <id>`; Windows classifier in `pyproject.toml` | `test_r5_`; r5 |
+
+Rated lower than agy rated it: the sweep inside an MCP call (`Server.call`) runs at most once per `sweep_every` across all processes (`claim_sweep`), so a slow delivery delays one call now and then; it does not stop every call. Skipping it when the timer thread runs is in phase 0 of 9.8, with the other structure items (split `deliver.py`, all SQL in `store.py`, `--agent` parsed in `main()`).
+
+Results on macOS after the fixes: 220 passed, 5 skipped (Linux only). Fault rows: 128 of 134 caught; the 6 misses are the Linux-only rows, whose tests skip on macOS.
 
 ## 8. Later: team init command
 
@@ -717,7 +738,7 @@ Each member gets one message with:
 
 ## 9. Later: cross-device agents
 
-Status: requested 2026-12-07. Discuss and implement after POC 2. Phases 1–2 stay local.
+Status: design only. Requested 2026-12-07. A structure review by agy (2026-12-10) found gaps in 9.1–9.6 and in 10.6. They are in 9.7, and the phased plan is in 9.8. Where 9.1–9.6 and 9.7–9.8 differ, 9.7–9.8 win.
 
 Goal: an agent on one device gives tasks to, and gets reports from, an agent on another device. Examples: laptop ↔ home server, Mac ↔ Windows PC, laptop ↔ cloud VM.
 
@@ -733,12 +754,15 @@ All options in 9.2 stay in the design as relay plug-ins (section 1.1). Section 9
 Envelope (one JSON object):
 
 ```json
-{"id": "<uuid>", "from": "claude:api-x@laptop", "to": "codex:train@server",
+{"id": "<uuid>", "from": "laptop/claude:api-x", "to": "server/codex:train",
  "team": "<id or null>", "task": "<id or null>", "kind": "message|task|ack",
  "body": "...", "created_at": 0, "expires_at": 0}
 ```
 
-- Names get a device part: `<name>@<device>`. A name with no device part means this device.
+(The full envelope, with a relative `ttl_sec` in place of `expires_at`, is in 9.8 phase 1.)
+
+- Addresses get a device part in front: `<device>/<kind>:<target>`, for example `server/codex:train`. An address with no device part means this device. `split_address` already refuses a `/` before the first `:` (10.6), so no local address can have this form.
+- Not `<name>@<device>` (the first form of this section, changed 2026-12-10): Claude and Codex session names can hold `@` (`TARGET_RE`), so `claude:a@b` is a valid local address today.
 - Delivery is at least once. The receiver drops duplicates by `id`.
 - The sender keeps each envelope until an `ack` comes back, or until it expires (store and forward).
 
@@ -794,17 +818,100 @@ File lifecycle (follows section 6):
 
 ### 9.5 Security
 
-- A remote envelope is untrusted text, the same as a local message (G11). The header shows the device: `[bus from codex:train@server, task 17]`.
+- A remote envelope is untrusted text, the same as a local message (G11). The header shows the device: `[bus from server/codex:train, task laptop/17]`.
 - Hub and peer links: one bearer token per device, and TLS. Listen only on a private-network address or localhost behind a tunnel with auth. By default, never listen on a public address.
 - The hub never holds session tokens. It cannot start a turn by itself. Only a device daemon can deliver to its own sessions.
 
 ### 9.6 Before implementation
 
 - Personal deployment choices (devices, hub host, network rules) are in `LOCAL.md`, not here.
-- Open design questions:
-  - Is the hub the same program as the local daemon (one binary, two modes)?
-  - How does a new device join a team safely (a join code, or a token copied by hand)?
-  - Is the body always encrypted, or only for third-party relays?
+- Open design questions (the owner decides; items 4–9 are from the 2026-12-10 review):
+  1. Is the hub the same program as the local daemon (one package, two modes), or a separate `agent-bus-hub` package?
+  2. How does a new device join a team safely: a one-time token from `bus hub add-device`, copied by hand, or a short join code (`bus device join <code>`)?
+  3. Is the body always encrypted, or only for third-party relays (C, D, E)? Is it also encrypted end to end through a self-hosted hub?
+  4. Task authority (9.7 gap 1): in hub mode, is the hub the authority for every cross-device task? Or is the creator's device always the authority, so all relays use one state machine?
+  5. Does the hub use only the standard library (HTTPS and long polling), or may it have an optional extra (`agent-bus[hub]`) for WebSocket or ASGI?
+  6. Is TLS required on a private network too (a CA made by `bus hub init`, with a pinned certificate)? Or is plain HTTP allowed on a private-network or tunnel address?
+  7. Claude identity (7.13): is a Claude address the stable `sessionId`, with the name as a display alias? Or does it stay `claude:<name>`, with no `/rename` during a task? Cross-device makes this more important: a remote mirror cannot see a rename.
+  8. Device id: who picks it (setup asks, default the short host name), and what happens when two devices pick the same id?
+  9. Does phase 0 (9.8) go before the public release, even with no cross-device work after it?
+
+### 9.7 Gaps found in the 2026-12-10 review
+
+agy (Gemini 4 Neon, Medium) read DESIGN.md, README.md and the code at commit 855dc5f. Its input stopped about 29 KB before the end (the end of `store.py`, `sweep.py`, `timer.py`). These gaps are about the design in 9.1–9.6 and 10.6, so the cut does not change them.
+
+1. **A message relay is not enough for tasks.** 10.6 said that a relay plugs in at `deliver_raw`, and that the board does not change. That is wrong for tasks. The task row exists only in the creator's `bus.db`. A worker on another device gets the wake message, but its `task_get` and `task_claim` find no task. Fix: each cross-device task has one **authority** (the hub in option A, the creator's device in option C) that holds the true row. Other devices keep a **mirror** row and send requests (`task_claim_req`, `task_update_req`) to the authority. The authority answers with `task_sync` snapshots.
+2. **Task ids collide.** `tasks.id` is a local integer, so task 1 on the laptop and task 1 on the server are different tasks. Fix: a global id `<authority>/<n>` (for example `laptop/42`). The CLI and the MCP tools still accept a bare `42` for a task whose authority is this device.
+3. **A report path is a local file.** A `done` notice from the server holds a path that does not exist on the laptop. Fix: a report goes over the relay as a blob, named by its sha256 (up to 512 KB, the local limit). The receiving device writes it to its own `tasks/<id>/` folder.
+4. **Clock skew.** `lease_until` and `expires_at` are local `time.time()` values. A clock that is 10 minutes wrong ends a lease too early, or expires a message when it arrives. Fix: envelopes carry a relative `ttl_sec`; the receiver sets `expires_at = its now + ttl_sec`. Only the authority checks leases, with its own clock. `bus doctor` shows the skew to the hub.
+5. **Pointer mode needs the message on the receiving device first.** A pointer tells the agent to call `bus_inbox`. So the receiving daemon must store a remote message in its own `bus.db` before it wakes the session.
+6. **Remote liveness and discovery.** `liveness()` checks local PIDs only. With no other signal, a remote task is orphaned only after `orphan_hard` (1 h), and nobody can list remote sessions. Fix: each daemon publishes a presence record of its live sessions (for example every 30 s), and a `bus_list` tool shows local and remote sessions.
+7. **Idempotent commands.** Dropping a duplicate envelope by `id` is enough for a message. A retried `task_claim_req` or `task_update_req` after a lost ack must return the first result, not fail with "state changed". Fix: each request has an `op_id`; the authority stores the result for each `op_id` and returns it again for a retry.
+8. **Address form.** 9.1 had `<name>@<device>`, 10.6 had `<device>/<kind>:<target>`. Fixed in 9.1: the `/` form.
+
+### 9.8 Phased plan
+
+Each phase ends with all unit tests and fault rows passing on macOS, Linux and Windows. Each live test needs the owner's "go", and runs on the lowest model of each CLI.
+
+**Phase 0: refactors in the local code (no schema change).** Useful before a public release even with no cross-device work.
+
+- `agent_bus/address.py`: `parse_address`, `format_address`, `routable`, `header`, `split_address`. It still refuses a device part.
+- `agent_bus/adapters/{claude,codex,agy}.py` with one interface (`discover`, `state`, `send`, `identity`, `setup`; 1.1 rule 3), and `agent_bus/delivery.py` (queue, attempt, pointer text). `deliver.py` goes away. `check_platform` and `utf8_stdio` move to `oslayer`.
+- All SQL in `store.py`: the raw queries in `ops.py` (`_state_of`, `start_ready`) and `hooks.py` (`owned_tasks`) become `Bus` methods. `hooks.session_address` and `deliver.claude_entry` share one registry scan.
+- `cli.py` and `mcp_server.py` call one service layer (`ops`) for every operation, inbox and ack included.
+- `device_id` in Settings (default `local`). A first `bus doctor`: the CLIs and their versions, the bus folder mode or ACL, the timer.
+- Small items from the same review: skip the in-call sweep when the MCP timer thread runs; parse `--agent` in `main()`, not at import; use `tmp_name()` in `agy_capture`; close the `Bus` in `cli.run` and `hooks.run`; reject non-finite or negative values in `Settings.check()`; make `ops.create_task` one transaction.
+- Tests: new unit tests for `address.py` and for the adapter interface. The other tests change only their import paths.
+
+**Phase 1: envelopes, the authority model and the relay interface, with no network.**
+
+- `agent_bus/envelope.py`, version 1:
+
+  ```json
+  {"v": 1, "id": "<uuid>", "op_id": "<uuid or null>", "from_device": "laptop", "to_device": "server",
+   "from": "laptop/claude:lead", "to": "server/codex:abc", "task": "laptop/17", "ttl_sec": 3600,
+   "kind": "message|task_create_req|task_claim_req|task_update_req|task_cancel_req|task_sync|ack",
+   "payload": {}, "blob": {"sha256": "...", "bytes": 12345}}
+  ```
+
+- `agent_bus/relay/base.py`, the `Relay` interface (extends 9.3): `push(envelope)`, `pull(cursor) -> (envelopes, new cursor)`, `ack(ids)`, `put_blob(sha256, data)`, `get_blob(sha256)`, `publish_presence(record)`, `list_presence()`.
+- Schema (with `migrate()` in one transaction, as now):
+  - `tasks`: new columns `global_id` (unique), `authority` (default `local`), `version` (default 1).
+  - New tables: `outbox` (envelopes to send, with attempts and next try), `seen_envelopes` (`id`, `op_id`, stored result, end time: drops duplicates and answers retries), `remote_sessions` (presence, with an end time), `relay_cursors`.
+- `ops`: a local authority works as today. A remote authority: put a request envelope in `outbox` in the same transaction. A `task_sync` updates the mirror row only when its `version` is newer, and writes its report blob to the local task folder. An incoming message goes into `messages` first, then local delivery (gap 5).
+- `sweep`: retry and expire `outbox` rows; delete old `seen_envelopes` and `remote_sessions` rows. For a task with a remote owner, the authority uses presence in place of PID liveness: "silent" when the owner is present, "orphaned" when its device or session is gone past the lease.
+- Tests: two or three `Bus` instances in one process, joined by a `FakeRelay`. Fault cases: duplicate envelopes, `task_sync` out of order, a lost ack on a claim or update request, a clock skew of ±15 min, a 512 KB report blob, a device offline and then back.
+
+**Phase 2: the device daemon and relay A (hub).**
+
+- `agent_bus/daemon.py`: one process per bus folder (a lock row with PID and start time). It runs the outbox sender, the relay reader with local delivery, the presence publisher and the sweep. Commands: `bus daemon run`, `bus daemon install|uninstall|status`, built on `timer.py` (launchd, a systemd user service, a Windows logon task).
+- `agent_bus/relay/hub.py`: an HTTPS client with `Authorization: Bearer <device token>`. TLS checks the system CAs, or a CA or certificate pin from the config. Backoff with jitter while offline; the outbox is sent on reconnect.
+- `agent_bus/hub/` (`server.py`, `auth.py`, `board.py`): HTTPS only. It listens only on the address in its config, and refuses `0.0.0.0` unless the user adds a flag, with a warning. It holds the true rows of cross-device tasks, one queue per device, the report blobs (deleted with their task) and presence. Device tokens are stored as SHA-256 hashes. Commands: `bus hub init`, `bus hub add-device <id>`, `bus hub revoke-device <id>`, `bus hub serve`.
+- A `bus_list` MCP tool and `bus list`: local live sessions and `remote_sessions`.
+- `bus doctor`: the daemon state, hub reachability, TLS and token checks, and the clock skew to the hub (its `Date` header).
+- Security: the hub never gets a session token (9.1). A remote header names the device (9.5). An optional `allow_devices` list in the config refuses envelopes from other devices.
+- Tests: one hub and two daemons on `127.0.0.1` with a test certificate: offline catch-up, hub restart, a revoked token, a blob transfer. Live test: three computers (macOS, Linux, Windows) on a private network. A Claude session on the laptop gives tasks to Codex on Linux and agy on Windows. The laptop sleeps during a task, wakes, and gets the reports.
+
+**Phase 3: relay C (sync folder) and body encryption.**
+
+- `agent_bus/relay/folder.py`, with the rules of 9.4: `outbox/<device>/<yyyymmdd>.jsonl`, `acks/<device>/<yyyymmdd>.jsonl`, `presence/<device>.json`, `blobs/<device>/<sha256>.bin`. Byte-offset cursors in the local `relay_cursors`. A last line with no newline is skipped. A device deletes only its own day files: when all peers acked every line, or after 7 days. `bus gc` lists conflict copies.
+- `agent_bus/crypto.py`: encrypts `payload` and blobs with `age` when `encrypt` is on (default on for relay C). The routing fields (`id`, devices, `kind`) stay plain text.
+- Tests: two daemons on one local folder, with partial lines, conflict copies, day files out of order, and updates while the creator is offline. Live test: a real synced folder between two computers.
+
+**Phase 4: Windows hardening and the other relays.**
+
+- The daemon on Windows is a logon Scheduled Task in the user's own logon session, not a service in session 0. Then `LOCALAPPDATA`, `PATH`, `agy.exe` and `node.exe` work as in a desktop session.
+- Keep the `oslayer.replace` retries for synced files: OneDrive, Dropbox and antivirus tools hold short read locks.
+- Upgrade: `bus daemon stop` and close the agent sessions before `uv tool install --reinstall` (10.2a).
+- `bus doctor` checks that no bus port is open on a Windows Public network profile.
+- Relays B (peer to peer), E (git) and F (vendor relays) as more modules in `agent_bus/relay/`, with the same interface.
+
+**Defaults** (the same as 9.3; the code has no host or network names, and all endpoints come from the config):
+
+| User | Default relay | Why |
+|---|---|---|
+| Has one always-on computer (home server, NAS, small VM) on a private network | A, a hub | Delay under 1 s; a sleeping laptop gets its envelopes later; atomic claims in the hub's `bus.db`; one place for report blobs |
+| Has no always-on computer | C, a sync folder, with `age` encryption on | No server and no open port; works with any sync tool |
 
 ## 10. Windows support (2026-12-07)
 
@@ -921,8 +1028,8 @@ For later systems and for cross-device delivery (section 9):
 | Point | Where | How to extend |
 |---|---|---|
 | A new operating system | `agent_bus/oslayer/` | Add one module with the same functions. Select it in `oslayer/__init__.py`. Add a fake-based test file as for Windows |
-| A new agent CLI | `deliver.py` today; one adapter per CLI is the target (rule 3 in 1.1) | Add the address kind, its target rule, send, liveness and identity. Moving each CLI to its own adapter file is open work |
-| A cross-device relay | `deliver_raw` is the only place where a message leaves the bus | A relay transport plugs in there. The board, the notices and the sweep do not change |
+| A new agent CLI | `deliver.py` today; one adapter per CLI is the target (rule 3 in 1.1) | Add the address kind, its target rule, send, liveness and identity. Moving each CLI to its own adapter file is phase 0 of 9.8 |
+| A cross-device relay | `deliver_raw` is the only place where a message leaves the bus | Enough for messages only. Tasks also need an authority per task, mirror rows, global task ids and report blobs, so the board, the notices and the sweep do change (9.7 gaps 1–3, corrected 2026-12-10) |
 | Addresses with a device | `split_address` | `<device>/<kind>:<target>` is reserved: `/` before the first `:` is refused now with "reserved for cross-device delivery". No local address uses that form |
 | Local endpoints | `oslayer.post_local` | Unix socket or named pipe today. A TCP endpoint for a hub (9.2) is a new transport, not a change here |
 | Data that must stay local | Section 9.1 | Tokens, `.key` files and the bus database never leave a device. Only envelopes move |

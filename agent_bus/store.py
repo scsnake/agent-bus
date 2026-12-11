@@ -194,9 +194,10 @@ class Bus:
 
     # ---------- messages ----------
 
-    def add_message(self, sender: str, recipient: str, body: str, task_id=None) -> dict:
-        if len(body) > MAX_MESSAGE_CHARS:
-            raise BusError(f"message too long ({len(body)} > {MAX_MESSAGE_CHARS} chars): put it in a task report")
+    def add_message(self, sender: str, recipient: str, body: str, task_id=None, limit: int = MAX_MESSAGE_CHARS) -> dict:
+        """limit: deliver.queue_message passes the text limit plus the length of its header."""
+        if len(body) > limit:
+            raise BusError(f"message too long ({len(body)} > {limit} chars): put it in a task report")
         now = self.now()
         mid = str(uuid.uuid4())
         self.db.execute(

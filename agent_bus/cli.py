@@ -29,6 +29,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("text")
     s.add_argument("--task", type=int)
     s = sub.add_parser("inbox", help="unacknowledged messages to --as")
+    s = sub.add_parser("ack", help="acknowledge a message to --as (after you acted on it)")
+    s.add_argument("message_id")
 
     t = sub.add_parser("task", help="task board").add_subparsers(dest="tcmd", required=True)
     c = t.add_parser("create")
@@ -85,6 +87,8 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             out({"id": m["id"], "state": m["state"], "error": m["error"]})
         elif a.cmd == "inbox":
             out(b.inbox(a.who))
+        elif a.cmd == "ack":
+            out({"id": a.message_id, "state": b.ack(a.message_id, a.who)["state"]})
         elif a.cmd == "task":
             if a.tcmd == "create":
                 body = a.body_file.read_text(encoding="utf-8") if a.body_file else a.body
