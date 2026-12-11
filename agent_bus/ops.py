@@ -73,16 +73,23 @@ def deliver_events(bus: Bus, events, deliver=None, gate=None) -> list[dict]:
 
 
 def create_task(bus: Bus, creator: str, to: str, title: str, body: str = "", after=(), deliver=None) -> dict:
+    """The insert and the start (the reserved wake and its queued message, or the stuck mark) are one
+    transaction: a crash or an error between them leaves no task that waits for the sweep to wake it.
+    The delivery attempt comes after the commit, as for every change (DESIGN.md 7.6)."""
     split_address(to)
-    t = bus.create_task(creator, to, title, body, after)
-    state, ids = bus.deps_state(t)
+    ev = None
+    with bus.tx():  # the insert and the start commit together
+        t = bus.create_task(creator, to, title, body, after)
+        state, ids = bus.deps_state(t)
+        if state == "ready":
+            ev = _start(bus, t)
+        elif state == "broken":
+            bus.reserve_stuck(t["id"])  # the caller gets the warning here, so no notice later
     if state == "ready":
-        ev = _start(bus, t)
         m = attempt(bus, ev[2], deliver) if ev and ev[2] else None
         return {"task": bus.task(t["id"]),
                 "message": {"id": m["id"], "state": m["state"], "error": m["error"]} if m else None}
     if state == "broken":
-        bus.reserve_stuck(t["id"])  # the caller gets the warning here, so no notice later
         bus.log("task_blocked_by_deps", task=t["id"], deps=ids)
         return {"task": bus.task(t["id"]), "message": None, "waiting_for": ids,
                 "warning": f"task(s) {ids} already ended without done: this task will not start. Cancel it or re-plan."}

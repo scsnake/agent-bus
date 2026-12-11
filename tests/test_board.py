@@ -154,3 +154,29 @@ def test_cli_flow(bus, outbox, capsys):
     assert st["tasks"]["claimed"]["count"] == 1
     assert run(["sweep", "--dry-run"], bus=bus, deliver=outbox) == 0
     assert run(["gc"], bus=bus, deliver=outbox) == 0
+
+
+# ---------- phase 0 (DESIGN.md 9.8): create_task is one transaction ----------
+
+def test_p0_create_task_failure_leaves_no_task(bus, outbox, monkeypatch):
+    """An error after the insert, before the wake is queued (here: the queue step fails), rolls the
+    insert back. Before, a queued task stayed with no wake until the sweep's start_ready found it."""
+    def broken(*a, **k):
+        raise RuntimeError("disk full")
+    monkeypatch.setattr(ops, "queue_message", broken)
+    with pytest.raises(RuntimeError, match="disk full"):
+        ops.create_task(bus, ORCH, W1, "t", deliver=outbox)
+    assert bus.list_tasks() == [] and outbox.sent == []
+    assert not bus.db.in_transaction
+
+
+def test_p0_create_task_delivers_after_the_commit(bus):
+    """The wake is sent after the commit: a slow send must not hold the write lock, and the worker must
+    find the task when it reads it."""
+    seen = []
+
+    def deliver(to, body, sender):
+        seen.append((bus.db.in_transaction, len(bus.list_tasks())))
+    r = ops.create_task(bus, ORCH, W1, "t", deliver=deliver)
+    assert seen == [(False, 1)] and r["message"]["state"] == "delivered"
+    assert bus.task(r["task"]["id"])["woken_at"] is not None

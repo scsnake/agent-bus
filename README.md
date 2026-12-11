@@ -210,7 +210,7 @@ The sweep ends and deletes records after their end time:
 
 ## Settings
 
-Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are in seconds.
+Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are in seconds. Each time and count must be a number above 0; the bus does not start with a bad value.
 
 ```json
 {"settings": {"lease": 1800, "keep_final_tasks": 2592000}}

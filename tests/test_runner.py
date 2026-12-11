@@ -170,3 +170,83 @@ def test_timer_log_rotated(bus, outbox):
     bus.settings.log_max_bytes = 10
     (bus.root / "timer.log").write_text("x" * 50)
     assert ("rotate", "timer.log") in sweep(bus, liveness=lambda a: True, deliver=outbox)
+
+
+# ---------- phase 0 (DESIGN.md 9.8): the timer thread does the sweeps ----------
+
+def test_p0_no_sweep_in_call_while_timer_runs(tmp_path, outbox, monkeypatch):
+    """A tool call does not sweep while the timer thread runs: a slow delivery in a sweep cannot delay it.
+    With no timer, or a timer that died, the call sweeps as before."""
+    from agent_bus import mcp_server
+    b = Bus(root=tmp_path / "b", settings=Settings(sweep_every=3600))
+    calls = []
+    monkeypatch.setattr(mcp_server, "maybe_sweep", lambda bus, **k: calls.append(threading.current_thread().name))
+    s = Server(b, agent="claude", deliver=outbox, timer=True)
+    s.detected = ORCH
+    s.call("bus_whoami", {})
+    assert calls == ["MainThread"]  # no timer yet: the call sweeps
+    calls.clear()
+    t = s.start_timer()
+    deadline = time.time() + 3
+    while "agent-bus-sweep" not in calls and time.time() < deadline:
+        time.sleep(0.01)
+    s.call("bus_whoami", {})
+    assert calls == ["agent-bus-sweep"]  # one sweep at start, by the timer; none by the call
+    s.stop.set()
+    t.join(2)
+    s.call("bus_whoami", {})
+    assert calls[-1] == "MainThread"  # the timer ended: the call sweeps again
+    b.close()
+
+
+def test_p0_timer_sweeps_at_start(tmp_path, outbox):
+    """Crash recovery (Rule 3) needs a sweep soon after start, not only after the first sweep_every."""
+    b = Bus(root=tmp_path / "b", settings=Settings(sweep_every=3600, message_ttl=0.01))  # real clock
+    outbox.fail = True
+    m = send(b, ORCH, W1, "hi", deliver=outbox)
+    time.sleep(0.05)  # past its end
+    s = Server(b, agent="claude", deliver=outbox, timer=True)
+    t = s.start_timer()
+    deadline = time.time() + 3
+    while b.message(m["id"])["state"] == "queued" and time.time() < deadline:
+        time.sleep(0.02)
+    assert b.message(m["id"])["state"] == "bounced"
+    s.stop.set()
+    t.join(2)
+    b.close()
+
+
+# ---------- phase 0: --agent is read in main(), not at import ----------
+
+def test_p0_agent_read_in_main_not_at_import(capsys):
+    import subprocess
+    import sys
+    from agent_bus import mcp_server
+    # The old import-time parse raised IndexError for a trailing --agent. A new process: no module reload here.
+    code = "import sys; sys.argv = ['agent-bus-mcp', '--agent']; import agent_bus.mcp_server"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert mcp_server.parse_args(["--agent", "codex"]).agent == "codex"
+    assert mcp_server.parse_args([]).agent == "unknown"
+    for bad in (["--agent"], ["--agent", "gemini"]):
+        with pytest.raises(SystemExit):
+            mcp_server.parse_args(bad)
+    assert "invalid choice" in capsys.readouterr().err
+
+
+def test_p0_main_passes_agent(monkeypatch):
+    from agent_bus import mcp_server
+    seen = {}
+
+    class Fake:
+        def __init__(self, agent, timer):
+            seen.update(agent=agent, timer=timer)
+
+        def serve(self):
+            seen["served"] = True
+
+    monkeypatch.setattr(mcp_server, "Server", Fake)
+    monkeypatch.setattr(mcp_server, "check_platform", lambda: None)
+    monkeypatch.setenv("AGENT_BUS_TIMER", "0")
+    mcp_server.main(["--agent", "agy"])
+    assert seen == {"agent": "agy", "timer": False, "served": True}

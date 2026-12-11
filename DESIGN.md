@@ -225,7 +225,7 @@ Goal: no stale files, no files that pile up, and safe recovery after a crash.
 ### Rule 3: only the sweep deletes
 
 - The sweep runs once a minute: from the MCP servers' timer threads, from CLI and MCP calls, or from the optional OS timer (section 7.5). An atomic claim lets only one process sweep in each minute.
-- It also runs at the first call after a restart (crash recovery).
+- It also runs at the start of each MCP server's timer thread, or at the first call when no timer runs (crash recovery). While the timer thread runs, tool calls do not sweep (7.15).
 - Agents and hooks never delete bus data.
 
 | What | Kept for |
@@ -686,6 +686,19 @@ Not moved: `sweep.py` still has its own SQL. Each sweep rule is one conditional 
 
 Results on macOS after each step: 225 passed, 3 skipped (Linux only). Fault rows: 133 of 137 caught after each step; the 4 misses are the Linux-only rows, whose tests skip on macOS. Rows that pointed at moved code were moved to the new file with the same search text, or, where a line changed, given the new text.
 
+### 7.15 Phase 0, small items (2026-12-11)
+
+Four more items of 9.8 phase 0. After each step: all tests, then `tools/fault_check.py`.
+
+| Step | Change | Tests, fault rows |
+|---|---|---|
+| 1 | The MCP timer thread sweeps once at start, then every `sweep_every`. While it runs, a tool call does not sweep, so a slow delivery in a sweep cannot delay a call (the 7.13 finding). Without a timer (`AGENT_BUS_TIMER=0`), or after the timer thread ended, each call sweeps as before. The sweep at start keeps the crash recovery of Rule 3 | `test_p0_no_sweep_in_call_while_timer_runs`, `test_p0_timer_sweeps_at_start`; 3 rows |
+| 2 | `agent-bus-mcp` reads `--agent` in `main()` with `argparse` (`claude`, `codex` or `agy`; none gives `unknown`). Importing `mcp_server` no longer reads `sys.argv`; a trailing `--agent` raised `IndexError` at import | `test_p0_agent_read_in_main_not_at_import`, `test_p0_main_passes_agent`; 3 rows |
+| 3 | `config.json` settings: each time and count must be a finite number above 0 (NaN, inf, 0, negative and wrong types are refused at start), an `int` setting refuses 2.5 and `true`. Found on the way: `load()` took the type from the default value, and `message_ttl: float = 3600` has an `int` default, so `0.5` became `0`. Now it uses the declared field type | `test_p0_bad_settings_are_refused` (10 cases), `test_p0_good_settings_still_load`; 3 rows |
+| 4 | `ops.create_task`: the insert and the start (the reserved wake and its queued message, or the stuck mark) are one transaction. The delivery attempt runs after the commit | `test_p0_create_task_failure_leaves_no_task`, `test_p0_create_task_delivers_after_the_commit`; 2 rows |
+
+Results on macOS after step 4: 242 passed, 3 skipped (Linux only). Fault rows: 144 of 148 caught; the 4 misses are the Linux-only rows. After steps 1–3: 136 of 140, 139 of 143, 142 of 146, with the same 4 misses.
+
 ## 8. Later: team init command
 
 Status: requested 2026-12-07, do after POC 2. Not part of POC 0–2.
@@ -876,7 +889,7 @@ Each phase ends with all unit tests and fault rows passing on macOS, Linux and W
 
 **Phase 0: refactors in the local code (no schema change).** Useful before a public release even with no cross-device work.
 
-Status 2026-12-11: the first three items are done (7.14), and `tmp_name()` in `agy_capture` from the small items. The others are open.
+Status 2026-12-11: the first three items are done (7.14). From the small items: `tmp_name()` in `agy_capture` (7.14); the in-call sweep, `--agent` in `main()`, the `Settings` checks and the one-transaction `create_task` (7.15). Open: the service layer, `device_id`, `bus doctor`, and closing the `Bus` in `cli.run` and `hooks.run`.
 
 - `agent_bus/address.py`: `parse_address`, `format_address`, `routable`, `header`, `split_address`. It still refuses a device part.
 - `agent_bus/adapters/{claude,codex,agy}.py` with one interface (`discover`, `state`, `send`, `identity`, `setup`; 1.1 rule 3), and `agent_bus/delivery.py` (queue, attempt, pointer text). `deliver.py` goes away. `check_platform` and `utf8_stdio` move to `oslayer`.

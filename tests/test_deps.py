@@ -152,6 +152,36 @@ def test_settings_from_config_json(tmp_path):
         Bus(root=root)
 
 
+@pytest.mark.parametrize("text, why", [
+    ('{"settings": {"lease": 0}}', "lease must be a finite number above 0"),
+    ('{"settings": {"lease": -60}}', "lease must be a finite number above 0"),
+    ('{"settings": {"message_ttl": NaN}}', "message_ttl must be a finite number above 0"),
+    ('{"settings": {"keep_acked": "inf"}}', "keep_acked must be a finite number above 0"),
+    ('{"settings": {"sweep_every": Infinity}}', "sweep_every must be a finite number above 0"),
+    ('{"settings": {"max_attempts": 0}}', "max_attempts must be a finite number above 0"),
+    ('{"settings": {"max_attempts": 2.5}}', "'max_attempts' must be a int, not 2.5"),
+    ('{"settings": {"max_attempts": true}}', "'max_attempts' must be a int, not True"),
+    ('{"settings": {"lease": "soon"}}', "'lease' must be a float, not 'soon'"),
+    ('{"settings": {"lease": [60]}}', "'lease' must be a float, not \\[60\\]"),
+])
+def test_p0_bad_settings_are_refused(tmp_path, text, why):
+    """Phase 0 (DESIGN.md 9.8): NaN, inf, 0, negative or wrong-type values in config.json are refused at start."""
+    root = tmp_path / "b"
+    root.mkdir()
+    (root / "config.json").write_text(text)
+    with pytest.raises(ValueError, match=why):
+        Bus(root=root)
+
+
+def test_p0_good_settings_still_load(tmp_path):
+    root = tmp_path / "b"
+    root.mkdir()
+    (root / "config.json").write_text('{"settings": {"max_attempts": 3.0, "lease": "90", "message_ttl": 0.5}}')
+    b = Bus(root=root)
+    assert (b.settings.max_attempts, b.settings.lease, b.settings.message_ttl) == (3, 90.0, 0.5)
+    b.close()
+
+
 def test_old_database_gets_new_columns(tmp_path, clock):
     root = tmp_path / "b"
     root.mkdir()

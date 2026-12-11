@@ -6,6 +6,7 @@ Standard library only. Newline-delimited JSON-RPC 2.0 on stdin/stdout.
 Identity (G10): detected from the parent processes (Claude, agy). When it cannot be detected (Codex),
 a tool call may pass `me`; it is used only then, and the log marks it as self-declared.
 """
+import argparse
 import json
 import os
 import sqlite3
@@ -19,8 +20,6 @@ from .delivery import detect_identity, send
 from .oslayer import check_platform
 from .store import Bus, BusError
 from .sweep import maybe_sweep
-
-AGENT = sys.argv[sys.argv.index("--agent") + 1] if "--agent" in sys.argv else "unknown"
 
 ME = {"me": {"type": "string", "description": "Your own address. Only used when the server cannot detect it "
                                              "(Codex). Example: codex:<your thread id>."}}
@@ -67,11 +66,12 @@ class Args(dict):
         raise MissingArgument(key)
 
 class Server:
-    def __init__(self, bus: Bus | None = None, agent: str = AGENT, deliver=None, timer: bool = False):
+    def __init__(self, bus: Bus | None = None, agent: str = "unknown", deliver=None, timer: bool = False):
         self.bus = bus or Bus()
         self.agent = agent
         self.deliver = deliver
         self.timer = timer
+        self.timer_thread: threading.Thread | None = None
         self.stop = threading.Event()
         # Claude: keep the session PID, and read its name again on each call (me): a /rename after the
         # server started must not leave the session on its old address (live test on Windows, DESIGN.md 10).
@@ -79,26 +79,31 @@ class Server:
         self.detected = detect_identity(agent, self.bus)
 
     def start_timer(self) -> threading.Thread:
-        """Option A (DESIGN.md 7.5): sweep every sweep_every while this session is open.
+        """Option A (DESIGN.md 7.5): sweep at start, then every sweep_every while this session is open.
 
         Its own Bus (own SQLite connection: connections are not shared between threads). maybe_sweep
-        claims each window atomically, so many open sessions still sweep only once a window.
+        claims each window atomically, so many open sessions still sweep only once a window. The first
+        sweep at start is the crash recovery that the first call did before (Rule 3): while this thread
+        runs, tool calls do not sweep (call), so a slow delivery in a sweep never delays a call.
         """
         root, settings, now = self.bus.root, self.bus.settings, self.bus.now
 
         def loop():
             bus = Bus(root=root, settings=settings, now=now)
             try:
-                while not self.stop.wait(settings.sweep_every):
+                while True:
                     try:
                         maybe_sweep(bus, deliver=self.deliver)
                     except Exception as e:  # never stop the timer
                         bus.log("timer_error", agent=self.agent, error=str(e)[:300])
+                    if self.stop.wait(settings.sweep_every):
+                        break
             finally:
                 bus.close()
 
         t = threading.Thread(target=loop, name="agent-bus-sweep", daemon=True)
         t.start()
+        self.timer_thread = t
         return t
 
     def me(self, args) -> str:
@@ -126,7 +131,8 @@ class Server:
 
     def call(self, name, args) -> object:
         b, me, d = self.bus, self.me(args), self.deliver
-        maybe_sweep(b, deliver=d)
+        if self.timer_thread is None or not self.timer_thread.is_alive():  # no timer (AGENT_BUS_TIMER=0, tests)
+            maybe_sweep(b, deliver=d)
         if name == "bus_whoami":
             return {"address": me, "detected": bool(self.detected), "agent": self.agent, "bus_dir": str(b.root)}
         if name == "bus_send":
@@ -200,9 +206,19 @@ class Server:
         self.stop.set()  # stdin closed: the session ended
 
 
-def main():
+def parse_args(argv=None) -> argparse.Namespace:
+    """The command line of agent-bus-mcp. Read in main(), not at import, so importing this module never
+    depends on sys.argv. A missing --agent gives "unknown" (no identity detection); a wrong one exits."""
+    p = argparse.ArgumentParser(prog="agent-bus-mcp", description="agent-bus MCP server (stdio)")
+    p.add_argument("--agent", choices=("claude", "codex", "agy"), default="unknown",
+                   help="the CLI that runs this server; used to detect the session's address")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
     check_platform()
-    Server(timer=os.environ.get("AGENT_BUS_TIMER", "1") != "0").serve()
+    a = parse_args(argv)
+    Server(agent=a.agent, timer=os.environ.get("AGENT_BUS_TIMER", "1") != "0").serve()
 
 
 if __name__ == "__main__":

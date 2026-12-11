@@ -4,13 +4,14 @@ One SQLite file in WAL mode is the only store (Rule 1). Every record has a final
 time (Rule 2). Only the sweep deletes (Rule 3). Times are Unix seconds (float).
 """
 import json
+import math
 import os
 import sqlite3
 import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from . import oslayer
@@ -62,17 +63,33 @@ class Settings:
         """Defaults, changed by <bus dir>/config.json: {"settings": {"lease": 60, ...}}. Unknown keys are refused."""
         f = Path(root) / "config.json"
         s = cls()
+        # The declared type, not type(default): `message_ttl: float = 3600` has an int default, and int(0.5) is 0.
+        types = {x.name: x.type for x in fields(cls)}
         if f.exists():
             data = json.loads(f.read_text(encoding="utf-8")).get("settings", {})
             for k, v in data.items():
-                if not hasattr(s, k) or k.startswith("_"):
+                if k not in types:
                     raise ValueError(f"{f}: unknown setting {k!r}")
-                setattr(s, k, type(getattr(s, k))(v))
+                want = types[k]
+                # bool is an int in Python, and int(2.5) is 2: refuse both, do not round.
+                if isinstance(v, bool) or (want is int and isinstance(v, float) and not v.is_integer()):
+                    raise ValueError(f"{f}: setting {k!r} must be a {want.__name__}, not {v!r}")
+                try:
+                    setattr(s, k, want(v))
+                except (TypeError, ValueError):
+                    raise ValueError(f"{f}: setting {k!r} must be a {want.__name__}, not {v!r}") from None
         s.check()
         return s
 
     def check(self):
-        """A retry or a new sweep must never start while one delivery can still be running."""
+        """Every time and count is a finite number above 0: NaN, inf, 0 or a negative value would make records
+        end at once or never, and the sweep run never or all the time. A retry or a new sweep must never
+        start while one delivery can still be running."""
+        for k, v in vars(self).items():
+            if k == "argv_text":
+                continue
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+                raise ValueError(f"setting {k} must be a finite number above 0, not {v!r}")
         if self.argv_text not in ("pointer", "full"):
             raise ValueError(f"setting argv_text must be 'pointer' or 'full', not {self.argv_text!r}")
         for k in ("retry_after", "lock_ttl"):

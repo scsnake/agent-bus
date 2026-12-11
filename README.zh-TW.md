@@ -210,7 +210,7 @@ bus gc                          # 沒有對應任務的報告資料夾（試跑�
 
 ## 設定
 
-變更寫在 `~/.agent-bus/config.json`。不認得的鍵會被拒絕。時間單位是秒。
+變更寫在 `~/.agent-bus/config.json`。不認得的鍵會被拒絕。時間單位是秒。每個時間與次數都必須是大於 0 的數字；值不對時，匯流排不會啟動。
 
 ```json
 {"settings": {"lease": 1800, "keep_final_tasks": 2592000}}

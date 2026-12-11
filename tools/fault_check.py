@@ -1,4 +1,5 @@
-"""Fault check for the review fixes (DESIGN.md 7.6, 7.7, 7.8, 7.13), the platform fixes (7.9) and the Windows layer (10).
+"""Fault check for the review fixes (DESIGN.md 7.6, 7.7, 7.8, 7.13), the platform fixes (7.9), the Windows layer (10)
+and phase 0 (7.14, 7.15).
 
 Sections 7.6–7.9. For each fix: put the old behavior back in the source, run the tests for that fix, then restore the file.
 Each row must report CAUGHT (its tests fail with the fault). Run from anywhere: uv run python tools/fault_check.py
@@ -76,7 +77,7 @@ F = [
  ("l2 comm not skipped", "agent_bus/oslayer/posix.py", "stat[stat.rindex(\")\") + 2:]", "stat[stat.index(\")\") + 2:]", "test_l2_proc_start"),
  # Windows (DESIGN.md 10): the tests run agent_bus/oslayer/windows.py with a fake kernel32.
  ("w2 cli no guard", "agent_bus/cli.py", "    check_platform()\n    sys.exit(run())", "    sys.exit(run())", "test_platform_check_exits"),
- ("w2 mcp no guard", "agent_bus/mcp_server.py", "    check_platform()\n    Server(", "    Server(", "test_platform_check_exits"),
+ ("w2 mcp no guard", "agent_bus/mcp_server.py", "    check_platform()\n    a = parse_args(argv)", "    a = parse_args(argv)", "test_platform_check_exits"),
  ("w2 check never exits", "agent_bus/oslayer/__init__.py", "    if why:\n        raise SystemExit(why)", "    if False:\n        raise SystemExit(why)", "test_platform_check_exits"),
  ("w2 stdio not utf-8", "agent_bus/oslayer/__init__.py", "        raise SystemExit(why)\n    utf8_stdio()", "        raise SystemExit(why)", "test_platform_check_sets"),
  ("w3 ended process alive", "agent_bus/oslayer/windows.py", "return k.WaitForSingleObject(h, 0) == WAIT_TIMEOUT", "return True", "test_win_pid_alive"),
@@ -155,6 +156,17 @@ F = [
  ("r6 agy START unchecked", "agent_bus/adapters/agy.py", "if vals.get(\"PID\") in pids and token_alive(vals):", "if vals.get(\"PID\") in pids:", "test_r6_"),
  ("h9 stop blocks every task", "agent_bus/hooks.py", "    tasks = question_tasks(bus.owned_tasks(address, (\"claimed\", \"running\")), text)", "    tasks = bus.owned_tasks(address, (\"claimed\", \"running\"))", "test_h9_"),
  ("h9 named ids ignored", "agent_bus/hooks.py", "    return named or [max(", "    return [max(", "test_h9_stop_blocks_only_the_named"),
+ ("p0 call sweeps with timer", "agent_bus/mcp_server.py", "        if self.timer_thread is None or not self.timer_thread.is_alive():", "        if True:", "test_p0_no_sweep_in_call"),
+ ("p0 no call sweep without timer", "agent_bus/mcp_server.py", "        if self.timer_thread is None or not self.timer_thread.is_alive():", "        if False:", "test_p0_no_sweep_in_call"),
+ ("p0 timer waits first", "agent_bus/mcp_server.py", "                while True:\n                    try:", "                while not self.stop.wait(settings.sweep_every):\n                    try:", "test_p0_timer_sweeps_at_start"),
+ ("p0 agent parsed at import", "agent_bus/mcp_server.py", "class MissingArgument(KeyError):", "AGENT = sys.argv[sys.argv.index(\"--agent\") + 1] if \"--agent\" in sys.argv else \"unknown\"\n\n\nclass MissingArgument(KeyError):", "test_p0_agent_read_in_main"),
+ ("p0 main drops agent", "agent_bus/mcp_server.py", "    Server(agent=a.agent, timer=", "    Server(timer=", "test_p0_main_passes_agent"),
+ ("p0 any agent name", "agent_bus/mcp_server.py", "choices=(\"claude\", \"codex\", \"agy\"), default=", "default=", "test_p0_agent_read_in_main"),
+ ("p0 settings not checked", "agent_bus/store.py", "            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:", "            if False:", "test_p0_bad_settings"),
+ ("p0 type from default", "agent_bus/store.py", "                want = types[k]", "                want = type(getattr(s, k))", "test_p0_good_settings"),
+ ("p0 float rounded to int", "agent_bus/store.py", "isinstance(v, bool) or (want is int and isinstance(v, float) and not v.is_integer())", "isinstance(v, bool)", "test_p0_bad_settings"),
+ ("p0 create_task two transactions", "agent_bus/ops.py", "    with bus.tx():  # the insert and the start commit together", f"    with {NULL}:  # the insert and the start commit together", "test_p0_create_task_failure"),
+ ("p0 wake sent inside the tx", "agent_bus/ops.py", "            ev = _start(bus, t)\n", "            ev = _start(bus, t)\n            attempt(bus, ev[2], deliver) if ev and ev[2] else None\n", "test_p0_create_task_delivers_after"),
  ("old: claim always wins", "agent_bus/sweep.py", "    return cur.rowcount == 1\n\n\ndef run_sweep", "    return True\n\n\ndef run_sweep", "test_claim"),
 ]
 import os
