@@ -242,11 +242,14 @@ def private_dir(path, top: bool = False) -> None:
     mark.write_text("icacls /inheritance:r, this user and SYSTEM only\n", encoding="utf-8")
 
 
-def private_problem(path, top: bool = False) -> str | None:
-    """bus doctor: the top folder needs the mark of a done private_dir; what is in it inherits that ACL."""
-    if top and not (Path(path) / ACL_MARK).exists():
-        return f"no {ACL_MARK} mark: the private ACL was not set (the next bus start sets it)"
-    return None
+def private_state(path, top: bool = False) -> tuple[bool | None, str]:
+    """bus doctor: only the mark of a done private_dir on the top folder is checked, not the ACL itself.
+    What is in the folder inherits its ACL and is not checked."""
+    if not top:
+        return None, "not checked: inherits the ACL of the bus folder"
+    if not (Path(path) / ACL_MARK).exists():
+        return False, f"no {ACL_MARK} mark: the private ACL was not set (the next bus start sets it)"
+    return True, f"{ACL_MARK} mark found: the private ACL was set (the ACL itself is not read)"
 
 
 def write_private(path, text: str) -> None:

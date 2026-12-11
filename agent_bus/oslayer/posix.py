@@ -75,10 +75,12 @@ def private_dir(path, top: bool = False) -> None:
     os.chmod(path, 0o700)  # each time: a default ACL on a parent folder replaces the umask
 
 
-def private_problem(path, top: bool = False) -> str | None:
-    """Group or others can read, write or enter it (bus doctor)."""
+def private_state(path, top: bool = False) -> tuple[bool | None, str]:
+    """bus doctor: no group or other bits on the mode."""
     mode = os.stat(path).st_mode & 0o777
-    return f"mode {mode:o}: group or others have access (want 700, 600 for a file)" if mode & 0o077 else None
+    if mode & 0o077:
+        return False, f"mode {mode:o}: group or others have access (want 700, 600 for a file)"
+    return True, f"only this user (mode {mode:o})"
 
 
 def write_private(path, text: str) -> None:

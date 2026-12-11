@@ -178,10 +178,38 @@ def test_doc_open_folder_fails(doc_env):
 
 
 def test_doc_windows_acl_mark(tmp_path):
-    assert "mark" in os_win.private_problem(tmp_path, top=True)
-    assert os_win.private_problem(tmp_path / "x", top=False) is None  # files and subfolders inherit
+    ok, how = os_win.private_state(tmp_path, top=True)
+    assert ok is False and "mark" in how
     (tmp_path / os_win.ACL_MARK).write_text("x", encoding="utf-8")
-    assert os_win.private_problem(tmp_path, top=True) is None
+    ok, how = os_win.private_state(tmp_path, top=True)
+    assert ok is True and "not read" in how and "only this user" not in how
+
+
+def test_doc_windows_inherited_items_are_not_checked(doc_env, monkeypatch):
+    """Windows: only the mark on the top folder is checked, so tasks and bus.db must not say "only this user"."""
+    root, runner = doc_env
+    Bus(root=root).close()
+    (root / os_win.ACL_MARK).write_text("x", encoding="utf-8")
+    monkeypatch.setattr(oslayer, "private_state", os_win.private_state)
+    r = doctor.run(root, runner)
+    c = by_name(r)
+    for name in ("private tasks", "private bus.db"):
+        assert c[name]["ok"] is None and "not checked" in c[name]["detail"]
+        assert "only this user" not in c[name]["detail"]
+    assert c["private bus folder"]["ok"] is True and r["ok"]
+
+
+@pytest.mark.parametrize("platform, code, ok, has, lacks", [
+    ("win32", None, None, "prints the cron or Task Scheduler steps", "--apply"),
+    ("darwin", 1, None, "bus timer install --apply", "prints the"),
+    ("linux", 1, None, "bus timer install --apply", "prints the"),
+    ("linux", 0, True, "loaded", "--apply"),
+])
+def test_doc_timer_hint_fits_the_platform(platform, code, ok, has, lacks):
+    ran = []
+    c = doctor.check_timer(lambda cmd: ran.append(cmd) or (code, ""), platform=platform)
+    assert c["ok"] is ok and has in c["detail"] and lacks not in c["detail"]
+    assert bool(ran) == (code is not None)  # no status command where there is no automatic timer
 
 
 def test_doc_missing_cli_is_information(doc_env, monkeypatch):

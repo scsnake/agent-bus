@@ -53,17 +53,18 @@ def check_folder(root: Path) -> list[dict]:
     out = []
     for p in (root, root / "tasks", root / "bus.db"):
         if p.exists():
-            problem = oslayer.private_problem(p, top=p == root)
-            out.append(check(f"private {p.name if p != root else 'bus folder'}", problem is None,
-                             f"{p}: {problem or 'only this user'}"))
+            ok, how = oslayer.private_state(p, top=p == root)
+            out.append(check(f"private {p.name if p != root else 'bus folder'}", ok, f"{p}: {how}"))
     return out
 
 
-def check_timer(runner) -> dict:
-    p = timer.plan("status")
-    hint = "optional: the MCP servers sweep while sessions are open (bus timer install --apply)"
-    if not p["commands"]:  # no automatic timer on this system
-        return check("os timer", None, f"{p['platform']}: none; {hint}")
+def check_timer(runner, platform: str | None = None) -> dict:
+    p = timer.plan("status", platform=platform)
+    hint = "optional: the MCP servers sweep while sessions are open"
+    if not p["commands"]:  # no automatic timer on this system: `bus timer install` only prints the steps
+        return check("os timer", None, f"{p['platform']}: no automatic timer on this system; {hint} "
+                                       "(bus timer install prints the cron or Task Scheduler steps)")
+    hint += " (bus timer install --apply)"
     try:
         code, output = runner(p["commands"][0])
     except (OSError, subprocess.TimeoutExpired) as e:
