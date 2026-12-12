@@ -584,7 +584,8 @@ def test_m_model_readers(tmp_path, monkeypatch, bus):
     assert codex.model_native(bus, "t-1") == "gpt-6.1-sol medium" and codex.model_native(bus, "t-2") is None
     assert codex.cwd_native(bus, "t-1") == "/w/state5" and codex.cwd_native(bus, "t-2") is None
 
-    monkeypatch.setenv("HOME", str(tmp_path))
+    for var in ("HOME", "USERPROFILE"):  # Path.home() on POSIX and on Windows
+        monkeypatch.setenv(var, str(tmp_path))
     conv = tmp_path / ".gemini" / "antigravity-cli" / "conversations"
     conv.mkdir(parents=True)
     con = sqlite3.connect(conv / "c-1.db")
