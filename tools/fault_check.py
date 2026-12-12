@@ -267,6 +267,7 @@ F = [
  ("t ls no codex folder", "agent_bus/ops.py", "            \"cwd\": node_cwd(bus, node),\n", "", "test_t_codex_folder"),
  ("t adopt no codex folder", "agent_bus/ops.py", "        cwd = adapters.get(kind).cwd_native(bus, native)", "        cwd = None", "test_t_codex_folder"),
  ("t unjoined agy no token", "agent_bus/ops.py", "adapters.agy.NO_TOKEN if st is None and r[\"kind\"] == \"agy\" else _live_word(st)", "_live_word(st)", "test_a_adopt_skips or test_t_agy_no_token"),
+ ("m claude one tail step", "agent_bus/adapters/claude.py", "TAIL_STEPS = (256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024)", "TAIL_STEPS = (256 * 1024,)", "test_m_model_readers"),
  ("m ls without model", "agent_bus/cli.py", "f\"{n.get('model') or '-':<24} {short_path(n['cwd'])}\"", "f\"{short_path(n['cwd'])}\"", "test_m_ls_shows"),
 ]
 import os

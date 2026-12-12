@@ -172,7 +172,9 @@ def identity(bus: Bus | None = None) -> str | None:
 
 # ---------- the model of a session (bus ls; DESIGN.md 11.12) ----------
 
-TAIL_BYTES = 256 * 1024  # the last assistant entry is near the end of the transcript
+# The last assistant entry is near the end of the transcript, but large attachment entries (hook output, pasted
+# files) can come after it: read further back in steps.
+TAIL_STEPS = (256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024)
 
 
 def transcript_of(session_id: str) -> Path | None:
@@ -194,10 +196,18 @@ def model_native(bus: Bus, native_id: str) -> str | None:
         return None
     try:
         with open(f, "rb") as fh:
-            fh.seek(max(0, fh.seek(0, 2) - TAIL_BYTES))
-            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+            size = fh.seek(0, 2)
+            for step in TAIL_STEPS:
+                fh.seek(max(0, size - step))
+                found = _last_model(fh.read().decode("utf-8", errors="replace").splitlines())
+                if found or step >= size:
+                    return found
     except OSError:
         return None
+    return None
+
+
+def _last_model(lines: list[str]) -> str | None:
     for line in reversed(lines):
         if '"assistant"' not in line or '"model"' not in line:
             continue

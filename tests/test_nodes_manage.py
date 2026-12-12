@@ -566,6 +566,10 @@ def test_m_model_readers(tmp_path, monkeypatch, bus):
              {"type": "assistant", "message": {"model": "<synthetic>"}}]
     (cfg / "projects" / "-w-repo" / "sid-1.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
     assert claude.model_native(bus, "sid-1") == "claude-opus-5-5 high"
+    with open(cfg / "projects" / "-w-repo" / "sid-1.jsonl", "a") as fh:  # large entries after the last answer
+        for _ in range(4):
+            fh.write(json.dumps({"type": "attachment", "content": "x" * 100_000}) + "\n")
+    assert claude.model_native(bus, "sid-1") == "claude-opus-5-5 high"
     assert claude.model_native(bus, "sid-none") is None
 
     home = tmp_path / "codex"

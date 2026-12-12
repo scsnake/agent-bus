@@ -1178,7 +1178,7 @@ Tests `test_a_*`, fault rows `a *`. 375 tests pass on macOS (3 skipped); fault c
 
 | CLI | Source | Example |
 |---|---|---|
-| Claude | The last assistant entry of the transcript (`projects/*/<sessionId>.jsonl`, last 256 KB): `message.model` and `effort`; `<synthetic>` entries are skipped | `claude-opus-5-5 high` |
+| Claude | The last assistant entry of the transcript (`projects/*/<sessionId>.jsonl`, read back from the end in steps of 256 KB, 2 MB and 16 MB: large attachment entries can follow the last answer): `message.model` and `effort`; `<synthetic>` entries are skipped | `claude-opus-5-5 high` |
 | Codex | `threads.model` and `threads.reasoning_effort` in the newest `$CODEX_HOME/state_*.sqlite` | `gpt-6.1-sol medium` |
 | agy | Not documented: the conversation database (`conversations/<id>.db`) keeps the model only in protobuf blobs. The newest `executor_metadata` row lists fixed internal tiers and the selected model: the first id with a plain effort suffix. `gen_metadata` is not used: it also holds the conversation text, which can name any model (a first version read it and showed a model named in a prompt). Shown with `~` | `~gemini-4-neon-medium` |
 
