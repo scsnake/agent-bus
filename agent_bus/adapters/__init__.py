@@ -18,7 +18,10 @@ thread id, agy conversation id):
   send_native(bus, native_id, text, sender), liveness_native(bus, native_id)
                               as send and liveness, by the native id
   state_native(bus, native_id) -> str | None
-                              a short state for `bus ls` (Claude: idle, busy, shell), None when unknown or gone
+                              a short state for `bus ls` (Claude: idle, busy, shell; agy: live, no token),
+                              None when unknown or gone
+  model_native(bus, native_id), cwd_native(bus, native_id) -> str | None
+                              the session's model and folder for `bus ls`, read from the CLI's own files
   native_of(bus, target) -> str | None
                               the native id that a native address names (Claude: the name's sessionId)
   shell_identity(bus, pid, env, allow_subagent) -> dict

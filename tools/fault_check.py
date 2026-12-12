@@ -263,6 +263,10 @@ F = [
  ("m codex oldest state db", "agent_bus/adapters/codex.py", "        con = sqlite3.connect(f\"{Path(dbs[-1]).as_uri()}?mode=ro\"", "        con = sqlite3.connect(f\"{Path(dbs[0]).as_uri()}?mode=ro\"", "test_m_model_readers"),
  ("m agy reads conversation text", "agent_bus/adapters/agy.py", "SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1", "SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1", "test_m_model_readers"),
  ("m agy last id not first", "agent_bus/adapters/agy.py", "            m = re.search(AGY_MODEL_RE, b)", "            m = ([*re.finditer(AGY_MODEL_RE, b)] or [None])[-1]", "test_m_model_readers"),
+ ("t agy no token as unknown", "agent_bus/adapters/agy.py", "        return NO_TOKEN\n", "        return None\n", "test_t_agy_no_token"),
+ ("t ls no codex folder", "agent_bus/ops.py", "            \"cwd\": node_cwd(bus, node),\n", "", "test_t_codex_folder"),
+ ("t adopt no codex folder", "agent_bus/ops.py", "        cwd = adapters.get(kind).cwd_native(bus, native)", "        cwd = None", "test_t_codex_folder"),
+ ("t unjoined agy no token", "agent_bus/ops.py", "adapters.agy.NO_TOKEN if st is None and r[\"kind\"] == \"agy\" else _live_word(st)", "_live_word(st)", "test_a_adopt_skips or test_t_agy_no_token"),
  ("m ls without model", "agent_bus/cli.py", "f\"{n.get('model') or '-':<24} {short_path(n['cwd'])}\"", "f\"{short_path(n['cwd'])}\"", "test_m_ls_shows"),
 ]
 import os

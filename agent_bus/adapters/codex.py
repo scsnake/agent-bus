@@ -64,8 +64,8 @@ def identity(bus: Bus | None = None) -> None:
 
 # ---------- the model of a session (bus ls; DESIGN.md 11.12) ----------
 
-def model_native(bus: Bus, native_id: str) -> str | None:
-    """'<model> <reasoning effort>' of the thread, from Codex's own state database (read only), or None."""
+def thread_row(native_id: str) -> dict | None:
+    """The thread's row in Codex's own state database (the newest state_<n>.sqlite; read only), or None."""
     import glob
     import sqlite3
     from pathlib import Path
@@ -75,12 +75,24 @@ def model_native(bus: Bus, native_id: str) -> str | None:
         return None
     try:
         con = sqlite3.connect(f"{Path(dbs[-1]).as_uri()}?mode=ro", uri=True, timeout=1)
+        con.row_factory = sqlite3.Row
         try:
-            row = con.execute("SELECT model, reasoning_effort FROM threads WHERE id = ?", (native_id,)).fetchone()
+            row = con.execute("SELECT * FROM threads WHERE id = ?", (native_id,)).fetchone()
         finally:
             con.close()
     except sqlite3.Error:
         return None
-    if not row or not row[0]:
+    return dict(row) if row else None
+
+
+def model_native(bus: Bus, native_id: str) -> str | None:
+    """'<model> <reasoning effort>' of the thread, or None."""
+    row = thread_row(native_id) or {}
+    if not row.get("model"):
         return None
-    return f"{row[0]} {row[1]}" if row[1] else row[0]
+    return f"{row['model']} {row['reasoning_effort']}" if row.get("reasoning_effort") else row["model"]
+
+
+def cwd_native(bus: Bus, native_id: str) -> str | None:
+    """The thread's working folder (Codex cannot be asked; its state database knows it), or None."""
+    return (thread_row(native_id) or {}).get("cwd") or None

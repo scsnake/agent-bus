@@ -15,7 +15,8 @@ from pathlib import Path
 from . import adapters, servers
 from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, check_node_name, is_node,
                       routable, split_address)
-from .delivery import CUT_MARK, attempt, native_address_of, native_model, node_model, node_state, queue_message, send
+from .delivery import (CUT_MARK, attempt, native_address_of, native_model, node_cwd, node_model, node_state,
+                       queue_message, send)
 from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, MAX_MESSAGE_CHARS, Bus, BusError
 
 NOTIFY_STATES = ("blocked", "done", "failed")
@@ -389,6 +390,7 @@ def _node_view(bus: Bus, node: dict) -> dict:
     a = _addr(node)
     tasks = [t for t in bus.list_tasks(None, a) if t["state"] not in FINAL_TASK_STATES]
     return {**node, "address": a, "state": node_state(bus, node), "model": node_model(bus, node),
+            "cwd": node_cwd(bus, node),
             "open_tasks": [{"id": t["id"], "state": t["state"], "title": t["title"],
                             "as": "worker" if a in (t["owner"], t["assignee"]) else "creator",
                             "updated_at": t["updated_at"]} for t in tasks]}
@@ -672,7 +674,8 @@ def unjoined(bus: Bus) -> list[dict]:
             r[role].append({"id": t["id"], "state": t["state"], "title": t["title"], "creator": t["creator"],
                             "updated_at": t["updated_at"]})
     for r in rows.values():
-        r["state"] = _live_word(delivery.liveness(bus, r["address"]))
+        st = delivery.liveness(bus, r["address"])
+        r["state"] = adapters.agy.NO_TOKEN if st is None and r["kind"] == "agy" else _live_word(st)
         r["model"] = native_model(bus, r["address"]) if r["state"] != "gone" else None
     return sorted(rows.values(), key=lambda r: (not r["gives"], r["address"]))
 
@@ -694,7 +697,7 @@ def adopt_plan(bus: Bus, names: dict | None = None) -> dict:
         if r["state"] == "gone":
             skipped.append({"address": r["address"], "why": "its session is gone"})
             continue
-        if kind == "agy" and r["state"] == "?":
+        if r["state"] == adapters.agy.NO_TOKEN:
             skipped.append({"address": r["address"], "why": "no agy token: run `bus join` in that conversation"})
             continue
         native = adapters.get(kind).native_of(bus, target)
@@ -704,10 +707,7 @@ def adopt_plan(bus: Bus, names: dict | None = None) -> dict:
         if bus.node_by_native(kind, native):
             skipped.append({"address": r["address"], "why": "this session is already a node"})
             continue
-        cwd = None
-        if kind == "claude":
-            e = adapters.claude.entry_by_session(native)
-            cwd = e.get("cwd") if e else None
+        cwd = adapters.get(kind).cwd_native(bus, native)
         base = _slug(target if kind == "claude" else f"{kind}-{target[:8]}") or kind
         name = names.get(r["address"])
         if not name:

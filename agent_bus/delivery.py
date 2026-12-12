@@ -65,6 +65,16 @@ def node_model(bus: Bus, node: dict) -> str | None:
         return None
 
 
+def node_cwd(bus: Bus, node: dict) -> str | None:
+    """The node's folder; when it has none (a Codex node from `bus adopt` before 11.13), its session's."""
+    if node.get("cwd"):
+        return node["cwd"]
+    try:
+        return adapters.get(node["kind"]).cwd_native(bus, node["native_id"])
+    except Exception:  # a display value
+        return None
+
+
 def native_model(bus: Bus, address: str) -> str | None:
     """The same for a native address (a session that did not join)."""
     try:

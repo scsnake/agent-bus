@@ -155,7 +155,7 @@ def unjoined_text(loose: list[dict]) -> list[str]:
         what = "; ".join(x for x in (
             ("gives " + ", ".join(f"task {t['id']} {t['state']}" for t in r["gives"])) if r["gives"] else "",
             ("works on " + ", ".join(f"task {t['id']} {t['state']}" for t in r["works"])) if r["works"] else "") if x)
-        out.append(f"   {r['address']:<24} {r['state']:<5} {r.get('model') or '-':<24} {what}")
+        out.append(f"   {r['address']:<24} {r['state']:<8} {r.get('model') or '-':<24} {what}")
     return out
 
 
@@ -189,7 +189,7 @@ def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = ()) -> str:
         tasks = ", ".join(f"task {t['id']} {t['state']}" for t in n["open_tasks"] if t["as"] == "worker")
         made = sum(t["as"] == "creator" for t in n["open_tasks"])
         extra = "; ".join(x for x in (tasks, f"{made} open tasks created" if made else "") if x)
-        return (f"{prefix}{n['address']:<14} {n['kind']:<6} {n['role']:<12} {n['state'] or 'gone':<6} "
+        return (f"{prefix}{n['address']:<14} {n['kind']:<6} {n['role']:<12} {n['state'] or 'gone':<8} "
                 f"{n.get('model') or '-':<24} {short_path(n['cwd'])}" + (f"  [{n['label']}]" if n["label"] else "")
                 + (f"  {extra}" if extra else ""))
 

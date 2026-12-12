@@ -182,6 +182,11 @@ def transcript_of(session_id: str) -> Path | None:
     return Path(found[0]) if found else None
 
 
+def cwd_native(bus: Bus, native_id: str) -> str | None:
+    e = entry_by_session(native_id)
+    return e.get("cwd") if e else None
+
+
 def model_native(bus: Bus, native_id: str) -> str | None:
     """'<model> <effort>' of the last assistant entry in the session's transcript, or None."""
     f = transcript_of(native_id)

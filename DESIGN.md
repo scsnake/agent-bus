@@ -1188,6 +1188,13 @@ The agy rule read all 9 local agy-review conversations (pinned to Neon Medium) a
 
 Live test 2026-12-12 (agy 1.5.28, print mode, lowest model): a `PostInvocation` hook gets only `ANTIGRAVITY_CONVERSATION_ID` in its environment, not `ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_CSRF_TOKEN`. So a hook cannot save the token, and no hook was added. The hook input (stdin JSON) has `conversationId`, `rootConversationId`, `modelName`, `transcriptPath`, `cwd`, `invocationNum` and more; its parent process is agy. Options not built: a hook that records `modelName` (an exact agy model for `bus ls`), or one that warns when the conversation is a node with no live token.
 
+### 11.13 Codex folder and agy "no token" in `bus ls` (2026-12-12)
+
+- **Codex folder.** Codex cannot be asked for its folder, and `bus adopt` stored none. `threads.cwd` in Codex's state database has it (`codex.cwd_native`, the same row as the model). `bus adopt` now stores the folder for every kind (`cwd_native`: Claude from its registry entry, Codex from the thread, agy none). `bus ls` and `bus show` display it for a node that has none, without writing it.
+- **agy "no token".** An agy node or address with no token file showed `?`, the same as a Codex session whose liveness is unknown. It now shows `no token`: the conversation never saved one, or it was resumed in a new agy process (11.12), and wakes to it fail until it runs `bus join` again. A token whose agy process ended still shows as gone. `bus adopt` skips on this state.
+
+Tests `test_t_*`, fault rows `t *`. 379 tests pass on macOS (3 skipped); fault check 242 of 246 rows caught (the 4 Linux-only rows).
+
 ## 12. Sources
 
 - Claude Code cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging

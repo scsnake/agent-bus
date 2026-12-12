@@ -88,6 +88,9 @@ def send(bus: Bus, target: str, text: str, sender: str) -> str:
     return send_agy(target, text, sender, bus.root)
 
 
+NO_TOKEN = "no token"
+
+
 def liveness(bus: Bus, target: str) -> bool | None:
     f = agy_token_file(bus.root, target)
     try:
@@ -107,7 +110,15 @@ def liveness_native(bus: Bus, native_id: str) -> bool | None:
 
 
 def state_native(bus: Bus, native_id: str) -> str | None:
+    """live; "no token" when the conversation never saved one (or was resumed in a new agy process: run
+    `bus join` there again); None (gone) when the agy process of its token ended."""
+    if not agy_token_file(bus.root, native_id).exists():
+        return NO_TOKEN
     return "live" if liveness(bus, native_id) else None
+
+
+def cwd_native(bus: Bus, native_id: str) -> str | None:
+    return None
 
 
 def native_of(bus: Bus, target: str) -> str:

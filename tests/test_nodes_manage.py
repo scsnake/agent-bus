@@ -573,11 +573,12 @@ def test_m_model_readers(tmp_path, monkeypatch, bus):
     monkeypatch.setenv("CODEX_HOME", str(home))
     for n, model in ((4, "old-model"), (5, "gpt-6.1-sol")):
         con = sqlite3.connect(home / f"state_{n}.sqlite")
-        con.execute("CREATE TABLE threads (id TEXT, model TEXT, reasoning_effort TEXT)")
-        con.execute("INSERT INTO threads VALUES ('t-1', ?, 'medium')", (model,))
+        con.execute("CREATE TABLE threads (id TEXT, model TEXT, reasoning_effort TEXT, cwd TEXT)")
+        con.execute("INSERT INTO threads VALUES ('t-1', ?, 'medium', ?)", (model, f"/w/state{n}"))
         con.commit()
         con.close()
     assert codex.model_native(bus, "t-1") == "gpt-6.1-sol medium" and codex.model_native(bus, "t-2") is None
+    assert codex.cwd_native(bus, "t-1") == "/w/state5" and codex.cwd_native(bus, "t-2") is None
 
     monkeypatch.setenv("HOME", str(tmp_path))
     conv = tmp_path / ".gemini" / "antigravity-cli" / "conversations"
@@ -601,3 +602,33 @@ def test_m_ls_shows_the_model(group, outbox, monkeypatch, capsys):
     assert cli.run(["ls"], bus=group) == 0
     out = capsys.readouterr().out
     assert "claude-opus-5-5 high" in out and ops.show_node(group, "boss")["model"] == "claude-opus-5-5 high"
+
+
+# --- Codex folder and agy "no token" (DESIGN.md 11.13) ---
+
+def test_t_codex_folder_in_ls_and_adopt(bus, outbox, old_group, monkeypatch, capsys):
+    from agent_bus.adapters import codex
+    monkeypatch.setattr(codex, "cwd_native", lambda bus, n: f"/w/{n}")
+    r = ops.adopt(bus, "user:cli")
+    assert {p["address"]: p["cwd"] for p in r["plan"]}["codex:thread-one"] == "/w/thread-one"
+    ops.adopt(bus, "user:cli", apply=True, deliver=outbox)
+    assert bus.node("codex-thread-o")["cwd"] == "/w/thread-one"  # adopt stores it
+    ops.join(bus, ident("codex", "thread-z", cwd=None), "z", lead="none", deliver=outbox)
+    assert bus.node("z")["cwd"] is None and ops.show_node(bus, "z")["cwd"] == "/w/thread-z"  # ls shows it
+    assert cli.run(["ls"], bus=bus) == 0 and "/w/thread-z" in capsys.readouterr().out
+
+
+def test_t_agy_no_token_state(bus, outbox, monkeypatch, capsys):
+    from agent_bus.adapters import agy
+    bus.add_node("docs", "agy", "conv-a", "worker", None)
+    assert delivery.node_state(bus, bus.node("docs")) == "no token"
+    f = agy.agy_token_file(bus.root, "conv-a")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("PID=999999999\n", encoding="utf-8")  # its agy process ended
+    assert delivery.node_state(bus, bus.node("docs")) is None
+    monkeypatch.setattr(agy, "token_alive", lambda vals: True)
+    assert delivery.node_state(bus, bus.node("docs")) == "live"
+    f.unlink()
+    assert cli.run(["ls"], bus=bus) == 0 and "no token" in capsys.readouterr().out
+    ops.create_task(bus, "user:cli", "agy:conv-b", "t", deliver=outbox)
+    assert {r["address"]: r["state"] for r in ops.unjoined(bus)}["agy:conv-b"] == "no token"
