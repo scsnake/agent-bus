@@ -261,6 +261,8 @@ F = [
  ("m claude synthetic model", "agent_bus/adapters/claude.py", "and not m.startswith(\"<\"):", ":", "test_m_model_readers"),
  ("m claude no effort", "agent_bus/adapters/claude.py", "            return f\"{m} {effort}\" if isinstance(effort, str) and effort else m", "            return m", "test_m_model_readers"),
  ("m codex oldest state db", "agent_bus/adapters/codex.py", "        con = sqlite3.connect(f\"{Path(dbs[-1]).as_uri()}?mode=ro\"", "        con = sqlite3.connect(f\"{Path(dbs[0]).as_uri()}?mode=ro\"", "test_m_model_readers"),
+ ("m agy reads conversation text", "agent_bus/adapters/agy.py", "SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1", "SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1", "test_m_model_readers"),
+ ("m agy last id not first", "agent_bus/adapters/agy.py", "            m = re.search(AGY_MODEL_RE, b)", "            m = ([*re.finditer(AGY_MODEL_RE, b)] or [None])[-1]", "test_m_model_readers"),
  ("m ls without model", "agent_bus/cli.py", "f\"{n.get('model') or '-':<24} {short_path(n['cwd'])}\"", "f\"{short_path(n['cwd'])}\"", "test_m_ls_shows"),
 ]
 import os

@@ -147,8 +147,9 @@ def identity(bus: Bus | None = None) -> str | None:
 
 # ---------- the model of a session (bus ls; DESIGN.md 11.12) ----------
 
-# The conversation database keeps the model only inside protobuf blobs, next to a fixed list of internal
-# tiers. The selected model is the id with a plain effort suffix (gemini-4-neon-low). Not documented:
+# The conversation database keeps the model only inside protobuf blobs. executor_metadata lists a fixed set of
+# internal tiers and the selected model: the first id with a plain effort suffix (gemini-4-neon-low).
+# gen_metadata is not used: it also holds the conversation text, which can name any model. Not documented:
 # best effort, shown with a "~".
 AGY_MODEL_RE = rb"gemini-[0-9.]+-[a-z]+-(?:low|medium|high|xhigh)\b"
 
@@ -162,12 +163,11 @@ def model_native(bus: Bus, native_id: str) -> str | None:
     try:
         con = sqlite3.connect(f"{f.as_uri()}?mode=ro", uri=True, timeout=1)
         try:
-            for table in ("gen_metadata", "executor_metadata"):
-                for (blob,) in con.execute(f"SELECT data FROM {table} ORDER BY idx DESC LIMIT 3"):
-                    b = blob if isinstance(blob, bytes) else str(blob).encode()
-                    ids = re.findall(AGY_MODEL_RE, b)  # the tiers (-tiered-high) do not match
-                    if ids:
-                        return "~" + ids[-1].decode()
+            row = con.execute("SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1").fetchone()
+            b = row[0] if row and isinstance(row[0], bytes) else b""
+            m = re.search(AGY_MODEL_RE, b)  # the tiers (-tiered-high) do not match
+            if m:
+                return "~" + m.group().decode()
         finally:
             con.close()
     except sqlite3.Error:

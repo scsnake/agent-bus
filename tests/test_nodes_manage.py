@@ -585,8 +585,10 @@ def test_m_model_readers(tmp_path, monkeypatch, bus):
     con = sqlite3.connect(conv / "c-1.db")
     con.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB, size INTEGER)")
     con.execute("CREATE TABLE executor_metadata (idx INTEGER, data BLOB)")
-    con.execute("INSERT INTO gen_metadata VALUES (0, ?, 0)",
-                (b"\x0agemini-4-hydrogen-tiered-high\x12gemini-4-neon-low\x1a/tmp/claude-501",))
+    con.execute("INSERT INTO gen_metadata VALUES (0, ?, 0)",  # conversation text: it names other models
+                (b"review with gemini-4-argon-high and gpt-6.1-sol",))
+    con.execute("INSERT INTO executor_metadata VALUES (0, ?)", (b"\x0agemini-3.5-flash-lite\x12gemini-4-hydrogen-tiered-high"
+                                                                b"\x1agemini-4-neon-low\x22gemini-4-carbon-high",))
     con.commit()
     con.close()
     assert agy.model_native(bus, "c-1") == "~gemini-4-neon-low" and agy.model_native(bus, "c-2") is None

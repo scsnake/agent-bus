@@ -1180,9 +1180,9 @@ Tests `test_a_*`, fault rows `a *`. 375 tests pass on macOS (3 skipped); fault c
 |---|---|---|
 | Claude | The last assistant entry of the transcript (`projects/*/<sessionId>.jsonl`, last 256 KB): `message.model` and `effort`; `<synthetic>` entries are skipped | `claude-opus-5-5 high` |
 | Codex | `threads.model` and `threads.reasoning_effort` in the newest `$CODEX_HOME/state_*.sqlite` | `gpt-6.1-sol medium` |
-| agy | Not documented: the conversation database (`conversations/<id>.db`) keeps the model only in protobuf blobs, next to a fixed list of internal tiers. The selected model is the id with a plain effort suffix. Shown with `~` | `~gemini-4-neon-medium` |
+| agy | Not documented: the conversation database (`conversations/<id>.db`) keeps the model only in protobuf blobs. The newest `executor_metadata` row lists fixed internal tiers and the selected model: the first id with a plain effort suffix. `gen_metadata` is not used: it also holds the conversation text, which can name any model (a first version read it and showed a model named in a prompt). Shown with `~` | `~gemini-4-neon-medium` |
 
-The agy rule read all 9 local agy-review conversations (pinned to Neon Medium) as `~gemini-4-neon-medium`. Tests `test_m_*`, fault rows `m *`; 377 tests, fault check 236 of 240 (the 4 Linux-only rows).
+The agy rule read all 9 local agy-review conversations (pinned to Neon Medium) as `~gemini-4-neon-medium`. Tests `test_m_*`, fault rows `m *`; 377 tests. The two `m agy` rows of the executor fix were checked by hand.
 
 **agy token after a resume.** The sweep deletes an agy token only when its agy process ended (Rule 2), which is correct: the token belongs to one agy process. A conversation that is resumed in a new agy process therefore has no token until it runs `bus join`, `bus lead` or `bus agy-capture` again; until then every wake to it fails ("no token"). Seen on the first host: an agy orchestrator resumed on 12-09 had 154 failed wakes in 3 days (it still read its reports by polling).
 
