@@ -498,9 +498,9 @@ def test_a_adopt_refusals(bus, outbox, old_group, monkeypatch):
     from agent_bus import servers
     with pytest.raises(BusError, match="only the user"):
         ops.adopt(bus, "codex:thread-one", apply=True)
-    monkeypatch.setattr(servers, "old_servers", lambda now=None: [{"session": "Claude session phd (pid 7)"}])
+    monkeypatch.setattr(servers, "old_servers", lambda now=None: [{"session": "Claude session api tests (pid 7)"}])
     assert ops.adopt(bus, "user:cli")["old_servers"]  # the dry run shows them
-    with pytest.raises(BusError, match=r"old code .*Claude session phd \(pid 7\).*Reconnect"):
+    with pytest.raises(BusError, match=r"old code .*Claude session api tests \(pid 7\).*Reconnect"):
         ops.adopt(bus, "user:cli", apply=True, deliver=outbox)
     assert bus.nodes() == []
     monkeypatch.setattr(servers, "old_servers", lambda now=None: None)

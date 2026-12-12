@@ -58,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
                                      "tasks (creators lead, assignees work). Dry run unless --apply")
     s.add_argument("--apply", action="store_true")
     s.add_argument("--name", action="append", default=[], metavar="ADDRESS=NAME",
-                   help="the bus name for one session, for example --name 'claude:phd opus 2=opus2'")
+                   help="the bus name for one session, for example --name 'claude:api tests=api'")
     s.add_argument("--force", action="store_true", help="adopt even while old MCP servers run")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("show", help="one node: binding, state, open tasks, unread messages, last delivery error")
