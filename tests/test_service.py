@@ -131,6 +131,8 @@ def doc_env(tmp_path, monkeypatch):
     for var in ("HOME", "USERPROFILE"):  # the CLIs' config files: none (never the real ones)
         monkeypatch.setenv(var, str(tmp_path / "home"))
     monkeypatch.delenv("CODEX_HOME", raising=False)
+    from agent_bus import servers
+    monkeypatch.setattr(servers, "mcp_servers", lambda now=None: [])  # never the real processes
     monkeypatch.setattr(oslayer, "which", lambda name: str(tmp_path / name))
     runner = FakeRunner()
     monkeypatch.setattr(doctor, "run_cmd", runner)

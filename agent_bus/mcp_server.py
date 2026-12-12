@@ -54,7 +54,8 @@ TOOLS = [
     tool("task_cancel", "Cancel a task that you created. Its worker is told to stop.",
          {**TASK_ID, "note": {"type": "string"}}, ("task_id",)),
     # Nodes (DESIGN.md 11). The same as the `bus` commands; use these when the shell cannot run `bus`.
-    tool("bus_list", "List the sessions that joined the bus (@name), as groups: role, lead, state now, open tasks."),
+    tool("bus_list", "List the sessions that joined the bus (@name), as groups: role, lead, state now, open tasks. "
+                     "not_joined: old addresses that still have open tasks."),
     tool("bus_join", "This session joins the bus as @name. role: worker (default) or orchestrator. lead: the "
                      "orchestrator's name, or none; no lead: the only live orchestrator. Codex: pass "
                      "me=\"codex:<your thread id>\" (the CODEX_THREAD_ID variable in your shell).",
@@ -208,8 +209,9 @@ class Server:
         if name == "task_cancel":
             return ops.cancel_task(b, me, args["task_id"], args.get("note", ""), deliver=d)
         if name == "bus_list":
-            return [{k: n[k] for k in ("address", "kind", "role", "lead", "label", "state", "cwd", "open_tasks")}
-                    for n in ops.list_nodes(b)]
+            return {"nodes": [{k: n[k] for k in ("address", "kind", "role", "lead", "label", "state", "cwd",
+                                                 "open_tasks")} for n in ops.list_nodes(b)],
+                    "not_joined": ops.unjoined(b)}
         if name == "bus_join":
             ident = self.ident(me)
             try:

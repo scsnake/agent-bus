@@ -12,7 +12,9 @@ queued tasks whose start was never handled.
 import re
 from pathlib import Path
 
-from .address import NODE_PREFIX, RESERVED_NODE_NAMES, check_address, check_node_name, is_node, routable
+from . import adapters, servers
+from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, check_node_name, is_node,
+                      routable, split_address)
 from .delivery import CUT_MARK, attempt, native_address_of, node_state, queue_message, send
 from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, MAX_MESSAGE_CHARS, Bus, BusError
 
@@ -645,3 +647,126 @@ def prune(bus: Bus, actor: str, apply: bool = False, deliver=None) -> dict:
     gone = gone_nodes(bus)
     removed = [remove(bus, actor, n["name"], deliver=deliver)["removed"] for n in gone] if apply else []
     return {"apply": apply, "gone": [_addr(n) for n in gone], "removed": removed}
+
+
+# ---------- sessions that did not join, and `bus adopt` (DESIGN.md 11.11) ----------
+
+def _live_word(state: bool | None) -> str:
+    return {True: "live", False: "gone", None: "?"}[state]
+
+
+def unjoined(bus: Bus) -> list[dict]:
+    """Native addresses (claude:, codex:, agy:) that open tasks name and that are not nodes: the sessions of
+    the old address system. Each with its state now, the open tasks it gave and those it works on."""
+    from . import delivery
+    rows = {}
+    for t in bus.list_tasks():
+        if t["state"] in FINAL_TASK_STATES:
+            continue
+        for role, addr in (("gives", t["creator"]), ("works", t["owner"] or t["assignee"])):
+            if not addr or is_node(addr) or addr.startswith("user:") or not routable(addr):
+                continue
+            if canonical(bus, addr) != addr:  # a node now, under its native address
+                continue
+            r = rows.setdefault(addr, {"address": addr, "kind": split_address(addr)[0], "gives": [], "works": []})
+            r[role].append({"id": t["id"], "state": t["state"], "title": t["title"], "creator": t["creator"],
+                            "updated_at": t["updated_at"]})
+    for r in rows.values():
+        r["state"] = _live_word(delivery.liveness(bus, r["address"]))
+    return sorted(rows.values(), key=lambda r: (not r["gives"], r["address"]))
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9_-]+", "-", text.lower()).strip("-_")[:28].rstrip("-_")
+
+
+def adopt_plan(bus: Bus, names: dict | None = None) -> dict:
+    """What `bus adopt` would do. A session that gave open tasks to other sessions becomes an orchestrator.
+    A session that only works on tasks becomes a worker of the creator of its newest open task (no lead when
+    that creator is the user or cannot be adopted). names: {native address: bus name}."""
+    names = {k: _bare(v) for k, v in (names or {}).items()}
+    for v in names.values():
+        check_node_name(v)
+    plan, skipped, used = [], [], {n["name"] for n in bus.nodes()}
+    for r in unjoined(bus):
+        kind, target = split_address(r["address"])
+        if r["state"] == "gone":
+            skipped.append({"address": r["address"], "why": "its session is gone"})
+            continue
+        if kind == "agy" and r["state"] == "?":
+            skipped.append({"address": r["address"], "why": "no agy token: run `bus join` in that conversation"})
+            continue
+        native = adapters.get(kind).native_of(bus, target)
+        if not native:
+            skipped.append({"address": r["address"], "why": f"no live {kind} session with this name"})
+            continue
+        if bus.node_by_native(kind, native):
+            skipped.append({"address": r["address"], "why": "this session is already a node"})
+            continue
+        cwd = None
+        if kind == "claude":
+            e = adapters.claude.entry_by_session(native)
+            cwd = e.get("cwd") if e else None
+        base = _slug(target if kind == "claude" else f"{kind}-{target[:8]}") or kind
+        name = names.get(r["address"])
+        if not name:
+            name = next(n for n in (base if i == 1 else f"{base}-{i}" for i in range(1, 1000))
+                        if n not in used and n not in RESERVED_NODE_NAMES and NODE_RE.fullmatch(n))
+        if name in used:
+            raise BusError(f"bus name @{name} is taken: give another with --name {r['address']}=NAME")
+        used.add(name)
+        plan.append({"address": r["address"], "name": name, "kind": kind, "native_id": native, "cwd": cwd,
+                     "role": "orchestrator" if r["gives"] else "worker", "lead": None, "row": r})
+    by_addr = {p["address"]: p for p in plan}
+    for p in plan:
+        if p["role"] == "worker" and p["row"]["works"]:
+            creator = max(p["row"]["works"], key=lambda t: t["updated_at"])["creator"]
+            lead = by_addr.get(creator)
+            if lead:
+                p["lead"] = lead["name"]
+            elif is_node(creator) and bus.node(creator[1:]) and bus.node(creator[1:])["role"] == "orchestrator":
+                p["lead"] = creator[1:]
+        p["tasks"] = [t["id"] for t in p["row"]["gives"] + p["row"]["works"]]
+        del p["row"]
+    return {"plan": sorted(plan, key=lambda p: p["role"] != "orchestrator"), "skipped": skipped}
+
+
+def adopt(bus: Bus, actor: str, apply: bool = False, names: dict | None = None, force: bool = False,
+          deliver=None) -> dict:
+    """Make nodes of the sessions that did not join (adopt_plan). Only the user (a terminal) runs it. Dry run
+    unless apply. Refused while an MCP server runs old code (it cannot send to an @name), unless force."""
+    actor = caller(bus, actor)
+    if not actor.startswith("user:"):
+        raise BusError("only the user (from a terminal) runs `bus adopt`")
+    r = adopt_plan(bus, names)
+    old = servers.old_servers()
+    r["old_servers"] = old
+    r["apply"] = apply
+    if not apply or not r["plan"]:
+        r["adopted"] = []
+        return r
+    if old and not force:
+        raise BusError(f"{len(old)} agent-bus MCP server(s) run old code and cannot send to an @name: "
+                       f"{'; '.join(s['session'] for s in old)}. First {servers.RECONNECT}. Or add --force")
+    if old is None and not force:
+        raise BusError("this system cannot list the MCP servers: reconnect every session that uses agent-bus, "
+                       "then add --force")
+    adopted = []
+    for p in r["plan"]:
+        ident = {"kind": p["kind"], "native_id": p["native_id"], "cwd": p["cwd"], "raw": [p["address"]],
+                 "display": p["address"]}
+        if p["role"] == "orchestrator":
+            lead(bus, ident, p["name"], deliver=deliver)
+            what = "an orchestrator"
+        else:
+            join(bus, ident, p["name"], lead=p["lead"] or "none", deliver=deliver)
+            what = f"a worker of @{p['lead']}" if p["lead"] else "an unassigned worker"
+        m = queue_message(bus, "bus", _addr(p["name"]),
+                          f"agent-bus: you were adopted into the node system as @{p['name']}, {what} (by {actor}). "
+                          f"Your open tasks {p['tasks']} keep their ids and now name @{p['name']}. Pass "
+                          f"me=\"@{p['name']}\" if a tool shows you as unknown. `bus whoami` and `bus ls` show "
+                          f"the group.", cut=True)
+        attempt(bus, m, deliver)
+        adopted.append(_addr(p["name"]))
+    r["adopted"] = adopted
+    return r

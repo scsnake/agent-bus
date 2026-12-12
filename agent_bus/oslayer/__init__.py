@@ -47,6 +47,11 @@ def parent_chain(start_pid: int | None = None, limit: int = 20) -> list[tuple[in
     return impl.parent_chain(start_pid, limit)
 
 
+def process_list() -> list[tuple[int, int, int, str]] | None:
+    """(pid, ppid, age in seconds, command line) of each process, or None when this system cannot list them."""
+    return impl.process_list()
+
+
 def post_local(endpoint: str, data: bytes, timeout: float = 10) -> None:
     impl.post_local(endpoint, data, timeout)
 

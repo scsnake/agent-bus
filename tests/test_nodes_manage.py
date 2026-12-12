@@ -345,7 +345,7 @@ def test_c_mcp_node_tools(bus, outbox, alive):
     r = srv.call("bus_join", {"me": "codex:thread-api", "name": "api", "label": "tester"})
     assert r["address"] == "@api" and r["node"]["lead"] == "boss"
     rows = srv.call("bus_list", {"me": "@api"})
-    assert {x["address"] for x in rows} == {"@boss", "@api"}
+    assert {x["address"] for x in rows["nodes"]} == {"@boss", "@api"} and rows["not_joined"] == []
     assert srv.call("bus_node", {"me": "@api", "action": "show"})["label"] == "tester"
     srv.call("bus_node", {"me": "@api", "action": "rename", "value": "builder"})
     with pytest.raises(BusError, match="needs value"):
@@ -436,3 +436,118 @@ def test_r_hooks_act_for_an_unnamed_node(bus, outbox, alive, monkeypatch):
     hooks.run("stop", io.StringIO(json.dumps({"session_id": "sid-w", "last_assistant_message": "Which one?"})),
               io.StringIO(), bus=bus, deliver=outbox)
     assert bus.task(t)["state"] == "blocked"
+
+
+# --- not joined, and bus adopt (DESIGN.md 11.11) ---
+
+@pytest.fixture
+def old_group(bus, outbox, alive, monkeypatch):
+    """Sessions of the old address system: claude:lead x gives tasks to two Codex threads; the user gives one."""
+    from agent_bus import servers
+    from agent_bus.adapters import claude as cl
+    monkeypatch.setattr(cl, "native_of", lambda bus, t: {"lead x": "sid-lx"}.get(t))
+    monkeypatch.setattr(cl, "entry_by_session", lambda sid: {"cwd": "/w/lx", "name": "lead x"} if sid == "sid-lx" else None)
+    monkeypatch.setattr(servers, "old_servers", lambda now=None: [])
+    ids = {k: ops.create_task(bus, by, to, k, deliver=outbox)["task"]["id"] for k, by, to in (
+        ("a", "claude:lead x", "codex:thread-one"), ("b", "claude:lead x", "codex:thread-two"),
+        ("c", "user:cli", "codex:thread-three"))}
+    ops.claim_task(bus, "codex:thread-one", ids["a"])
+    outbox.sent.clear()
+    return ids
+
+
+def test_a_unjoined_list_and_ls(bus, old_group, capsys):
+    ops.lead(bus, BOSS, "boss")
+    rows = {r["address"]: r for r in ops.unjoined(bus)}
+    assert set(rows) == {"claude:lead x", "codex:thread-one", "codex:thread-two", "codex:thread-three"}
+    assert [t["id"] for t in rows["claude:lead x"]["gives"]] == [old_group["a"], old_group["b"]]
+    assert [t["id"] for t in rows["codex:thread-one"]["works"]] == [old_group["a"]]
+    assert cli.run(["ls"], bus=bus) == 0
+    out = capsys.readouterr().out
+    assert "@boss" in out and "not joined" in out and f"works on task {old_group['a']} claimed" in out
+    assert cli.run(["ls", "--json"], bus=bus) == 0
+    assert len(json.loads(capsys.readouterr().out)["not_joined"]) == 4
+
+
+def test_a_adopt_dry_run_plan(bus, old_group):
+    r = ops.adopt(bus, "user:cli")
+    plan = {p["address"]: p for p in r["plan"]}
+    assert plan["claude:lead x"]["role"] == "orchestrator" and plan["claude:lead x"]["name"] == "lead-x"
+    assert plan["claude:lead x"]["cwd"] == "/w/lx" and r["plan"][0]["address"] == "claude:lead x"
+    assert plan["codex:thread-one"] == {**plan["codex:thread-one"], "role": "worker", "lead": "lead-x",
+                                        "name": "codex-thread-o"}
+    assert plan["codex:thread-three"]["lead"] is None  # its task came from the user
+    assert r["adopted"] == [] and bus.nodes() == []
+
+
+def test_a_adopt_apply(bus, outbox, old_group):
+    r = ops.adopt(bus, "user:cli", apply=True, names={"codex:thread-two": "@two"}, deliver=outbox)
+    assert r["adopted"][0] == "@lead-x" and set(r["adopted"]) == {"@lead-x", "@codex-thread-o", "@two",
+                                                                  "@codex-thread-t"}
+    a = bus.task(old_group["a"])
+    assert a["creator"] == "@lead-x" and a["owner"] == "@codex-thread-o" and a["state"] == "claimed"
+    assert bus.node("two")["lead"] == "lead-x" and bus.node("codex-thread-t")["lead"] is None
+    assert bus.node("lead-x")["native_id"] == "sid-lx" and bus.node("lead-x")["cwd"] == "/w/lx"
+    assert any("adopted into the node system as @two, a worker of @lead-x" in b for b in to(outbox, "@two"))
+    assert any("worker @two" in b and "joined your group" in b for b in to(outbox, "@lead-x"))
+    assert ops.unjoined(bus) == [] and ops.adopt(bus, "user:cli")["plan"] == []
+    ops.claim_task(bus, "@two", old_group["b"])  # the worker goes on under its @name
+
+
+def test_a_adopt_refusals(bus, outbox, old_group, monkeypatch):
+    from agent_bus import servers
+    with pytest.raises(BusError, match="only the user"):
+        ops.adopt(bus, "codex:thread-one", apply=True)
+    monkeypatch.setattr(servers, "old_servers", lambda now=None: [{"session": "Claude session phd (pid 7)"}])
+    assert ops.adopt(bus, "user:cli")["old_servers"]  # the dry run shows them
+    with pytest.raises(BusError, match=r"old code .*Claude session phd \(pid 7\).*Reconnect"):
+        ops.adopt(bus, "user:cli", apply=True, deliver=outbox)
+    assert bus.nodes() == []
+    monkeypatch.setattr(servers, "old_servers", lambda now=None: None)
+    with pytest.raises(BusError, match="cannot list"):
+        ops.adopt(bus, "user:cli", apply=True, deliver=outbox)
+    with pytest.raises(BusError, match="taken"):
+        ops.adopt(bus, "user:cli", names={"codex:thread-one": "lead-x"})
+    assert ops.adopt(bus, "user:cli", apply=True, force=True, deliver=outbox)["adopted"]
+
+
+def test_a_adopt_skips_gone_and_tokenless(bus, outbox, old_group, monkeypatch):
+    live = delivery.liveness
+    monkeypatch.setattr(delivery, "liveness", lambda b, a: False if a == "codex:thread-two" else live(b, a))
+    ops.create_task(bus, "user:cli", "agy:conv-x", "d", deliver=outbox)
+    monkeypatch.setattr(delivery, "liveness", lambda b, a: {"codex:thread-two": False, "agy:conv-x": None}.get(a, True))
+    r = ops.adopt(bus, "user:cli")
+    why = {s["address"]: s["why"] for s in r["skipped"]}
+    assert why == {"codex:thread-two": "its session is gone",
+                   "agy:conv-x": "no agy token: run `bus join` in that conversation"}
+
+
+def test_a_cli_adopt(bus, outbox, old_group, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "shell_native", lambda: None)
+    assert cli.run(["adopt"], bus=bus, deliver=outbox) == 0
+    out = capsys.readouterr().out
+    assert "claude:lead x" in out and "-> @lead-x" in out and "dry run" in out
+    assert cli.run(["adopt", "--name", "bad"], bus=bus) == 1
+    assert cli.run(["adopt", "--apply", "--name", "codex:thread-one=one"], bus=bus, deliver=outbox) == 0
+    assert "adopted:" in capsys.readouterr().out and bus.node("one")["lead"] == "lead-x"
+
+
+def test_a_servers_old_and_new(monkeypatch):
+    from agent_bus import oslayer, servers
+    from agent_bus.oslayer import posix
+    assert (posix.etime_seconds("1-02:03:04"), posix.etime_seconds("02:03:04"), posix.etime_seconds("03:04")) \
+        == (93784, 7384, 184)
+    monkeypatch.setattr(servers, "code_time", lambda: 1000.0)
+    monkeypatch.setattr(servers, "_session", lambda ppid, procs: f"pid {ppid}")
+    monkeypatch.setattr(oslayer, "process_list", lambda: [
+        (10, 2, 500, "/u/python3 /u/bin/agent-bus-mcp --agent claude"), (11, 3, 10, "/u/agent-bus-mcp --agent agy"),
+        (12, 4, 5, "grep agent-bus-mcp-x"), (13, 4, 5, "pgrep -f bin/agent-bus-mcp")])
+    s = servers.mcp_servers(now=lambda: 1100.0)
+    assert [(x["pid"], x["agent"], x["old"]) for x in s] == [(10, "claude", True), (11, "agy", False)]
+    assert [x["pid"] for x in servers.old_servers(now=lambda: 1100.0)] == [10]
+    import time
+    monkeypatch.setattr(servers, "code_time", lambda: time.time() - 100)  # doctor uses the real clock
+    c = doctor.check_servers()
+    assert c["ok"] is False and "1 of 2" in c["detail"] and "pid 2" in c["detail"]
+    monkeypatch.setattr(oslayer, "process_list", lambda: None)
+    assert servers.mcp_servers() is None and doctor.check_servers()["ok"] is None

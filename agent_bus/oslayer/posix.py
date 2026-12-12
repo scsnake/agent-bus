@@ -50,6 +50,34 @@ def darwin_start(pid) -> str | None:
         return None
 
 
+def etime_seconds(text: str) -> int:
+    """ps etime, [[dd-]hh:]mm:ss, in seconds."""
+    days, _, rest = text.rpartition("-")
+    f = [int(x) for x in rest.split(":")]
+    while len(f) < 3:
+        f.insert(0, 0)
+    return (int(days) if days else 0) * 86400 + f[0] * 3600 + f[1] * 60 + f[2]
+
+
+def process_list() -> list[tuple[int, int, int, str]] | None:
+    """(pid, ppid, age in seconds, command line) of each process of the system, or None when ps fails."""
+    try:
+        r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,etime=,args="], capture_output=True, encoding="utf-8",
+                           errors="replace", timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    out = []
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 3)
+        try:
+            out.append((int(parts[0]), int(parts[1]), etime_seconds(parts[2]), parts[3] if len(parts) > 3 else ""))
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
 def parent_chain(start_pid: int | None = None, limit: int = 20) -> list[tuple[int, str]]:
     pid, out = start_pid or os.getppid(), []
     while pid and pid > 1 and len(out) < limit:

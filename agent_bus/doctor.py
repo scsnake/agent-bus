@@ -166,8 +166,20 @@ def mcp_entries(home: Path) -> dict:
     return out
 
 
+def check_servers() -> dict:
+    from . import servers
+    s = servers.mcp_servers()
+    if s is None:
+        return check("mcp servers", None, "this system cannot list processes: not checked")
+    old = [x for x in s if x["old"]]
+    if old:
+        return check("mcp servers", False, f"{len(old)} of {len(s)} run code older than this install: "
+                                           f"{'; '.join(x['session'] for x in old)}. {servers.RECONNECT}")
+    return check("mcp servers", True if s else None, f"{len(s)} running, all on this code")
+
+
 def check_setup(root: Path, home: Path, installed: set[str]) -> list[dict]:
-    out = []
+    out = [check_servers()]
     for kind, e in mcp_entries(home).items():
         if kind not in installed:
             continue

@@ -1155,6 +1155,23 @@ Codex (gpt-6.1-sol, medium) reviewed the uncommitted phases A–C and the `bus` 
 4. **The hooks needed a native name.** An unnamed worker node could open `AskUserQuestion`, and its final question did not block its task. The hooks now also act for a session that joined as a node. A read-only query (`hooks.joined_node`) decides it, so a session that did not join still opens no bus (W4).
 5. **Skill text:** `--take-over` never takes a name from a live session; only from a gone or a Codex session.
 
+### 11.11 Sessions that did not join, `bus adopt` and old MCP servers (2026-12-12)
+
+After an upgrade, running sessions keep the old address system. Two gaps showed on the first host:
+
+- **`bus ls` showed nothing**, though a group worked: nodes are opt-in. `bus ls` (and `bus_list`, `not_joined`) now also lists the native addresses that open tasks name and that are not nodes (`ops.unjoined`): state now, tasks given, tasks worked on.
+- **A running session keeps its old MCP server**, which does not know `@name`. If one session of a group joins while another runs an old server, the old one cannot send to the `@name` (its reports fail). `servers.mcp_servers` lists the `agent-bus-mcp` processes (`ps` on macOS and Linux; not built on Windows) and marks a server **old** when it started before the installed code (`code_time`: the newest mtime of the package). `bus doctor` fails on old servers and names their sessions (Claude by registry name).
+
+`bus adopt [--apply] [--name ADDRESS=NAME] [--force]` (user only; dry run unless `--apply`) makes nodes of the not-joined sessions:
+
+1. A session that gave open tasks becomes an orchestrator. A session that only works on tasks becomes a worker of the creator of its newest open task; no lead when that creator is the user or is not adopted.
+2. Names: Claude from the session name (`api tests 2` → `api-tests-2`), Codex and agy `<kind>-<first 8 of the id>`; `--name` sets one.
+3. Skipped: a gone session, an agy conversation with no token, a Claude name with no live session.
+4. Orchestrators join first, then workers (`ops.join`: the same readdress and notices). Each adopted session gets a message with its `@name`.
+5. `--apply` refuses while any MCP server is old, or when the processes cannot be listed, unless `--force`.
+
+Tests `test_a_*`, fault rows `a *`. 375 tests pass on macOS (3 skipped); fault check 232 of 236 rows caught (the 4 misses are the Linux-only rows).
+
 ## 12. Sources
 
 - Claude Code cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging

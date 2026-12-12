@@ -149,7 +149,10 @@ bus whoami                      # this session's address and node
 | `bus end [NAME]` | An orchestrator ends its group: its workers become unassigned |
 | `bus role NAME orchestrator\|worker` | The user converts another node (from a terminal) |
 | `bus prune [--apply]` | Remove gone nodes with no open tasks (dry run unless `--apply`) |
+| `bus adopt [--apply] [--name ADDRESS=NAME]` | Make nodes of the sessions that did not join, from their open tasks: a session that gave tasks leads, the sessions that work on them join its group (dry run unless `--apply`) |
 | `bus task reassign ID TO [--force]` | Give a task to another session. A started task needs `--force`: it is cancelled and TO gets a copy |
+
+`bus ls` also lists the sessions that did not join but have open tasks. After an upgrade, a running session keeps its old MCP server until you reconnect it (Claude: `/mcp`, then Reconnect; Codex and agy: exit and resume). An old server cannot send to an `@name`, so `bus doctor` names the old servers and `bus adopt --apply` waits for them.
 
 A node may change itself, and an orchestrator may change its own workers. Other changes need the user, from a terminal. Each change sends a notice to the sessions it affects. The sweep removes a node that is gone for `keep_gone_nodes` and that no open task names.
 

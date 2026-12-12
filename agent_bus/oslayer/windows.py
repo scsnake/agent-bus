@@ -159,6 +159,11 @@ def _int(v) -> int | None:
         return None
 
 
+def process_list() -> list[tuple[int, int, int, str]] | None:
+    """Not built on Windows yet (it needs the command lines of other processes): None means "cannot check"."""
+    return None
+
+
 def parent_chain(start_pid: int | None = None, limit: int = 20) -> list[tuple[int, str]]:
     """Windows reuses PIDs, and a parent PID can name a newer process. A parent that started after its
     child is such a process: the chain stops there."""

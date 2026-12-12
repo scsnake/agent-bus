@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 from . import ops
+from .servers import RECONNECT
 from .adapters.agy import agy_capture
 from .delivery import shell_identity, shell_native
 from .oslayer import check_platform
@@ -50,7 +51,15 @@ def build_parser() -> argparse.ArgumentParser:
         n.add_argument("--subagent", action="store_true", help="agy: bind this subagent, not refuse")
         n.add_argument("--json", action="store_true")
     sub.add_parser("whoami", help="this session's address and node")
-    s = sub.add_parser("ls", help="the nodes as a tree of groups, with their state now")
+    s = sub.add_parser("ls", help="the nodes as a tree of groups, with their state now; then the sessions that "
+                                  "did not join but have open tasks")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("adopt", help="the user makes nodes of the sessions that did not join, from their open "
+                                     "tasks (creators lead, assignees work). Dry run unless --apply")
+    s.add_argument("--apply", action="store_true")
+    s.add_argument("--name", action="append", default=[], metavar="ADDRESS=NAME",
+                   help="the bus name for one session, for example --name 'claude:phd opus 2=opus2'")
+    s.add_argument("--force", action="store_true", help="adopt even while old MCP servers run")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("show", help="one node: binding, state, open tasks, unread messages, last delivery error")
     s.add_argument("name", nargs="?", help="default: this session")
@@ -138,7 +147,41 @@ def join_text(r: dict) -> str:
     return "\n".join(lines + ["", r["guide"]])
 
 
-def tree_text(b: Bus, nodes: list[dict]) -> str:
+def unjoined_text(loose: list[dict]) -> list[str]:
+    if not loose:
+        return []
+    out = ["not joined (old addresses with open tasks; `bus adopt` makes nodes of them):"]
+    for r in loose:
+        what = "; ".join(x for x in (
+            ("gives " + ", ".join(f"task {t['id']} {t['state']}" for t in r["gives"])) if r["gives"] else "",
+            ("works on " + ", ".join(f"task {t['id']} {t['state']}" for t in r["works"])) if r["works"] else "") if x)
+        out.append(f"   {r['address']:<24} {r['state']:<5} {what}")
+    return out
+
+
+def adopt_text(r: dict) -> str:
+    out = []
+    for p in r["plan"]:
+        role = "orchestrator" if p["role"] == "orchestrator" else \
+            (f"worker of @{p['lead']}" if p["lead"] else "worker, no lead")
+        out.append(f"{p['address']:<24} -> @{p['name']:<16} {role:<22} tasks {p['tasks']}")
+    out += [f"{s['address']:<24}    skipped: {s['why']}" for s in r["skipped"]]
+    if not out:
+        out.append("nothing to adopt: no session of the old address system has open tasks")
+    old = r.get("old_servers")
+    if old:
+        out.append(f"old MCP servers ({len(old)}): " + "; ".join(s["session"] for s in old))
+        out.append("  " + RECONNECT + "; `bus adopt --apply` refuses until then")
+    elif old is None:
+        out.append("this system cannot list the MCP servers: reconnect every session that uses agent-bus first")
+    if r.get("adopted"):
+        out.append("adopted: " + ", ".join(r["adopted"]) + ". Each session got a message with its @name.")
+    elif r["plan"] and not r.get("apply"):
+        out.append("dry run: add --apply to adopt")
+    return "\n".join(out)
+
+
+def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = ()) -> str:
     """The groups: each orchestrator with its workers, then the unassigned workers."""
     by = {n["name"]: n for n in nodes}
 
@@ -161,6 +204,7 @@ def tree_text(b: Bus, nodes: list[dict]) -> str:
         out += [line(n, "   ") for n in loose]
     if not nodes:
         out.append("no nodes: run `bus lead` or `bus join` in an agent session")
+    out += unjoined_text(list(not_joined))
     return "\n".join(out)
 
 
@@ -203,8 +247,17 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         elif a.cmd == "whoami":
             out(ops.whoami(b, shell_identity(b)))
         elif a.cmd == "ls":
-            nodes = ops.list_nodes(b)
-            out(nodes) if a.json else print(tree_text(b, nodes))
+            nodes, other = ops.list_nodes(b), ops.unjoined(b)
+            out({"nodes": nodes, "not_joined": other}) if a.json else print(tree_text(b, nodes, other))
+        elif a.cmd == "adopt":
+            names = {}
+            for x in a.name:
+                addr, sep, name = x.rpartition("=")
+                if not sep or not addr:
+                    raise BusError(f"--name {x!r}: use ADDRESS=NAME")
+                names[addr] = name
+            r = ops.adopt(b, who, a.apply, names, a.force, deliver=deliver)
+            out(r) if a.json else print(adopt_text(r))
         elif a.cmd == "show":
             out(ops.show_node(b, a.name or ops.whoami(b, shell_identity(b))["address"]))
         elif a.cmd == "rename":

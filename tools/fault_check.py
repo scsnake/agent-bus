@@ -245,6 +245,19 @@ F = [
  ("r mcp node only when named", "agent_bus/mcp_server.py", "        if node or self.detected:\n            return node or self.detected", "        if self.detected:\n            return node or self.detected", "test_r_unnamed_claude"),
  ("r hooks need a name", "agent_bus/hooks.py", "    return session_address(sid) or (\"\" if joined_node(sid) else None)", "    return session_address(sid)", "test_r_hooks_act"),
  ("r hooks open bus for anyone", "agent_bus/hooks.py", "    if not session_id:\n        return False\n    db = bus_dir()", "    return bool(session_id)\n    db = bus_dir()", "test_h8_hook_opens_no_bus"),
+ ("a adopt by a node", "agent_bus/ops.py", "    if not actor.startswith(\"user:\"):\n        raise BusError(\"only the user (from a terminal) runs `bus adopt`\")", "    if False:\n        raise BusError(\"only the user (from a terminal) runs `bus adopt`\")", "test_a_adopt_refusals"),
+ ("a adopt ignores old servers", "agent_bus/ops.py", "    if old and not force:", "    if False:", "test_a_adopt_refusals"),
+ ("a adopt without process list", "agent_bus/ops.py", "    if old is None and not force:", "    if False:", "test_a_adopt_refusals"),
+ ("a worker gets no lead", "agent_bus/ops.py", "                p[\"lead\"] = lead[\"name\"]", "                p[\"lead\"] = None", "test_a_adopt_dry_run"),
+ ("a gone session adopted", "agent_bus/ops.py", "        if r[\"state\"] == \"gone\":", "        if False:", "test_a_adopt_skips"),
+ ("a adopted session not told", "agent_bus/ops.py", "        attempt(bus, m, deliver)\n        adopted.append", "        adopted.append", "test_a_adopt_apply"),
+ ("a workers before leads", "agent_bus/ops.py", "sorted(plan, key=lambda p: p[\"role\"] != \"orchestrator\")", "sorted(plan, key=lambda p: p[\"role\"] == \"orchestrator\")", "test_a_adopt_apply"),
+ ("a unjoined lists nodes", "agent_bus/ops.py", "            if not addr or is_node(addr) or addr.startswith", "            if not addr or addr.startswith", "test_a_adopt_apply"),
+ ("a server match by any word", "agent_bus/servers.py", "    run = w[:1] + (w[1:2] if w and _base(w[0]).startswith(\"python\") else [])", "    run = w", "test_a_servers"),
+ ("a old server not old", "agent_bus/servers.py", "\"old\": started < installed - SLACK}", "\"old\": False}", "test_a_servers"),
+ ("a ls hides not joined", "agent_bus/cli.py", "    out += unjoined_text(list(not_joined))\n", "", "test_a_unjoined_list"),
+ ("a etime days lost", "agent_bus/oslayer/posix.py", "    return (int(days) if days else 0) * 86400", "    return 0 * 86400", "test_a_servers"),
+ ("a doctor old servers pass", "agent_bus/doctor.py", "        return check(\"mcp servers\", False,", "        return check(\"mcp servers\", True,", "test_a_servers"),
 ]
 import os
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
