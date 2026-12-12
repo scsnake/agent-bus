@@ -439,9 +439,9 @@ def test_13_other_process_migrates_between_check_and_alter(tmp_path, clock):
     class Racy(Bus):
         reads = 0
 
-        def _columns(self):
-            cols = super()._columns()
-            self.reads += 1
+        def _columns(self, table="tasks"):
+            cols = super()._columns(table)
+            self.reads += table == "tasks"
             if self.reads == 2 and not other:  # the read just before the ALTER
                 other.append(threading.Thread(target=open_other))
                 other[0].start()

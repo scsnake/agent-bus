@@ -128,6 +128,9 @@ def doc_env(tmp_path, monkeypatch):
     """A bus folder in AGENT_BUS_DIR, every CLI found in tmp_path, and no real command run."""
     root = tmp_path / "bus"
     monkeypatch.setenv("AGENT_BUS_DIR", str(root))
+    for var in ("HOME", "USERPROFILE"):  # the CLIs' config files: none (never the real ones)
+        monkeypatch.setenv(var, str(tmp_path / "home"))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setattr(oslayer, "which", lambda name: str(tmp_path / name))
     runner = FakeRunner()
     monkeypatch.setattr(doctor, "run_cmd", runner)

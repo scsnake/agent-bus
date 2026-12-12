@@ -126,11 +126,40 @@
 - Codex：thread id 或完整的工作階段名稱。Codex 無法偵測自己的位址（見[限制](#限制)）。喚醒訊息會告訴執行者它的位址，執行者再以 `me` 傳入。
 - agy：conversation id，`bus agy-capture` 會印出來。
 
+### 工作階段名稱與群組（節點）
+
+工作階段可用一個短名稱加入匯流排，位址就是 `@name`。名稱綁定工作階段本身的 id，所以 Claude 的 `/rename` 不會弄壞它的任務。沒有加入的工作階段仍用原本的位址。
+
+在代理工作階段本身執行這些命令：請代理在它的 shell 執行，或用 `bus` 技能（Claude Code 與 Codex 的 `/bus join`）。匯流排從 shell 的父程序找出工作階段，所以不必輸入任何 id。
+
+```sh
+bus lead boss                   # 此工作階段成為協調者 @boss
+bus join api --lead boss        # 此工作階段成為 @boss 的執行者 @api
+bus ls                          # 各群組：角色、協調者、目前狀態、未結束的任務
+bus show api                    # 單一節點：綁定、未結束的任務、未讀訊息、最後一次傳送錯誤
+bus whoami                      # 此工作階段的位址與節點
+```
+
+| 命令 | 作用 |
+|---|---|
+| `bus lead [NAME]`、`bus join [NAME] [--lead L\|none]` | 以協調者或執行者身分加入。沒給名稱時用 `<資料夾>-<cli>`。`join` 沒給 `--lead` 時，選唯一一個在線的協調者；沒有或有多個時，以結束碼 3 結束並列出選項 |
+| `bus rename [NAME] NEW` | 改名。未結束的任務與訊息一起改到新名稱 |
+| `bus move [WORKER] LEAD\|none` | 把執行者移到另一個協調者下，或設為未分組 |
+| `bus rm [NAME]`、`bus leave` | 移除節點。有未結束的任務時會被拒絕，除非加 `--reassign TO`、`--cancel` 或 `--force` |
+| `bus end [NAME]` | 協調者結束自己的群組：其執行者變成未分組 |
+| `bus role NAME orchestrator\|worker` | 使用者（從終端機）轉換另一個節點的角色 |
+| `bus prune [--apply]` | 移除已結束、且沒有未結束任務的節點（沒加 `--apply` 時只試跑） |
+| `bus task reassign ID TO [--force]` | 把任務交給另一個工作階段。已開始的任務需 `--force`：原任務取消，TO 收到一份副本 |
+
+節點可以改自己，協調者可以改自己的執行者，其他變更需由使用者從終端機執行。每次變更都會通知受影響的工作階段。工作階段結束超過 `keep_gone_nodes`、且沒有未結束任務提到它的節點，清理程序會移除。
+
+agy：在新的對話中，`bus join` 會請代理先執行 `bus agy-capture`。Codex 在 `workspace-write` 沙箱中、無法寫入匯流排資料夾時：改用 `bus_join` 工具（`bus doctor` 會顯示這個情況）。
+
 ### 從一個工作階段分派任務
 
 對 Claude Code 工作階段下的提示範例：
 
-> 使用 agent-bus 工具。把任務 1 交給 `codex:<thread>`：為 `calc.py` 加測試。把任務 2 交給 `agy:<conversation>`：寫 README，在任務 1 之後。等回報，再檢查結果。
+> 使用 agent-bus 工具。把任務 1 交給 `@api`：為 `calc.py` 加測試。把任務 2 交給 `agy:<conversation>`：寫 README，在任務 1 之後。等回報，再檢查結果。
 
 每個執行者會收到喚醒訊息，接著呼叫 `task_claim`、完成工作、再呼叫 `task_update`。
 
@@ -148,12 +177,16 @@
 | `task_claim` | 認領一個指派給你、尚在佇列中的任務 |
 | `task_update` | 回報 `running`、`blocked`、`done` 或 `failed`，附註記與可選的長報告 |
 | `task_cancel` | 取消你建立的任務，並通知執行者停止 |
+| `bus_list` | 以群組列出節點：角色、協調者、目前狀態、未結束的任務 |
+| `bus_join` | 以 `@name` 加入匯流排（執行者或協調者）。給無法執行 `bus join` 的 shell 用 |
+| `bus_leave` | 此工作階段離開匯流排（未結束的任務用 `reassign`、`cancel` 或 `force` 處理） |
+| `bus_node` | 顯示、改名、移動、結束或移除節點 |
 
 每個工具也接受 `me`。只有伺服器無法偵測工作階段位址時才會用它。
 
 ### 命令列
 
-同樣的功能也在 `bus` 命令中（`bus ...`）。預設寄件者是 `user:cli`，可用 `--as` 改。
+同樣的功能也在 `bus` 命令中（`bus ...`）。預設寄件者是執行命令的代理工作階段的 `@name`（已加入匯流排時），否則是 `user:cli`。可用 `--as` 改。
 
 ```sh
 bus status                      # 各狀態的數量，以及各狀態最舊的紀錄
@@ -164,7 +197,8 @@ bus --as claude:<name> inbox    # 給該位址、尚未確認的訊息
 bus --as claude:<name> ack <訊息 id>
 bus sweep --dry-run             # 顯示清理程序會做什麼
 bus gc                          # 沒有對應任務的報告資料夾（試跑）
-bus doctor                      # 檢查設定、資料夾權限、bus.db、計時器與各 CLI
+bus doctor                      # 檢查設定、資料夾權限、bus.db、節點、計時器、各 CLI 與其匯流排設定
+bus doctor --apply              # 另外做安全的修正：移除已結束的節點、把協調者已結束的執行者設為未分組
 ```
 
 ### Claude Code hooks（選用）
@@ -233,6 +267,7 @@ bus doctor                      # 檢查設定、資料夾權限、bus.db、計�
 | `max_attempts` | 5 | 訊息改為等待到期前的傳送次數 |
 | `lock_ttl` | 120 | 清理鎖在最後一次續約後的有效時間（最小 80） |
 | `argv_text` | `"pointer"` | 傳給 Codex 與 agy 的內容：`"pointer"` 只在命令參數中放寄件者、編號與收件者位址，代理再用 `bus_inbox` 讀全文；`"full"` 放入全文（見[安全](#安全)） |
+| `keep_gone_nodes` | 172800 | 節點的工作階段結束後（Codex：最後一次呼叫匯流排後）經過這段時間，且沒有未結束任務提到它，就移除 |
 | `device_id` | `"local"` | 跨裝置傳送時本裝置的名稱（尚未使用）。1 到 32 個 `a`–`z`、`0`–`9` 與 `-`，第一個字元不可為 `-` |
 
 環境變數：`AGENT_BUS_DIR`（匯流排資料夾，預設 `~/.agent-bus`）、`AGENT_BUS_TIMER=0`（MCP 伺服器不啟動清理計時器）。
@@ -254,7 +289,7 @@ bus doctor                      # 檢查設定、資料夾權限、bus.db、計�
 - **任務進行中不要重新命名 Claude 執行者。** 匯流排在任務中存的是位址 `claude:<名稱>`。`/rename` 之後工作階段有了新位址，但任務仍是舊位址，於是執行者的 `task_update` 會失敗、收件匣收不到寄給舊名稱的訊息，清理程序也可能把任務變成孤兒任務。只在工作階段沒有未完成任務時才重新命名。
 - **無法得知 Codex 是否存活。** Codex 的任務要在租期結束後再過 `orphan_hard`（1 小時）才會變成孤兒任務。
 - **核准。** 在預設權限模式下，每次呼叫匯流排工具都可能要求核准。無人看管的團隊需要為 `agent-bus` 工具設定允許清單。
-- **尚未實作：** 安裝與解除安裝指令稿、`bus doctor` 的版本檢查（DESIGN.md 第 1.1 節規則 5）、寄件者允許清單（規則 6）、團隊啟動命令（第 8 節）、跨裝置傳送（第 9 節）、平行編輯用的 worktree，以及迴圈上限。
+- **尚未實作：** 安裝與解除安裝指令稿、`bus doctor` 的版本檢查（DESIGN.md 第 1.1 節規則 5）、寄件者允許清單（規則 6）、由匯流排啟動新工作階段（`bus spawn`，第 8.2 節）、跨裝置傳送（第 9 節）、平行編輯用的 worktree，以及迴圈上限。
 
 ## 解除安裝
 

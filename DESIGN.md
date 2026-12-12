@@ -1,6 +1,6 @@
 # agent-bus: design
 
-Status: built and tested for one computer on macOS, Linux and Windows (sections 7 and 10). Team init (section 8) and cross-device agents (section 9) are designs only. Written 2026-12-07; status updated 2026-12-10.
+Status: built and tested for one computer on macOS, Linux and Windows (sections 7 and 10). Nodes and groups on one device (section 11) are built; the rest of team init (section 8.2) and cross-device agents (section 9) are designs only. Written 2026-12-07; status updated 2026-12-12.
 Tested with: Claude Code 2.1.337, Codex CLI 0.174.0, Antigravity CLI (`agy`) 1.5.25, on macOS.
 
 This repo is planned for public use. The design must not depend on one person's devices, network or terminal. See section 1.1.
@@ -712,76 +712,29 @@ The last four items of 9.8 phase 0. After each step: all tests, then `tools/faul
 
 Results on macOS after step 4: 280 passed, 3 skipped (Linux only). Fault rows: 166 of 170 caught; the 4 misses are the Linux-only rows. After steps 1–3: 148 of 152, 153 of 157, 161 of 165, with the same 4 misses. `bus doctor` on the real Mac bus: all checks pass; no OS timer (information only). After the Windows text fix of `bus doctor` (the folder texts, the timer hint): 285 passed, 3 skipped; 170 of 174 rows.
 
-## 8. Later: team init command
+## 8. Teams: built as nodes and groups (section 11)
 
-Status: requested 2026-12-07, do after POC 2. Not part of POC 0–2.
+Status: requested 2026-12-07 as `bus team init`. Built 2026-12-12 in a smaller form: nodes and groups (section 11). This section keeps what is still open.
 
-Goal: from any agent session (Claude, Codex or agy), the user starts a team. The user picks the other agents and, if wanted, the architecture.
+### 8.1 What the node model gives
 
-### 8.1 Entry points
-
-The same command in all three CLIs, as a skill or slash command that calls `bus team init`:
-
-| CLI | Form |
+| Team idea (2026-12-07) | Built as |
 |---|---|
-| Claude Code | Skill `/team` |
-| Codex | Skill or custom prompt `/team` |
-| agy | Skill or workflow `/team` |
-| Shell | `bus team init ...` |
+| `/team` in each CLI | The `bus` skill (`/bus lead`, `/bus join`, `/bus ls`, ...) in Claude Code and Codex; `bus` commands in any shell, agy included (11.9) |
+| Team record, members, roles | Table `nodes`: role `orchestrator` or `worker`, `lead`, `label` (11.1) |
+| Onboarding message | The guide that `bus lead` and `bus join` print, and the join notice to the lead (11.3) |
+| Member list with state | `bus ls`, `bus show`, MCP `bus_list` (11.3) |
+| Team end | `bus end` (workers become unassigned; `--cancel-open` cancels its open tasks), `bus leave`, `bus rm` (11.8) |
+| Cleanup of members that are gone | The sweep marks a node gone and removes it after `keep_gone_nodes`; `bus prune`; `bus doctor --apply` (11.8) |
 
-Natural language also works, because the skill reads the request. Example: "start a team with codex session api-x and a new agy in a worktree; you orchestrate".
+A session joins by itself, from its own shell: the bus finds its native id (11.2). So the bus needs no list of sessions to pick from, and the user types no ids.
 
-Short form (example, to design):
+### 8.2 Still open (only when asked; phase D of 11.6)
 
-```
-/team init codex:api-x agy:new@~/repo#worktree --orchestrator self --topology star
-```
-
-### 8.2 Flow
-
-1. The command shows the live sessions (`bus_list`: name, agent, folder, state, quota left).
-2. The user selects members. A member can be:
-   - a live session, or
-   - a new session. The bus opens a new iTerm2 tab through agent-tabs, in a folder or a new git worktree (G8), and starts the CLI there.
-3. The user can set the architecture (8.3). With no choice, the default is used.
-4. The bus writes a team record and sends each member an onboarding message (8.4).
-5. Each member acknowledges. The team is active when all members acknowledged, or the user starts it with the members that did.
-
-Starting new sessions from the bus also solves part of G4: the bus knows each new session from the start. Codex: start it with the onboarding prompt as its first turn, so its thread exists. agy: the onboarding prompt includes the token capture step (section 5.1).
-
-### 8.3 Architecture options
-
-| Option | Values | Default |
-|---|---|---|
-| Orchestrator | `self` (the agent that ran the command), a member name, or `none` | `self` |
-| Topology | `star`: the orchestrator gives tasks and workers report to it. `pipeline`: A → B → C, each passes its result on. `pool`: tasks go to the board and any free member claims them | `star` |
-| Roles | Free text for each member, for example "implementer", "reviewer", "tester" | none |
-| Who may create tasks for whom | From the topology. `star`: orchestrator only. `pipeline`: each member for the next one. `pool`: all | from topology |
-| Limits (G9) | Delegation depth, retries per task, turns per task, team end time | 2 / 2 / 20 / 8 h |
-| Quota rule (G7) | Skip a member with less than N % of its 5h limit left | 10 % |
-
-The bus enforces the "who may create tasks for whom" rule. A request that breaks it is refused and logged. A model cannot skip it.
-
-### 8.4 Onboarding message
-
-Each member gets one message with:
-
-- the team name and ID, the member list, and the roles;
-- its own role, and who gives it tasks;
-- the tools to use (`task_claim`, `task_update`, `bus_send`), and the header format `[bus from <name>, task <id>]`;
-- the limits, and the rule that a bus message never approves a permission prompt.
-
-### 8.5 Team lifecycle
-
-- New records in `bus.db`: `teams` (id, name, created_by, topology, limits, state, ends_at) and `team_members` (team_id, session, role).
-- States: forming → active → ended.
-- `bus team end` (or the end time, or all members gone) ends the team:
-  1. open tasks become `cancelled`;
-  2. each member gets an end message;
-  3. agy token files of the team are deleted;
-  4. the team row goes to `archive.jsonl`, then follows Rule 3.
-- Sessions that the bus started stay open. The bus does not close tabs. `bus team end --close-new` is a later option, and it must ask first.
-- `bus status` shows teams, their members and task counts.
+- `bus spawn`: start a new session in a new iTerm2 tab (agent-tabs) or a git worktree (G8), which then joins. Codex: start it with the join step as its first turn.
+- Topology and policy: `star`, `pipeline`, `pool`, and "who may create tasks for whom" (`policy: group`). Today the policy is `open` (11.5).
+- Group addresses: `@workers`, `@lead`.
+- Limits (G9: delegation depth, retries, turns, end time) and the quota rule (G7).
 
 ## 9. Later: cross-device agents
 
@@ -1083,7 +1036,126 @@ For later systems and for cross-device delivery (section 9):
 | Local endpoints | `oslayer.post_local` | Unix socket or named pipe today. A TCP endpoint for a hub (9.2) is a new transport, not a change here |
 | Data that must stay local | Section 9.1 | Tokens, `.key` files and the bus database never leave a device. Only envelopes move |
 
-## 11. Sources
+## 11. Nodes: session commands on one device
+
+Status 2026-12-12: phases A, B and C built (11.6). Goal: the same few commands, in every CLI, to start, see and manage the sessions on this device's bus. Cross-device is out of scope here; 11.7 keeps the model ready for section 9.
+
+### 11.1 Model
+
+- A **node** is one agent session that joined the bus under a short **bus name**. Its address is `@<name>`.
+- The node binds the name to the session's stable **native id**: Claude `sessionId` (registry), Codex thread id, agy conversation id. Delivery resolves `@name` at send time (`delivery.resolve_node`) and sends by the native id (`send_native`). So a Claude `/rename` no longer breaks a task.
+- Native addresses (`claude:<name>`, `codex:<thread>`, `agy:<conversation>`) still work for sessions that did not join. When a native address belongs to a node, the bus stores `@name` (`ops.canonical`, on every operation, for the caller and the recipient).
+- A **group** is one orchestrator and the workers whose `lead` is that orchestrator. A worker with no lead is unassigned. A role changes only the group tree; delivery is the same for both roles.
+- Names: 1 to 32 of `a`–`z`, `0`–`9`, `-` and `_`, not `-` or `_` first (`address.NODE_RE`). Reserved: `all`, `workers`, `lead`, `bus`, `user`, `me`, `self`, `none`. No name given: `<folder>-<cli>`, then `-2`, `-3`.
+- Table `nodes` (name, device, kind, native_id, role, lead, label, cwd, joined_at, updated_at, seen_at). One node per native id (`nodes_bind`). `seen_at` is the node's last bus call, at most once a minute: the only liveness hint for Codex.
+
+### 11.2 Identity: a shell command run by the agent
+
+`bus lead`, `bus join`, `bus whoami` and `bus show` (no name) run from the agent's own shell tool. The **nearest** agent process in the parent chain decides the CLI (`adapters.shell_session`). Environment variables alone would be wrong for a nested session: a Codex started from a Claude shell inherits `CLAUDE_*`.
+
+| CLI | Proof | Status |
+|---|---|---|
+| Claude Code | The parent `claude` process → its registry entry (start time checked) → `sessionId` | Built. The shell also has `CLAUDE_CODE_SESSION_ID`, the same value (checked with 2.1.345) |
+| Codex | `CODEX_THREAD_ID` in the shell environment, under a parent `codex` process | Built. The name is in the 0.175 binary next to `exec_command`; **not checked live yet** |
+| agy | The token capture of `bus agy-capture`, then the conversation id. A subagent (its conversation is not `ANTIGRAVITY_ROOT_CONVERSATION_ID`) is refused unless `--subagent` | Built. `bus agy-capture` stays as a command |
+
+The MCP server maps its detected session to the node (Claude by `sessionId`, agy by conversation id), so the tools show `@name`. Codex cannot be detected there: it passes `me="@name"`, which the server accepts only for a Codex node.
+
+### 11.3 Commands (phase A)
+
+| Command | Does |
+|---|---|
+| `bus lead [NAME] [--label T] [--take-over] [--json]` | This session becomes orchestrator `@NAME`. Prints the orchestrator guide and its workers. In a worker: converts it, and the old lead gets a notice |
+| `bus join [NAME] [--lead L\|none] [--label T] [--take-over] [--subagent] [--json]` | This session becomes a worker. Prints the worker rules. The lead gets a notice ("worker @api (codex, ~/repo) joined"). In an orchestrator: converts it; its workers become unassigned and get a notice |
+| `bus whoami` | This session's address, node, native id, bus folder, device |
+| `bus ls [--json]` | The groups as a tree, with the state now (Claude: idle, busy or shell; agy: live; Codex: `?`; gone) and open tasks |
+| `bus show [NAME]` | One node: binding, state, open tasks, unread messages, last delivery error, workers |
+
+`bus join` with no `--lead`: a second join keeps the lead; else the only live orchestrator. Several or none: exit **3** (argparse uses 2 for usage errors), the choices on stdout, the reason on stderr. A session has one name: another name is refused (`bus rename` comes in phase B). A name that a live session holds is never taken. The name of a gone session (or a Codex session, whose liveness is unknown) needs `--take-over`; the new session then gets its open tasks and reports.
+
+At a join, one transaction stores the node, moves the open rows that used the session's native addresses to `@name` (open tasks: creator, assignee, owner; queued and delivered messages), and queues the notices. Final tasks and old messages keep the old address. The notices are delivered after the commit (7.6).
+
+### 11.4 Review of the plan (2026-12-12)
+
+The plan came from another session. Changes made while building phase A:
+
+1. **`lead` is reserved, but the plan's examples use `@lead` and `bus lead lead`.** The reservation stays (for the relative address `@lead`, phase D); the tests use `@boss`.
+2. **Exit 2 for "pick an orchestrator" clashed with argparse usage errors.** It is exit 3.
+3. **No `state` column (live, gone, removed).** The state is read when it is needed (`bus ls`, `bus show`, a join that wants a taken name), so it is never out of date. Phase B removes a node by archiving and deleting its row, so the unique bind index needs no `WHERE`.
+4. **Identity by the nearest agent process, not by environment variables first** (11.2).
+5. **New risk: Claude `/clear` may give the same process a new `sessionId`.** The node would then look gone. Check it in live test 1. Fix if so: rebind by PID when `bus join` runs again, or a `SessionStart` hook (`source: clear`).
+6. **The identity proof is same-user trust.** Any process of the same user can set `CODEX_THREAD_ID`. This is the same trust as `me` today (rule 6 of 1.1 is still open).
+
+### 11.5 Open decisions (from the plan; phase A uses the recommended choice)
+
+1. Rows store `@name` (rename-safe; maps to `<device>/@name` later).
+2. One skill `bus` that also takes over the task-giving text of the `agent-bus` skill (phase C).
+3. The `bus` CLI sender: the node of the session that runs the command, when it joined; else `user:cli` (built in phase C, 11.9).
+4. A join notice wakes the lead (built; a setting to make it inbox-only is not built).
+5. Policy `open` (as today).
+6. ASCII lowercase names (built).
+
+### 11.6 Phases
+
+| Phase | Content | Status |
+|---|---|---|
+| A | `nodes`, `@name`, `canonical`, identity from the shell, `lead`, `join`, `whoami`, `ls`, `show`, Claude send by `sessionId`, agy capture inside `join` | Built 2026-12-12: `tests/test_nodes.py`, fault rows `n *`. Live test 1 not run (needs "go"): a Claude lead, Codex and agy workers join with no id typed; a task round trip by `@name`; check `CODEX_THREAD_ID` and `/clear` |
+| B | `rename`, `move`, `role`, `rm`/`leave`, `prune`, `end`, `task reassign`, node lifecycle in the sweep, `bus doctor` node checks | Built 2026-12-12 (11.8): `tests/test_nodes_manage.py` `test_b_*`, fault rows `b *` |
+| C | Skill `bus` in ai-skills, the rule line, MCP tools `bus_list`, `bus_join`, `bus_leave`, `bus_node`, CLI auto sender, README, section 8 rewritten on nodes | Built 2026-12-12 (11.9): `test_c_*`, fault rows `c *`. After the Codex review (11.10): 368 tests pass on macOS (3 skipped); fault check 219 of 223 rows caught (the 4 misses are the Linux-only rows) |
+| D | `@workers`, `policy: group`, `bus log --follow`, `bus ls --watch`, `bus spawn` | Only when asked |
+
+### 11.7 Later: cross-device
+
+The node table is also the presence record of 9.7 gap 6. A node address gets a device part, `<device>/@name` (refused today by `split_address`). The bind stays on its device (9.1); a remote device sees only the name and the state. The group authority is the lead's device.
+
+### 11.8 Phase B: change and remove nodes
+
+Who may change a node: the node itself, its orchestrator (for its own workers), or the user (any `user:*` sender, that is a terminal). `bus role` and `bus prune` are for the user only; `bus end` is for the orchestrator itself or the user. Every change and its notices are one transaction; the notices are delivered after the commit.
+
+| Command | Does |
+|---|---|
+| `bus rename [NAME] NEW` | New name. The node row, its workers' `lead` and the open rows that name it (open tasks: creator, assignee, owner; queued and delivered messages) change together. The old name is gone at once. The lead and the workers get a notice |
+| `bus move [WORKER] LEAD\|none` | A worker gets another orchestrator, or none. The old lead, the new lead and the worker get a notice. An orchestrator is refused: use `bus role` or `bus join --lead` |
+| `bus role NAME orchestrator\|worker [--lead L]` | The user converts another node. Same rules as a conversion by `bus lead` or `bus join` (`ops._convert`) |
+| `bus rm [NAME]`, `bus leave` | Remove the node: its row goes to `archive.jsonl` and is deleted. Open tasks that it works on block the removal, unless one of: `--reassign TO` (queued: new assignee and a wake; claimed or later: cancelled, its worker is told, and TO gets a copy with the same creator), `--cancel`, `--force`. Its workers become unassigned; its lead and its workers get a notice |
+| `bus end [NAME] [--cancel-open]` | The orchestrator ends its group: its workers become unassigned and get a notice. `--cancel-open` cancels the open tasks that it created |
+| `bus prune [--apply]` | Remove the gone nodes that no open task names. Dry run unless `--apply` |
+| `bus task reassign ID TO [--force]` | The creator or the user gives a task to another session. A queued task gets the new assignee and a wake. A started task needs `--force`: it is cancelled and TO gets a copy |
+
+A removed node is gone (`delivery.liveness` gives False), so a task that it still owned (`--force`) becomes orphaned at lease end, and its creator is told.
+
+Lifecycle in the sweep (rule 2): a node whose session ended gets `gone_at` (cleared when the session is back). After `keep_gone_nodes` (default 2 days) with no open task that names it, the sweep removes it; its workers become unassigned and get a notice. A Codex node (liveness unknown) counts as gone when it made no bus call (`seen_at`) for `keep_gone_nodes`. Table `nodes` gets `gone_at` by migration.
+
+`bus doctor` node checks (`--apply` does only the safe fixes):
+
+| Check | Result | `--apply` |
+|---|---|---|
+| nodes | Counts by role, the nodes gone now | — |
+| gone nodes | Gone longer than `keep_gone_nodes`, no open tasks | Removes them |
+| headless workers | Workers whose lead is gone | Makes them unassigned |
+| stuck work | A gone node owns active tasks (fail). agy: run `bus join` again if the conversation is still open | — (use `bus rm NAME --reassign TO`) |
+| mcp claude/codex/agy | The agent-bus entry of each installed CLI; its `AGENT_BUS_DIR` must be this bus (fail) | — |
+| claude worker hooks | `bus hook pretool` and `bus hook stop` in the Claude settings | — |
+| codex sandbox | `workspace-write` without the bus folder in `writable_roots` (fail): Codex then uses `bus_join` in place of `bus join` | — |
+
+### 11.9 Phase C: one command set in every CLI
+
+- **Skill `bus`** (ai-skills `private/bus/`, was `agent-bus`): `/bus X ARGS` runs `bus X ARGS` in the session's own shell. It handles exit 3 (ask the user for the lead; a worker that runs a task uses `--lead none`), and the `rm`/`leave` choices. It also keeps the task-giving steps of the old `agent-bus` skill. agy loads no skills: the shared rules point to the `bus` commands.
+- **Rule line** (ai-skills `agent-rules.md`): a session that joined has a short address `@name`; the wake message gives it, and the session passes it as `me` when a tool shows it as unknown.
+- **MCP tools** for a shell that cannot run `bus` (a Codex sandbox, no PATH): `bus_list`, `bus_join(name, role, lead, label, take_over)`, `bus_leave(reassign, cancel, force)`, `bus_node(action: show|rename|move|end|rm, name, value, ...)`. They call only `ops` (the AST test `test_svc_front_ends_call_only_ops`). `bus_join` finds the session as the server detects it (Claude: registry `sessionId`; agy: conversation id); Codex passes `me="codex:<CODEX_THREAD_ID>"`. A missing lead choice is an error that lists the choices.
+- **CLI auto sender**: with no `--as`, a `bus` command run inside an agent session sends as that session's `@name` when it joined (`delivery.shell_native`, read only), else as `user:cli`. A joined session therefore cannot act as the user by mistake: `bus role` and `bus prune` then need `--as user:...`.
+
+### 11.10 Codex review of phases A–C (2026-12-12)
+
+Codex (gpt-6.1-sol, medium) reviewed the uncommitted phases A–C and the `bus` skill. All findings were fixed; tests `test_r_*`, fault rows `r *`.
+
+1. **Reassign was not atomic.** A started task was cancelled in one transaction and its copy made in a second. A copy that failed (a body over the limit) left a cancelled task and no copy. Now `task reassign`, `bus rm --reassign/--cancel` and `bus end --cancel-open` are each one transaction; notices and wakes are delivered after the commit.
+2. **`doctor --apply` used a stale node list.** After the prune of a gone orchestrator (which unassigns its workers), it tried to unassign them again and failed. It now reads the nodes again.
+3. **An unnamed Claude session that joined was not found by its MCP server.** Detection needed a registry name. It now takes the nearest live registry entry (`claude_session_pid`), and the server returns the node before the native name.
+4. **The hooks needed a native name.** An unnamed worker node could open `AskUserQuestion`, and its final question did not block its task. The hooks now also act for a session that joined as a node. A read-only query (`hooks.joined_node`) decides it, so a session that did not join still opens no bus (W4).
+5. **Skill text:** `--take-over` never takes a name from a live session; only from a gone or a Codex session.
+
+## 12. Sources
 
 - Claude Code cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging
 - Claude Code agent teams: https://code.claude.com/docs/en/agent-teams

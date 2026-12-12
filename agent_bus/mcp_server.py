@@ -14,7 +14,7 @@ import sys
 import threading
 
 from . import ops
-from .address import split_address
+from .address import NODE_PREFIX, is_node, split_address
 from .adapters import claude
 from .delivery import detect_identity
 from .oslayer import check_platform
@@ -53,6 +53,22 @@ TOOLS = [
          ("task_id", "state")),
     tool("task_cancel", "Cancel a task that you created. Its worker is told to stop.",
          {**TASK_ID, "note": {"type": "string"}}, ("task_id",)),
+    # Nodes (DESIGN.md 11). The same as the `bus` commands; use these when the shell cannot run `bus`.
+    tool("bus_list", "List the sessions that joined the bus (@name), as groups: role, lead, state now, open tasks."),
+    tool("bus_join", "This session joins the bus as @name. role: worker (default) or orchestrator. lead: the "
+                     "orchestrator's name, or none; no lead: the only live orchestrator. Codex: pass "
+                     "me=\"codex:<your thread id>\" (the CODEX_THREAD_ID variable in your shell).",
+         {"name": {"type": "string"}, "role": {"type": "string", "enum": ["worker", "orchestrator"]},
+          "lead": {"type": "string"}, "label": {"type": "string"}, "take_over": {"type": "boolean"}}),
+    tool("bus_leave", "This session leaves the bus. Its open tasks need reassign (a node or address), cancel or "
+                      "force.", {"reassign": {"type": "string"}, "cancel": {"type": "boolean"},
+                                 "force": {"type": "boolean"}}),
+    tool("bus_node", "Show or change a node. action: show, rename (value: the new name), move (value: the new "
+                     "lead or none), end (an orchestrator ends its group), rm (remove; reassign, cancel or force "
+                     "for its open tasks). name: the node, default yourself.",
+         {"action": {"type": "string", "enum": ["show", "rename", "move", "end", "rm"]}, "name": {"type": "string"},
+          "value": {"type": "string"}, "reassign": {"type": "string"}, "cancel": {"type": "boolean"},
+          "force": {"type": "boolean"}}, ("action",)),
 ]
 
 
@@ -118,24 +134,60 @@ class Server:
         if not self.detected and self.agent == "agy":
             # The agy token file can appear after the server starts (`bus agy-capture` runs later): try again.
             self.detected = detect_identity(self.agent, self.bus)
-        if self.detected:
-            return self.detected
+        node = self.node_address()  # first: an unnamed Claude session that joined has a node but no native name
+        if node or self.detected:
+            return node or self.detected
         declared = (args.get("me") or "").strip()
         if declared:
-            if not declared.startswith(f"{self.agent}:"):
-                raise BusError(f"me must start with '{self.agent}:'")
-            split_address(declared)  # same target rules as any address
+            if is_node(declared):  # a Codex worker passes its bus name (DESIGN.md 11)
+                node = self.bus.node(declared[1:])
+                if node is None or node["kind"] != self.agent:
+                    raise BusError(f"me={declared} is not a {self.agent} node: see `bus ls`")
+            elif not declared.startswith(f"{self.agent}:"):
+                raise BusError(f"me must start with '{self.agent}:' or be your @name")
+            else:
+                split_address(declared)  # same target rules as any address
             self.bus.log("self_declared", agent=self.agent, me=declared)
             return declared
         return f"{self.agent}:?"
+
+    def node_address(self) -> str | None:
+        """@name when the detected session joined as a node: Claude by its sessionId (stable over /rename),
+        agy by its conversation id."""
+        if self.claude_pid:
+            e = claude.entry_for_pid(self.claude_pid)
+            node = self.bus.node_by_native("claude", e["sessionId"]) if e and e.get("sessionId") else None
+        elif self.detected and self.detected.startswith("agy:"):
+            node = self.bus.node_by_native("agy", self.detected[4:])
+        else:
+            node = None
+        return NODE_PREFIX + node["name"] if node else None
+
+    def ident(self, me: str) -> dict:
+        """The calling session as `bus join` sees it: kind, native id, cwd, native addresses."""
+        if self.claude_pid:
+            e = claude.entry_for_pid(self.claude_pid)
+            if e and e.get("sessionId"):
+                return {"kind": "claude", "native_id": e["sessionId"], "cwd": e.get("cwd"),
+                        "raw": [f"claude:{e['name']}"] if e.get("name") else [], "display": e.get("name")}
+        if is_node(me):
+            n = self.bus.node(me[1:])
+            return {"kind": n["kind"], "native_id": n["native_id"], "cwd": n["cwd"], "raw": [], "display": me}
+        if ":" in me and not me.endswith(":?"):
+            kind, target = split_address(me)
+            return {"kind": kind, "native_id": target, "cwd": None, "raw": [me], "display": target}
+        raise BusError("this session's address is unknown: Codex passes me=\"codex:<thread id>\" "
+                       "(echo $CODEX_THREAD_ID); agy runs `bus agy-capture` first")
 
     def call(self, name, args) -> object:
         b, me, d = self.bus, self.me(args), self.deliver
         if self.timer_thread is None or not self.timer_thread.is_alive():  # no timer (AGENT_BUS_TIMER=0, tests)
             maybe_sweep(b, deliver=d)
         if name == "bus_whoami":
+            node = b.node(me[1:]) if is_node(me) else None
             return {"address": me, "detected": bool(self.detected), "agent": self.agent, "bus_dir": str(b.root),
-                    "device": b.settings.device_id}
+                    "device": b.settings.device_id,
+                    "node": {k: node[k] for k in ("name", "role", "lead", "label")} if node else None}
         if name == "bus_send":
             return ops.send_message(b, me, args["to"], args["text"], task_id=args.get("task_id"), deliver=d)
         if name == "bus_inbox":
@@ -155,6 +207,39 @@ class Server:
             return ops.update_task(b, me, args["task_id"], args["state"], args.get("note", ""), args.get("report"), deliver=d)
         if name == "task_cancel":
             return ops.cancel_task(b, me, args["task_id"], args.get("note", ""), deliver=d)
+        if name == "bus_list":
+            return [{k: n[k] for k in ("address", "kind", "role", "lead", "label", "state", "cwd", "open_tasks")}
+                    for n in ops.list_nodes(b)]
+        if name == "bus_join":
+            ident = self.ident(me)
+            try:
+                if args.get("role") == "orchestrator":
+                    r = ops.lead(b, ident, args.get("name"), args.get("label"), bool(args.get("take_over")), deliver=d)
+                else:
+                    r = ops.join(b, ident, args.get("name"), lead=args.get("lead"), label=args.get("label"),
+                                 take_over=bool(args.get("take_over")), deliver=d)
+            except ops.NeedLead as e:
+                raise BusError(f"{e}. Choices: {', '.join(e.options) or 'none'}") from None
+            return r
+        if name == "bus_leave":
+            return ops.remove(b, me, None, args.get("reassign"), bool(args.get("cancel")), bool(args.get("force")),
+                              deliver=d)
+        if name == "bus_node":
+            act, node, value = args["action"], args.get("name"), args.get("value")
+            if act == "show":
+                return ops.show_node(b, node or me)
+            if act in ("rename", "move") and not value:
+                raise BusError(f"bus_node {act} needs value")
+            if act == "rename":
+                return ops.rename(b, me, node, value, deliver=d)
+            if act == "move":
+                return ops.move(b, me, node, value, deliver=d)
+            if act == "end":
+                return ops.end_group(b, me, node, deliver=d)
+            if act == "rm":
+                return ops.remove(b, me, node, args.get("reassign"), bool(args.get("cancel")), bool(args.get("force")),
+                                  deliver=d)
+            raise BusError(f"unknown bus_node action {act!r}")
         raise BusError(f"unknown tool {name}")
 
     def handle(self, req):

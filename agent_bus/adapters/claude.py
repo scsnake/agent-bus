@@ -64,10 +64,20 @@ def claude_key_file(pid, sock: str) -> Path:
     return claude_sessions_dir() / names[0]  # the error names the exact-path file
 
 
+def entry_by_session(session_id: str) -> dict | None:
+    """The live registry entry with this sessionId (a node binds it: stable over /rename)."""
+    hits = find_entries(lambda e: e.get("sessionId") == session_id and e.get("messagingSocketPath"))
+    return hits[0] if hits else None
+
+
 def send_claude(name: str, text: str, sender: str) -> str:
     e = claude_entry(name)
     if e is None:
         raise BusError(f"no live Claude session named {name!r}")
+    return post_entry(e, text, sender, f"Claude session {name}")
+
+
+def post_entry(e: dict, text: str, sender: str, what: str) -> str:
     sock = e["messagingSocketPath"]
     key = claude_key_file(e["pid"], sock)
     with open(key, encoding="utf-8") as f:
@@ -76,7 +86,7 @@ def send_claude(name: str, text: str, sender: str) -> str:
              {"type": "user", "message": {"role": "user", "content": text}, "from": f"agent-bus:{sender}"}]
     # A Unix socket on macOS and Linux, a named pipe on Windows (DESIGN.md 10.2 W4).
     oslayer.post_local(sock, "".join(json.dumps(x) + "\n" for x in lines).encode("utf-8"), timeout=10)
-    return f"posted to Claude session {name}"
+    return f"posted to {what}"
 
 
 def send(bus: Bus, target: str, text: str, sender: str) -> str:
@@ -86,6 +96,50 @@ def send(bus: Bus, target: str, text: str, sender: str) -> str:
 def liveness(bus: Bus, target: str) -> bool:
     return claude_entry(target) is not None
 
+
+# ---------- nodes: the native id is the registry sessionId (DESIGN.md 11) ----------
+
+def send_native(bus: Bus, native_id: str, text: str, sender: str) -> str:
+    e = entry_by_session(native_id)
+    if e is None:
+        raise BusError(f"no live Claude session with session id {native_id}")
+    return post_entry(e, text, sender, f"Claude session {e.get('name') or native_id}")
+
+
+def liveness_native(bus: Bus, native_id: str) -> bool:
+    return entry_by_session(native_id) is not None
+
+
+def state_native(bus: Bus, native_id: str) -> str | None:
+    """The registry status (idle, busy, shell) of a live session, or None."""
+    e = entry_by_session(native_id)
+    return (e.get("status") or "live") if e else None
+
+
+def native_of(bus: Bus, target: str) -> str | None:
+    """The sessionId of the live session that claude:<target> names, or None."""
+    e = claude_entry(target)
+    return e.get("sessionId") if e else None
+
+
+def entry_for_pid(pid) -> dict | None:
+    """The live registry entry of this Claude process (its start time checked), or None."""
+    try:
+        with open(claude_sessions_dir() / f"{pid}.json", encoding="utf-8") as fh:
+            e = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return e if isinstance(e, dict) and entry_alive(e) else None
+
+
+def shell_identity(bus: Bus, pid: int, env=None, allow_subagent: bool = False) -> dict:
+    """The Claude session whose process (pid, from the parent chain) runs this shell command."""
+    e = entry_for_pid(pid)
+    if not e or not e.get("sessionId"):
+        raise BusError(f"no live Claude registry entry with a session id for process {pid}")
+    raw = [f"claude:{e['name']}"] if e.get("name") else []
+    return {"kind": KIND, "native_id": e["sessionId"], "cwd": e.get("cwd"), "raw": raw,
+            "display": e.get("name") or e["sessionId"]}
 
 # ---------- identity (G10) ----------
 
@@ -104,8 +158,9 @@ def claude_session_name(pid) -> str | None:
 
 
 def claude_session_pid() -> int | None:
-    """The PID of the Claude session that this process runs under, or None."""
-    return next((pid for pid, _ in oslayer.parent_chain() if claude_session_name(pid)), None)
+    """The PID of the nearest Claude session that this process runs under (a live registry entry, with a
+    name or not: an unnamed session can join the bus as a node), or None."""
+    return next((pid for pid, _ in oslayer.parent_chain() if entry_for_pid(pid)), None)
 
 
 def identity(bus: Bus | None = None) -> str | None:

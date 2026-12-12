@@ -6,13 +6,14 @@ folder checks run before the bus is opened, because opening it sets the folder m
 Each check has ok = True (passed), False (failed: exit 1) or None (information only, for example a CLI
 that is not installed on this device, or no OS timer: both are optional).
 """
+import json
 import os
 import subprocess
 import time
 from pathlib import Path
 
 from . import oslayer, timer
-from .store import Bus, Settings, bus_dir
+from .store import ACTIVE_TASK_STATES, Bus, Settings, bus_dir
 
 CLIS = ("claude", "codex", "agy")
 VERSION_TIMEOUT = 15  # seconds; a CLI that starts slowly (agy, the first run after an update)
@@ -77,8 +78,10 @@ def check_timer(runner, platform: str | None = None) -> dict:
 def check_bus(bus: Bus) -> list[dict]:
     out = []
     mode = bus.db.execute("PRAGMA journal_mode").fetchone()[0]
+    st = bus.status()
     out.append(check("bus.db", mode == "wal", f"journal_mode {mode}; " + ", ".join(
-        f"{table} {sum(v['count'] for v in counts.values())}" for table, counts in bus.status().items())))
+        f"{table} {sum(v['count'] for v in st[table].values())}" for table in ("tasks", "messages"))
+        + f", nodes {sum(st.get('nodes', {}).values())}"))
     last = bus.meta_get("last_sweep")
     age = None if last is None else bus.now() - float(last)
     late = age is None or age > 10 * bus.settings.sweep_every
@@ -88,8 +91,120 @@ def check_bus(bus: Bus) -> list[dict]:
     return out
 
 
-def run(root: Path | None = None, runner=None, now=time.time) -> dict:
-    """All checks. runner(cmd) -> (returncode, output) can be replaced in tests."""
+# ---------- nodes (DESIGN.md 11.8) ----------
+
+def check_nodes(bus: Bus, apply: bool = False) -> list[dict]:
+    """Gone nodes, headless workers, stuck work. apply: the safe fixes only (prune the gone nodes that have
+    no open tasks; unassign the workers whose lead is gone)."""
+    from . import ops
+    from .delivery import liveness
+    nodes = bus.nodes()
+    if not nodes:
+        return [check("nodes", None, "none: sessions join with `bus lead` or `bus join`")]
+    alive = {n["name"]: liveness(bus, f"@{n['name']}") for n in nodes}
+    roles = {r: sum(n["role"] == r for n in nodes) for r in bus.NODE_ROLES}
+    out = [check("nodes", None, f"{roles['orchestrator']} orchestrators, {roles['worker']} workers; "
+                                f"gone now: {', '.join('@' + k for k, v in alive.items() if v is False) or 'none'}")]
+    gone = ops.gone_nodes(bus, alive=lambda n: alive[n["name"]])
+    if gone:
+        done = ops.prune(bus, "user:doctor", apply=True)["removed"] if apply else []
+        out.append(check("gone nodes", None, f"gone longer than keep_gone_nodes, no open tasks: "
+                                             f"{', '.join('@' + n['name'] for n in gone)}; " +
+                         (f"removed {', '.join(done)}" if apply else "remove with `bus prune --apply` or doctor --apply")))
+        if apply:
+            nodes = bus.nodes()  # the prune removed nodes and unassigned their workers
+    headless = [n for n in nodes if n["role"] == "worker" and n["lead"] and alive.get(n["lead"], False) is False]
+    if headless:
+        if apply:
+            for n in headless:
+                ops.move(bus, "user:doctor", n["name"], "none")
+        out.append(check("headless workers", None, f"lead gone: {', '.join('@' + n['name'] for n in headless)}; " +
+                         ("unassigned" if apply else "unassign with doctor --apply, or `bus move NAME LEAD`")))
+    stuck = []
+    for n in nodes:
+        if alive[n["name"]] is False:
+            ids = [t["id"] for t in bus.owned_tasks(f"@{n['name']}", ACTIVE_TASK_STATES)]
+            if ids:
+                stuck.append(f"@{n['name']} owns {ids}" + (" (agy: run `bus join` again in that conversation if it"
+                                                            " is still open)" if n["kind"] == "agy" else ""))
+    if stuck:
+        out.append(check("stuck work", False, "; ".join(stuck) + ": give it to another node with "
+                                                                  "`bus rm NAME --reassign TO`"))
+    return out
+
+
+# ---------- the CLIs' bus setup ----------
+
+def _json(path: Path) -> dict | None:
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _toml(path: Path) -> dict | None:
+    try:
+        import tomllib
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, ImportError):
+        return None
+
+
+def mcp_entries(home: Path) -> dict:
+    """The agent-bus MCP entry of each CLI (None: no entry; "?": the config file cannot be read)."""
+    claude_dir = Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else home
+    codex_home = Path(os.environ.get("CODEX_HOME") or home / ".codex")
+    out = {}
+    for kind, path, get in (
+            ("claude", claude_dir / ".claude.json", lambda d: (d.get("mcpServers") or {}).get("agent-bus")),
+            ("codex", codex_home / "config.toml", lambda d: (d.get("mcp_servers") or {}).get("agent-bus")),
+            ("agy", home / ".gemini" / "config" / "mcp_config.json",
+             lambda d: (d.get("mcpServers") or {}).get("agent-bus"))):
+        d = (_toml if path.suffix == ".toml" else _json)(path) if path.exists() else {}
+        out[kind] = "?" if d is None else get(d)
+    return out
+
+
+def check_setup(root: Path, home: Path, installed: set[str]) -> list[dict]:
+    out = []
+    for kind, e in mcp_entries(home).items():
+        if kind not in installed:
+            continue
+        if e == "?":
+            out.append(check(f"mcp {kind}", None, "cannot read its config file"))
+        elif not e:
+            out.append(check(f"mcp {kind}", None, "no agent-bus entry: its sessions have no bus tools"))
+        elif (e.get("env") or {}).get("AGENT_BUS_DIR") and \
+                Path(e["env"]["AGENT_BUS_DIR"]).expanduser().resolve() != root.resolve():
+            out.append(check(f"mcp {kind}", False, f"AGENT_BUS_DIR {e['env']['AGENT_BUS_DIR']} is not this bus "
+                                                   f"({root}): its sessions use another bus"))
+        elif e.get("disabled"):
+            out.append(check(f"mcp {kind}", None, "agent-bus entry is disabled"))
+        else:
+            out.append(check(f"mcp {kind}", True, "agent-bus entry found"))
+    if "claude" in installed:
+        claude_dir = Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else home / ".claude"
+        text = json.dumps((_json(claude_dir / "settings.json") or {}).get("hooks") or {})
+        missing = [k for k in ("pretool", "stop") if f"hook {k}" not in text]
+        out.append(check("claude worker hooks", None if missing else True,
+                         f"missing `bus hook {' and '.join(missing)}`: a Claude worker can wait on the user"
+                         if missing else "bus hook pretool and stop found"))
+    if "codex" in installed:
+        cfg = _toml(Path(os.environ.get("CODEX_HOME") or home / ".codex") / "config.toml") or {}
+        roots = [str(Path(r).expanduser()) for r in (cfg.get("sandbox_workspace_write") or {}).get("writable_roots") or []]
+        if cfg.get("sandbox_mode") == "workspace-write" and not any(
+                str(root).startswith(r.rstrip("/\\")) for r in roots):
+            out.append(check("codex sandbox", False, f"workspace-write cannot write {root}: add it to "
+                                                     "[sandbox_workspace_write] writable_roots, or Codex uses the "
+                                                     "bus_join tool in place of `bus join`"))
+        else:
+            out.append(check("codex sandbox", None, f"sandbox_mode {cfg.get('sandbox_mode') or 'not set'}"))
+    return out
+
+
+def run(root: Path | None = None, runner=None, now=time.time, apply: bool = False, home: Path | None = None) -> dict:
+    """All checks. runner(cmd) -> (returncode, output) can be replaced in tests. apply: the safe node fixes."""
     root = Path(root or bus_dir())
     runner = runner or run_cmd
     checks = check_folder(root)
@@ -110,9 +225,13 @@ def run(root: Path | None = None, runner=None, now=time.time) -> dict:
         else:
             try:
                 checks += check_bus(bus)
+                checks += check_nodes(bus, apply)
             finally:
                 bus.close()
     checks.append(check_timer(runner))
-    checks += [check_cli(name, runner) for name in CLIS]
+    clis = [check_cli(name, runner) for name in CLIS]
+    checks += clis
+    checks += check_setup(root, Path(home or Path.home()),
+                          {n for n, c in zip(CLIS, clis) if c["ok"] is not None})
     return {"device": device, "bus_dir": str(root), "ok": all(c["ok"] is not False for c in checks),
             "checks": checks}

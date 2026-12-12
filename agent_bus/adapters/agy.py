@@ -96,6 +96,38 @@ def liveness(bus: Bus, target: str) -> bool | None:
         return None
 
 
+# ---------- nodes: the native id is the conversation id (DESIGN.md 11) ----------
+
+def send_native(bus: Bus, native_id: str, text: str, sender: str) -> str:
+    return send_agy(native_id, text, sender, bus.root)
+
+
+def liveness_native(bus: Bus, native_id: str) -> bool | None:
+    return liveness(bus, native_id)
+
+
+def state_native(bus: Bus, native_id: str) -> str | None:
+    return "live" if liveness(bus, native_id) else None
+
+
+def native_of(bus: Bus, target: str) -> str:
+    return target
+
+
+def shell_identity(bus: Bus, pid: int, env=None, allow_subagent: bool = False) -> dict:
+    """agy: save the token file first (the old `bus agy-capture`), then bind the conversation. A subagent has
+    its own conversation id; it joins only with allow_subagent (a join there binds the subagent)."""
+    env = os.environ if env is None else env
+    root_conv = env.get("ANTIGRAVITY_ROOT_CONVERSATION_ID")
+    conv = env.get("ANTIGRAVITY_CONVERSATION_ID")
+    if root_conv and conv and root_conv != conv and not allow_subagent:
+        raise BusError("this is an agy subagent (its conversation is not the root conversation): run the "
+                       "command in the main conversation, or add --subagent to bind this subagent")
+    cap = agy_capture(bus.root, env)
+    return {"kind": KIND, "native_id": cap["conversation"], "cwd": os.getcwd(), "raw": [cap["address"]],
+            "display": cap["conversation"]}
+
+
 def identity(bus: Bus | None = None) -> str | None:
     """agy:<conversation> of a token file whose PID is a parent agy process, and whose START (when the file
     has it) is that process's start time. So a file left by an old agy whose PID came back does not name

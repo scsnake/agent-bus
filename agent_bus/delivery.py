@@ -6,7 +6,7 @@ address kind, so it does not change when a CLI is added.
 import sqlite3
 
 from . import adapters
-from .address import header, split_address
+from .address import check_address, header, is_node, split_address
 from .store import MAX_MESSAGE_CHARS, Bus, BusError
 
 CUT_MARK = " [... cut]"
@@ -24,22 +24,78 @@ def pointer_text(sender: str, recipient: str, msg_id: str, task_id=None) -> str:
 def deliver_raw(bus: Bus, recipient: str, text: str, sender: str, msg_id: str | None = None, task_id=None) -> str:
     """The one place where a message leaves the bus. Every address is local today. A cross-device relay
     (DESIGN.md 9.8) plugs in here for addresses with a device part; tasks also need the authority model of 9.7."""
-    kind, target = split_address(recipient)
-    adapter = adapters.get(kind)
+    node = resolve_node(bus, recipient) if is_node(recipient) else None
+    adapter = adapters.get(node["kind"] if node else split_address(recipient)[0])
     if adapter.ARGV_TEXT and bus.settings.argv_text == "pointer":  # the text would be in process arguments
         if msg_id is None:
             raise BusError("pointer mode needs the message id")
         text = pointer_text(sender, recipient, msg_id, task_id)
-    return adapter.send(bus, target, text, sender)
+    if node:
+        return adapter.send_native(bus, node["native_id"], text, sender)
+    return adapter.send(bus, split_address(recipient)[1], text, sender)
+
+
+def resolve_node(bus: Bus, address: str) -> dict:
+    """The node row of an @name address (DESIGN.md 11)."""
+    node = bus.node(address[1:])
+    if node is None:
+        raise BusError(f"no node {address}: see `bus ls`")
+    return node
 
 
 def liveness(bus: Bus, address: str) -> bool | None:
     """True or False when known; None when this CLI gives no way to tell (Codex)."""
     try:
+        if is_node(address):
+            node = bus.node(address[1:])
+            if node is None:  # removed (bus rm --force): its tasks are orphaned at lease end
+                return False
+            return adapters.get(node["kind"]).liveness_native(bus, node["native_id"])
         kind, target = split_address(address)
     except BusError:
         return None
     return adapters.get(kind).liveness(bus, target)
+
+
+def node_state(bus: Bus, node: dict) -> str | None:
+    """A short state for `bus ls`: idle, busy, shell or live; None when gone; "?" when unknown (Codex)."""
+    a = adapters.get(node["kind"])
+    st = a.state_native(bus, node["native_id"])
+    if st is None and a.liveness_native(bus, node["native_id"]) is None:
+        return "?"
+    return st
+
+
+def shell_identity(bus: Bus, env=None, chain=None, allow_subagent: bool = False) -> dict:
+    """The agent session that runs this shell command (`bus join`, `bus lead`, `bus whoami`)."""
+    kind, pid = adapters.shell_session(chain)
+    return adapters.get(kind).shell_identity(bus, pid, env, allow_subagent)
+
+
+def shell_native(env=None, chain=None) -> tuple[str, str] | None:
+    """(kind, native id) of the agent session that runs this command, read only (no agy token write), or
+    None outside an agent session. For the CLI's default sender."""
+    import os
+    env = os.environ if env is None else env
+    try:
+        kind, pid = adapters.shell_session(chain)
+    except BusError:
+        return None
+    if kind == "claude":
+        e = adapters.claude.entry_for_pid(pid)
+        native = e.get("sessionId") if e else None
+    elif kind == "codex":
+        native = env.get(adapters.codex.THREAD_VAR)
+    else:
+        native = env.get("ANTIGRAVITY_CONVERSATION_ID")
+    return (kind, native) if native else None
+
+
+def native_address_of(bus: Bus, address: str) -> tuple[str, str | None]:
+    """(kind, native id) of a native address; the id is None when it cannot be known now (a Claude name
+    with no live session)."""
+    kind, target = split_address(address)
+    return kind, adapters.get(kind).native_of(bus, target)
 
 
 def detect_identity(agent: str, bus: Bus | None = None) -> str | None:
@@ -57,7 +113,7 @@ def queue_message(bus: Bus, sender: str, recipient: str, text: str, task_id=None
     The limit (MAX_MESSAGE_CHARS) is on the text. The `[bus from ...]` header comes on top of it, so a
     text of exactly the limit is accepted (README: bus_send takes up to 4096 characters).
     """
-    split_address(recipient)
+    check_address(recipient)
     head = f"{header(sender, task_id)} "
     if len(text) > MAX_MESSAGE_CHARS:
         if not cut:

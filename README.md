@@ -126,11 +126,40 @@ The package has no runtime dependencies. It uses only the Python standard librar
 - Codex: the thread id, or the exact session name. Codex cannot detect its own address (see [Limits](#limits)). The wake message tells the worker its address, and the worker passes it as `me`.
 - agy: the conversation id. `bus agy-capture` prints it.
 
+### Session names and groups (nodes)
+
+A session can join the bus under a short name. Its address is then `@name`. The name is bound to the session's own id, so a Claude `/rename` does not break its tasks. Sessions that did not join keep their native addresses.
+
+Run these commands in the agent session itself: ask the agent to run them in its shell, or use the `bus` skill (`/bus join`, in Claude Code and Codex). The bus finds the session from the shell's parent process, so nobody types an id.
+
+```sh
+bus lead boss                   # this session becomes orchestrator @boss
+bus join api --lead boss        # this session becomes worker @api of @boss
+bus ls                          # the groups: role, lead, state now, open tasks
+bus show api                    # one node: binding, open tasks, unread messages, last delivery error
+bus whoami                      # this session's address and node
+```
+
+| Command | Does |
+|---|---|
+| `bus lead [NAME]`, `bus join [NAME] [--lead L\|none]` | Join as orchestrator or worker. No name: `<folder>-<cli>`. `join` with no `--lead` picks the only live orchestrator; with none or several it exits with code 3 and lists the choices |
+| `bus rename [NAME] NEW` | New name. Open tasks and messages move to it |
+| `bus move [WORKER] LEAD\|none` | Put a worker under another orchestrator, or make it unassigned |
+| `bus rm [NAME]`, `bus leave` | Remove a node. Open tasks block it, unless `--reassign TO`, `--cancel` or `--force` |
+| `bus end [NAME]` | An orchestrator ends its group: its workers become unassigned |
+| `bus role NAME orchestrator\|worker` | The user converts another node (from a terminal) |
+| `bus prune [--apply]` | Remove gone nodes with no open tasks (dry run unless `--apply`) |
+| `bus task reassign ID TO [--force]` | Give a task to another session. A started task needs `--force`: it is cancelled and TO gets a copy |
+
+A node may change itself, and an orchestrator may change its own workers. Other changes need the user, from a terminal. Each change sends a notice to the sessions it affects. The sweep removes a node that is gone for `keep_gone_nodes` and that no open task names.
+
+agy: in a new conversation, `bus join` asks the agent to run `bus agy-capture` first. Codex in a `workspace-write` sandbox that cannot write the bus folder: use the `bus_join` tool (`bus doctor` shows this).
+
 ### Give tasks from one session
 
 Example prompt to a Claude Code session:
 
-> Use the agent-bus tools. Give task 1 to `codex:<thread>`: add tests for `calc.py`. Give task 2 to `agy:<conversation>`: write the README, after task 1. Wait for the reports, then check the result.
+> Use the agent-bus tools. Give task 1 to `@api`: add tests for `calc.py`. Give task 2 to `agy:<conversation>`: write the README, after task 1. Wait for the reports, then check the result.
 
 Each worker gets a wake message. It calls `task_claim`, does the work, and calls `task_update`.
 
@@ -148,12 +177,16 @@ Each worker gets a wake message. It calls `task_claim`, does the work, and calls
 | `task_claim` | Claim a queued task that was given to you |
 | `task_update` | Report: `running`, `blocked`, `done` or `failed`, with a note and an optional long report |
 | `task_cancel` | Cancel a task that you created. The worker is told to stop |
+| `bus_list` | List the nodes as groups: role, lead, state now, open tasks |
+| `bus_join` | Join the bus as `@name` (role worker or orchestrator). For a shell that cannot run `bus join` |
+| `bus_leave` | This session leaves the bus (`reassign`, `cancel` or `force` for its open tasks) |
+| `bus_node` | Show, rename, move, end or remove a node |
 
 Each tool also takes `me`. It is used only when the server cannot detect the session's address.
 
 ### Command line
 
-The same functions are in the `bus` command (`bus ...`). The default sender is `user:cli`. Change it with `--as`.
+The same functions are in the `bus` command (`bus ...`). The default sender is the `@name` of the agent session that runs the command, when it joined the bus; else `user:cli`. Change it with `--as`.
 
 ```sh
 bus status                      # counts by state, oldest record of each state
@@ -164,7 +197,8 @@ bus --as claude:<name> inbox    # unacknowledged messages to that address
 bus --as claude:<name> ack <message id>
 bus sweep --dry-run             # show what the sweep would do
 bus gc                          # report folders with no task (dry run)
-bus doctor                      # check settings, folder access, bus.db, the timer and the CLIs
+bus doctor                      # check settings, folder access, bus.db, nodes, the timer, the CLIs and their bus setup
+bus doctor --apply              # also the safe fixes: remove gone nodes, unassign workers whose lead is gone
 ```
 
 ### Claude Code hooks (optional)
@@ -233,6 +267,7 @@ Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are i
 | `max_attempts` | 5 | Delivery attempts before a message waits for its end |
 | `lock_ttl` | 120 | Sweep lock end after its last renewal (minimum 80) |
 | `argv_text` | `"pointer"` | Codex and agy sends: `"pointer"` puts only the sender, the ids and the recipient's address in the command arguments, and the agent reads the text with `bus_inbox`. `"full"` puts the whole text there (see [Security](#security)) |
+| `keep_gone_nodes` | 172800 | Remove a node this long after its session ended (Codex: after its last bus call), when no open task names it |
 | `device_id` | `"local"` | This device's name for cross-device delivery (not used yet). 1 to 32 of `a`–`z`, `0`–`9` and `-`, not `-` first |
 
 Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AGENT_BUS_TIMER=0` (no sweep timer in the MCP server).
@@ -254,7 +289,7 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 - **Do not rename a Claude worker during a task.** The bus stores the address `claude:<name>` in the task. After `/rename`, the session gets a new address, but the task still has the old one. The worker's `task_update` calls then fail, its inbox misses messages to the old name, and the sweep can orphan the task. Rename a session only when it owns no open task.
 - **Codex liveness is unknown.** A Codex task is orphaned only `orphan_hard` (1 h) after its lease ends.
 - **Approvals.** In default permission modes, each bus tool call can ask for approval. Unattended teams need an allow-list for the `agent-bus` tools.
-- **Not built yet:** an install and uninstall script, the version checks of `bus doctor` (DESIGN.md section 1.1, rule 5), a sender allow list (rule 6), a team start command (section 8), cross-device delivery (section 9), worktrees for parallel edits, and loop limits.
+- **Not built yet:** an install and uninstall script, the version checks of `bus doctor` (DESIGN.md section 1.1, rule 5), a sender allow list (rule 6), starting new sessions from the bus (`bus spawn`, section 8.2), cross-device delivery (section 9), worktrees for parallel edits, and loop limits.
 
 ## Uninstall
 

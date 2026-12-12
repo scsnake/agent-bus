@@ -21,13 +21,14 @@ session address, the question) and opens the bus only when it may act.
 """
 import json
 import re
+import sqlite3
 import traceback
 from pathlib import Path
 
 from .adapters import claude
 from .address import routable
 from .ops import update_task
-from .store import MAX_MESSAGE_CHARS, Bus, BusError
+from .store import MAX_MESSAGE_CHARS, Bus, BusError, bus_dir
 
 ASK_TOOLS = ("AskUserQuestion",)
 QUESTION_TAIL = 400  # a question in the last 400 characters of the turn's text
@@ -60,17 +61,44 @@ def question_tasks(tasks: list[dict], text: str) -> list[dict]:
     return named or [max(tasks, key=lambda t: (t["updated_at"], t["id"]))]
 
 
+def joined_node(session_id: str | None) -> bool:
+    """True when this Claude session joined the bus as a node. A read-only query, not a Bus: the hooks run in
+    every session, and only a possible action may open the bus (agy review W4)."""
+    if not session_id:
+        return False
+    db = bus_dir() / "bus.db"
+    if not db.exists():
+        return False
+    try:
+        con = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            return con.execute("SELECT 1 FROM nodes WHERE kind = 'claude' AND native_id = ?",
+                               (session_id,)).fetchone() is not None
+        finally:
+            con.close()
+    except sqlite3.Error:  # no nodes table yet, or locked: no node
+        return False
+
+
 def pretool_address(data: dict) -> str | None:
-    """The session address when the hook may act (the tool is a question dialog), else None. No bus."""
+    """The session address when the hook may act (the tool is a question dialog), else None. No bus.
+    "": no native name, but the session joined as a node (pretool looks the node up)."""
     if data.get("tool_name") not in ASK_TOOLS:
         return None
-    return session_address(data.get("session_id"))
+    sid = data.get("session_id")
+    return session_address(sid) or ("" if joined_node(sid) else None)
+
+
+def node_or(bus: Bus, session_id: str | None, address: str | None) -> str | None:
+    """@name when this Claude session joined as a node (its tasks name the node), else the address."""
+    node = bus.node_by_native("claude", session_id) if session_id else None
+    return f"@{node['name']}" if node else address
 
 
 def pretool(bus: Bus, data: dict, address: str | None = None) -> dict | None:
     if data.get("tool_name") not in ASK_TOOLS:
         return None
-    address = address or session_address(data.get("session_id"))
+    address = node_or(bus, data.get("session_id"), address or session_address(data.get("session_id")) or None)
     tasks = bus.owned_tasks(address, ("claimed", "running", "blocked")) if address else []
     if not tasks:
         return None
@@ -136,8 +164,9 @@ def last_text(records: list[dict]) -> str:
 
 def stop_plan(data: dict) -> tuple[str, str] | None:
     """(address, question text) when the Stop hook may act, else None. Needs no bus."""
-    address = session_address(data.get("session_id"))
-    if not address:
+    sid = data.get("session_id")
+    address = session_address(sid) or ("" if joined_node(sid) else None)  # "": a node with no native name
+    if address is None:
         return None
     if data.get("background_tasks"):  # background work wakes the session again: it is not waiting on anyone
         return None
@@ -155,6 +184,9 @@ def stop(bus: Bus, data: dict, deliver=None, plan: tuple[str, str] | None = None
     if not plan:
         return []
     address, text = plan
+    address = node_or(bus, data.get("session_id"), address or None)
+    if not address:
+        return []
     tasks = question_tasks(bus.owned_tasks(address, ("claimed", "running")), text)
     room = MAX_MESSAGE_CHARS - len(AUTO_PREFIX) - len(CUT) - 300  # 300: notice header and prefix
     # Keep the end: the question is there.
@@ -181,7 +213,7 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
             return 0
         if kind == "pretool":
             address = pretool_address(data)
-            if address:
+            if address is not None:
                 b = b or Bus()
                 out = pretool(b, data, address)
                 if out:

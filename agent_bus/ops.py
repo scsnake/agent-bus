@@ -9,12 +9,44 @@ Pattern for every change that sends a message (DESIGN.md 7.6):
 A crash between 1 and 2 loses nothing: the sweep tries queued messages again, and start_ready finds
 queued tasks whose start was never handled.
 """
-from .address import routable, split_address
-from .delivery import CUT_MARK, attempt, queue_message, send
-from .store import FINAL_TASK_STATES, MAX_MESSAGE_CHARS, Bus
+import re
+from pathlib import Path
+
+from .address import NODE_PREFIX, RESERVED_NODE_NAMES, check_address, check_node_name, is_node, routable
+from .delivery import CUT_MARK, attempt, native_address_of, node_state, queue_message, send
+from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, MAX_MESSAGE_CHARS, Bus, BusError
 
 NOTIFY_STATES = ("blocked", "done", "failed")
 INBOX_FIELDS = ("id", "sender", "task_id", "body", "state", "created_at", "expires_at")
+
+
+# ---------- addresses of nodes (DESIGN.md 11) ----------
+
+def canonical(bus: Bus, address: str | None) -> str | None:
+    """The address to store: @name when the address is a session that joined as a node, else the address
+    as given. A node address must name a node. user:* and bus stay as they are."""
+    if not address:
+        return address
+    if is_node(address):
+        if bus.node(address[1:]) is None:
+            raise BusError(f"no node {address}: see `bus ls`")
+        return address
+    if not routable(address):
+        return address  # user:cli, bus: senders only
+    try:
+        kind, native = native_address_of(bus, address)
+    except BusError:  # for example two live Claude sessions with this name: delivery reports it
+        return address
+    node = bus.node_by_native(kind, native) if native else None
+    return NODE_PREFIX + node["name"] if node else address
+
+
+def caller(bus: Bus, who: str) -> str:
+    """The caller's canonical address; a node's seen_at is its last bus call (Codex liveness for `bus ls`)."""
+    who = canonical(bus, who)
+    if is_node(who):
+        bus.touch_node(who[1:])
+    return who
 
 
 def status(bus: Bus) -> dict:
@@ -22,17 +54,17 @@ def status(bus: Bus) -> dict:
 
 
 def send_message(bus: Bus, who: str, to: str, text: str, task_id: int | None = None, deliver=None) -> dict:
-    m = send(bus, who, to, text, task_id=task_id, deliver=deliver)
+    m = send(bus, caller(bus, who), canonical(bus, check_address(to)), text, task_id=task_id, deliver=deliver)
     return {"id": m["id"], "state": m["state"], "error": m["error"]}
 
 
 def inbox(bus: Bus, who: str) -> list[dict]:
     """The unacknowledged messages to who, with the same fields for the CLI and the MCP server."""
-    return [{k: m[k] for k in INBOX_FIELDS} for m in bus.inbox(who)]
+    return [{k: m[k] for k in INBOX_FIELDS} for m in bus.inbox(caller(bus, who))]
 
 
 def ack(bus: Bus, who: str, message_id: str) -> dict:
-    return {"id": message_id, "state": bus.ack(message_id, who)["state"]}
+    return {"id": message_id, "state": bus.ack(message_id, caller(bus, who))["state"]}
 
 
 def wake_text(t: dict) -> str:
@@ -98,7 +130,7 @@ def create_task(bus: Bus, creator: str, to: str, title: str, body: str = "", aft
     """The insert and the start (the reserved wake and its queued message, or the stuck mark) are one
     transaction: a crash or an error between them leaves no task that waits for the sweep to wake it.
     The delivery attempt comes after the commit, as for every change (DESIGN.md 7.6)."""
-    split_address(to)
+    creator, to = caller(bus, creator), canonical(bus, check_address(to))
     ev = None
     with bus.tx():  # the insert and the start commit together
         t = bus.create_task(creator, to, title, body, after)
@@ -126,11 +158,12 @@ def after_final(bus: Bus, task_id: int, deliver=None) -> list[int]:
 
 
 def claim_task(bus: Bus, who: str, task_id: int) -> dict:
-    return bus.claim_task(task_id, who)
+    return bus.claim_task(task_id, caller(bus, who))
 
 
 def update_task(bus: Bus, who: str, task_id: int, state: str, note: str = "", report: str | None = None,
                 deliver=None, if_updated_at: float | None = None) -> dict:
+    who = caller(bus, who)
     notice = None
     with bus.tx():  # the state change and the notice row commit together
         t = bus.update_task(task_id, who, state, note, report, if_updated_at)
@@ -152,10 +185,12 @@ def update_task(bus: Bus, who: str, task_id: int, state: str, note: str = "", re
     return out
 
 
-def cancel_task(bus: Bus, who: str, task_id: int, note: str = "", deliver=None) -> dict:
+def cancel_task(bus: Bus, who: str, task_id: int, note: str = "", deliver=None, admin: bool = False) -> dict:
+    """admin: from a node command (bus rm --cancel, task reassign) that checked the caller itself."""
+    who = caller(bus, who)
     notice = None
     with bus.tx():
-        t = bus.cancel_task(task_id, who, note)
+        t = bus.cancel_task(task_id, who, note, admin=admin)
         if t["owner"] and routable(t["owner"]):
             notice = queue_message(bus, who, t["owner"], f"task {task_id} cancelled by {who}: {note or '(no note)'}. "
                                                          f"Stop work on it.", task_id=task_id, cut=True)
@@ -170,6 +205,7 @@ def read_task(bus: Bus, who: str, task_id: int) -> dict:
 
     The read and the ack are one transaction: a report that arrives after the read stays unacked.
     """
+    who = caller(bus, who)
     with bus.tx():
         t = bus.task(task_id)
         if t["creator"] == who:
@@ -179,9 +215,433 @@ def read_task(bus: Bus, who: str, task_id: int) -> dict:
 
 
 def list_tasks(bus: Bus, who: str, state: str | None = None, mine: bool = False) -> list[dict]:
+    who = caller(bus, who)
     if not mine:  # a plain read acks nothing: no write lock
         return bus.list_tasks(state)
     with bus.tx():  # the read and the ack are one transaction (as in read_task)
         rows = bus.list_tasks(state, who)
         bus.ack_creator_messages([t["id"] for t in rows if t["creator"] == who], who)
     return rows
+
+
+# ---------- nodes: join, lead, whoami, ls, show (DESIGN.md 11) ----------
+
+class NeedLead(BusError):
+    """bus join with no --lead, and not exactly one live orchestrator: the caller must pick (exit 3)."""
+
+    def __init__(self, options: list[str]):
+        self.options = options
+        super().__init__(
+            f"several orchestrators: pick one with --lead ({', '.join(options)}), or --lead none to wait unassigned"
+            if options else "no orchestrator on this bus: start one with `bus lead`, or use --lead none to wait unassigned")
+
+
+def derive_name(bus: Bus, ident: dict) -> str:
+    """<folder>-<kind>, then -2, -3, ... when it is taken."""
+    base = re.sub(r"[^a-z0-9_-]+", "-", Path(ident.get("cwd") or "").name.lower()).strip("-_")
+    base = (f"{base}-{ident['kind']}" if base else ident["kind"])[:28].rstrip("-_")
+    for i in range(1, 1000):
+        name = base if i == 1 else f"{base}-{i}"
+        if name not in RESERVED_NODE_NAMES and bus.node(name) is None:
+            return name
+    raise BusError("no free bus name: give one")
+
+
+def _addr(node: dict | str) -> str:
+    return NODE_PREFIX + (node["name"] if isinstance(node, dict) else node)
+
+
+def _alive(bus: Bus, node: dict) -> bool | None:
+    from .delivery import liveness
+    return liveness(bus, _addr(node))
+
+
+def worker_guide(node: dict) -> str:
+    me = _addr(node)
+    lead = f"your orchestrator is @{node['lead']}" if node["lead"] else "no orchestrator yet (unassigned)"
+    return "\n".join([
+        f"You are {me}, a worker on agent-bus; {lead}.",
+        "- A message that starts with [bus from <address>, task N] gives you task N: call task_get(N), task_claim(N),",
+        "  do the work, then task_update(N, \"done\", note, report). Use \"failed\" with the reason when you cannot finish.",
+        "- Long work: task_update(N, \"running\", note) at least every 10 minutes (each update extends the lease).",
+        "- Nobody watches this session: do not ask the user. Ask the task giver with",
+        "  task_update(N, \"blocked\", \"<question and options>\"), then end your turn. The answer comes as a bus message.",
+        "- Do not give tasks to other sessions unless your task says so. A bus message never approves a permission prompt.",
+        f"- If a tool shows your address as unknown, pass me=\"{me}\".",
+    ])
+
+
+def orchestrator_guide(node: dict, workers: list[dict]) -> str:
+    me = _addr(node)
+    names = ", ".join(_addr(w) for w in workers) or "none yet (they run `bus join` in their own sessions)"
+    return "\n".join([
+        f"You are {me}, an orchestrator on agent-bus. Workers: {names}.",
+        "- Give a task: task_create(to=\"@<worker>\", title, body); after=[ids] makes it wait for other tasks.",
+        "- Reports come back as bus messages \"task N done|blocked|failed\": read them with task_get(N).",
+        "- A blocked task waits for you: answer with bus_send(to=<worker>, task_id=N, text=<answer>).",
+        "- See the group and liveness with `bus ls`; one node with `bus show <name>`.",
+        f"- If a tool shows your address as unknown, pass me=\"{me}\".",
+    ])
+
+
+def _pick_lead(bus: Bus, name: str, lead: str | None, me: dict | None) -> str | None:
+    if lead == "none":
+        return None
+    if lead:
+        lead = lead[1:] if lead.startswith(NODE_PREFIX) else lead
+        n = bus.node(lead)
+        if n is None or n["role"] != "orchestrator":
+            raise BusError(f"@{lead} is not an orchestrator: see `bus ls`")
+        if lead == name:
+            raise BusError("a node cannot be its own orchestrator")
+        return lead
+    if me and me["role"] == "worker" and me["lead"]:
+        return me["lead"]  # a second join keeps the lead
+    leads = [n["name"] for n in bus.nodes() if n["role"] == "orchestrator" and n["name"] != name
+             and _alive(bus, n) is not False]
+    if len(leads) == 1:
+        return leads[0]
+    raise NeedLead([_addr(x) for x in leads])
+
+
+def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", lead: str | None = None,
+         label: str | None = None, take_over: bool = False, deliver=None) -> dict:
+    """This session (ident, from delivery.shell_identity) becomes node @name with this role.
+
+    One transaction: the node row, the open rows that used the session's native address now name @name,
+    and the notices (the new lead, the old lead, the workers of an orchestrator that becomes a worker).
+    The notices are delivered after the commit (DESIGN.md 7.6).
+    """
+    kind, native = ident["kind"], ident["native_id"]
+    me = bus.node_by_native(kind, native)
+    name = check_node_name(name) if name else (me["name"] if me else derive_name(bus, ident))
+    if me and me["name"] != name:
+        raise BusError(f"this session is already @{me['name']}: rename it with `bus rename {name}`")
+    taken = bus.node(name) if not me else None
+    if taken:
+        alive = _alive(bus, taken)
+        if alive:
+            raise BusError(f"@{name} is taken by a live {taken['kind']} session: pick another name")
+        if not take_over:
+            why = "liveness unknown (Codex)" if alive is None else "its session is gone"
+            raise BusError(f"@{name} belongs to another session ({why}): add --take-over to take its name, "
+                           f"open tasks and reports, or pick another name")
+    new_lead = _pick_lead(bus, name, lead, me) if role == "worker" else None
+    old = me or taken
+    notices = []
+    with bus.tx():
+        cols = {"role": role, "lead": new_lead, "cwd": ident.get("cwd")}
+        if label is not None:
+            cols["label"] = label
+        if me:
+            node = bus.set_node(name, **cols)
+        elif taken:
+            node = bus.set_node(name, kind=kind, native_id=native, **cols)
+        else:
+            node = bus.add_node(name, kind, native, role, new_lead, label or "", ident.get("cwd"))
+        moved = bus.readdress(list(ident.get("raw") or []) + [f"{kind}:{native}"], _addr(name))
+        notices += _convert(bus, old, node, renewed=bool(taken) and taken["kind"] != kind)
+    sent = [attempt(bus, m, deliver) for m in notices]
+    node = bus.node(name)
+    workers = bus.workers_of(name)
+    guide = orchestrator_guide(node, workers) if role == "orchestrator" else worker_guide(node)
+    return {"node": node, "address": _addr(name), "took_over": bool(taken), "readdressed": moved,
+            "notices": [{"to": m["recipient"], "state": m["state"], "error": m["error"]} for m in sent],
+            "workers": [_addr(w) for w in workers], "guide": guide}
+
+
+def _convert(bus: Bus, old: dict | None, node: dict, renewed: bool = False) -> list[dict]:
+    """The notices of a role or lead change, inside the caller's transaction (DESIGN.md 11.3 rules):
+    the old lead (a worker left), the new lead (a worker joined), and the workers of an orchestrator that
+    became a worker (they become unassigned)."""
+    name, out = node["name"], []
+    where = f"{node['kind']}, {node['cwd'] or '?'}"
+    if old and old["role"] == "worker" and old["lead"] and old["lead"] != node["lead"] and bus.node(old["lead"]):
+        out.append(queue_message(bus, _addr(name), _addr(old["lead"]), f"worker @{name} left your group" +
+                                 (" and now leads its own." if node["role"] == "orchestrator" else "."), cut=True))
+    if node["lead"] and (not old or old.get("lead") != node["lead"] or renewed):
+        out.append(queue_message(bus, _addr(name), _addr(node["lead"]),
+                                 f"worker @{name} ({where}) joined your group. Give it tasks with "
+                                 f"task_create(to=\"@{name}\", ...).", cut=True))
+    if old and old["role"] == "orchestrator" and node["role"] == "worker":
+        for w in bus.workers_of(name):
+            bus.set_node(w["name"], lead=None)
+            out.append(queue_message(bus, "bus", _addr(w), f"your orchestrator @{name} became a worker: you are "
+                                     f"unassigned now. Join another with `bus join --lead <name>`.", cut=True))
+    return out
+
+
+def lead(bus: Bus, ident: dict, name: str | None = None, label: str | None = None, take_over: bool = False,
+         deliver=None) -> dict:
+    return join(bus, ident, name, role="orchestrator", label=label, take_over=take_over, deliver=deliver)
+
+
+def whoami(bus: Bus, ident: dict) -> dict:
+    node = bus.node_by_native(ident["kind"], ident["native_id"])
+    return {"address": _addr(node) if node else (ident.get("raw") or [f"{ident['kind']}:{ident['native_id']}"])[0],
+            "node": node, "kind": ident["kind"], "native_id": ident["native_id"], "session": ident.get("display"),
+            "bus_dir": str(bus.root), "device": bus.settings.device_id}
+
+
+def _node_view(bus: Bus, node: dict) -> dict:
+    a = _addr(node)
+    tasks = [t for t in bus.list_tasks(None, a) if t["state"] not in FINAL_TASK_STATES]
+    return {**node, "address": a, "state": node_state(bus, node),
+            "open_tasks": [{"id": t["id"], "state": t["state"], "title": t["title"],
+                            "as": "worker" if a in (t["owner"], t["assignee"]) else "creator",
+                            "updated_at": t["updated_at"]} for t in tasks]}
+
+
+def list_nodes(bus: Bus) -> list[dict]:
+    """Every node with its state now (this is the refresh) and its open tasks."""
+    return [_node_view(bus, n) for n in bus.nodes()]
+
+
+def show_node(bus: Bus, name: str) -> dict:
+    name = name[1:] if name.startswith(NODE_PREFIX) else name
+    node = bus.node(name)
+    if node is None:
+        raise BusError(f"no node @{name}: see `bus ls`")
+    v = _node_view(bus, node)
+    v["unread"] = bus.unread_count(v["address"])
+    v["last_delivery_error"] = bus.last_delivery_error(v["address"])
+    v["workers"] = [_addr(w) for w in bus.workers_of(name)]
+    v["active_tasks"] = [t for t in v["open_tasks"] if t["state"] in ACTIVE_TASK_STATES]
+    return v
+
+
+# ---------- change and remove nodes (DESIGN.md 11.8, plan phase B) ----------
+
+def _bare(name: str) -> str:
+    return name[1:] if name.startswith(NODE_PREFIX) else name
+
+
+def _target(bus: Bus, actor: str, name: str | None) -> dict:
+    """The node a command is about: NAME, or with no name the caller's own node."""
+    if not name:
+        if not is_node(actor):
+            raise BusError("give a node name: this session did not join the bus (see `bus ls`)")
+        name = actor
+    node = bus.node(_bare(name))
+    if node is None:
+        raise BusError(f"no node @{_bare(name)}: see `bus ls`")
+    return node
+
+
+def _may_manage(actor: str, node: dict, lead_may: bool = True):
+    """The node itself, its orchestrator (lead_may) or the user (user:*, a terminal) may change a node."""
+    if actor.startswith("user:") or actor == _addr(node) or (lead_may and node["lead"] and actor == _addr(node["lead"])):
+        return
+    who = "the node itself, its orchestrator" if lead_may else "the node itself"
+    raise BusError(f"{actor} may not change @{node['name']}: only {who} or the user (from a terminal)")
+
+
+def _notify(bus: Bus, sender: str, to: str, text: str, out: list):
+    if to and to != sender:
+        out.append(queue_message(bus, sender, to, text, cut=True))
+
+
+def _send_all(bus: Bus, notices: list, deliver) -> list[dict]:
+    sent = [attempt(bus, m, deliver) for m in notices]
+    return [{"to": m["recipient"], "state": m["state"], "error": m["error"]} for m in sent]
+
+
+def rename(bus: Bus, actor: str, name: str | None, new: str, deliver=None) -> dict:
+    """New bus name. One transaction: the node, its workers' lead and the open rows that name it."""
+    actor = caller(bus, actor)
+    node = _target(bus, actor, name)
+    _may_manage(actor, node)
+    old, new = node["name"], check_node_name(_bare(new))
+    if new == old:
+        raise BusError(f"@{old} already has this name")
+    notices = []
+    with bus.tx():
+        r = bus.rename_node(old, new)
+        me = actor if actor != _addr(old) else _addr(new)
+        if node["lead"]:
+            _notify(bus, me, _addr(node["lead"]), f"worker @{old} is now @{new}.", notices)
+        for w in bus.workers_of(new):
+            _notify(bus, me, _addr(w), f"your orchestrator @{old} is now @{new}.", notices)
+        if actor != _addr(old):
+            _notify(bus, actor, _addr(new), f"you are now @{new} on agent-bus (was @{old}): pass me=\"@{new}\" "
+                                            f"if a tool shows you as unknown.", notices)
+    return {**r, "notices": _send_all(bus, notices, deliver)}
+
+
+def move(bus: Bus, actor: str, worker: str | None, lead: str, deliver=None) -> dict:
+    """Put a worker under another orchestrator, or make it unassigned (lead "none")."""
+    actor = caller(bus, actor)
+    node = _target(bus, actor, worker)
+    _may_manage(actor, node)
+    if node["role"] != "worker":
+        raise BusError(f"@{node['name']} is an orchestrator: use `bus role` or `bus join --lead` to convert it")
+    new_lead = _pick_lead(bus, node["name"], lead or "none", node)
+    if new_lead == node["lead"]:
+        raise BusError(f"@{node['name']} already has this lead")
+    notices = []
+    with bus.tx():
+        new = bus.set_node(node["name"], lead=new_lead)
+        notices += _convert(bus, node, new)
+        if actor != _addr(node):
+            _notify(bus, actor, _addr(node), f"you now work for @{new_lead}." if new_lead else
+                    "you are unassigned now: join a group with `bus join --lead <name>`.", notices)
+    return {"node": bus.node(node["name"]), "notices": _send_all(bus, notices, deliver)}
+
+
+def set_role(bus: Bus, actor: str, name: str, role: str, lead: str | None = None, deliver=None) -> dict:
+    """The user converts another node (a session converts itself with `bus lead` or `bus join`)."""
+    actor = caller(bus, actor)
+    if not actor.startswith("user:"):
+        raise BusError("only the user (from a terminal) converts another node; a session uses `bus lead` or `bus join`")
+    node = _target(bus, actor, name)
+    if role not in bus.NODE_ROLES:
+        raise BusError(f"bad role {role!r}: orchestrator or worker")
+    new_lead = _pick_lead(bus, node["name"], lead or "none", None) if role == "worker" else None
+    notices = []
+    with bus.tx():
+        new = bus.set_node(node["name"], role=role, lead=new_lead)
+        notices += _convert(bus, node, new)
+        _notify(bus, actor, _addr(node), f"you are now {'an orchestrator' if role == 'orchestrator' else 'a worker'}"
+                + (f" of @{new_lead}" if new_lead else "") + " on agent-bus.", notices)
+    return {"node": bus.node(node["name"]), "notices": _send_all(bus, notices, deliver)}
+
+
+def _cancel_tx(bus: Bus, actor: str, task_id: int, note: str, pending: list) -> dict:
+    """Cancel inside the caller's transaction; the owner's stop notice goes to pending (sent after the commit)."""
+    t = bus.cancel_task(task_id, actor, note, admin=True)
+    if t["owner"] and routable(t["owner"]):
+        pending.append(queue_message(bus, actor, t["owner"], f"task {task_id} cancelled by {actor}: {note}. "
+                                                             f"Stop work on it.", task_id=task_id, cut=True))
+    return t
+
+
+def _reassign_tx(bus: Bus, actor: str, t: dict, to: str, pending: list, finals: list) -> dict:
+    """Inside the caller's transaction. Queued: a new assignee, and its wake. Claimed or later: cancelled (its
+    owner is told), and a copy for TO. The cancel and the copy commit together: a copy that cannot be made
+    (a body over the limit) leaves the task as it was."""
+    if t["state"] == "queued":
+        ev = _start(bus, bus.reassign_queued(t["id"], to))
+        if ev and ev[2]:
+            pending.append(ev[2])
+        return {"task": t["id"], "to": to, "how": "assignee changed"}
+    _cancel_tx(bus, actor, t["id"], f"reassigned to {to} by {actor}", pending)
+    finals.append(t["id"])
+    copy = bus.create_task(t["creator"], to, t["title"], (t["body"] + "\n\n").lstrip() +
+                           f"(Reassigned from task {t['id']}, which was {t['state']}.)", ())
+    ev = _start(bus, copy)
+    if ev and ev[2]:
+        pending.append(ev[2])
+    return {"task": t["id"], "to": to, "how": "cancelled; copy", "copy": copy["id"]}
+
+
+def _after_commit(bus: Bus, pending: list, finals: list, deliver) -> list[dict]:
+    """After the commit: deliver the queued notices and wakes, then wake the dependents of cancelled tasks."""
+    sent = _send_all(bus, pending, deliver)
+    for i in finals:
+        after_final(bus, i, deliver)
+    return sent
+
+
+def reassign_task(bus: Bus, actor: str, task_id: int, to: str, force: bool = False, deliver=None) -> dict:
+    """Give a task to another session. The creator or the user may do it. A started task needs force."""
+    actor = caller(bus, actor)
+    to = canonical(bus, check_address(to))
+    pending, finals = [], []
+    with bus.tx():
+        t = bus.task(task_id)
+        if t["creator"] != actor and not actor.startswith("user:"):
+            raise BusError(f"only the creator ({t['creator']}) or the user can reassign task {task_id}")
+        if t["state"] in FINAL_TASK_STATES:
+            raise BusError(f"task {task_id} is already {t['state']}")
+        if t["state"] != "queued" and not force:
+            raise BusError(f"task {task_id} is {t['state']}: add --force to cancel it (its worker is told) and "
+                           f"give a copy to {to}")
+        r = _reassign_tx(bus, actor, t, to, pending, finals)
+    _after_commit(bus, pending, finals, deliver)
+    return r
+
+
+def remove(bus: Bus, actor: str, name: str | None = None, reassign_to: str | None = None, cancel: bool = False,
+           force: bool = False, deliver=None) -> dict:
+    """Remove a node (`bus rm`; `bus leave` with no name). Its open work blocks the removal, unless
+    --reassign TO, --cancel or --force says what to do with it. Its workers become unassigned.
+    One transaction: the task changes, the notices and the removal commit together or not at all."""
+    actor = caller(bus, actor)
+    if sum(map(bool, (reassign_to, cancel, force))) > 1:
+        raise BusError("use one of --reassign, --cancel and --force")
+    to = canonical(bus, check_address(reassign_to)) if reassign_to else None
+    done, pending, finals = [], [], []
+    with bus.tx():
+        node = _target(bus, actor, name)
+        _may_manage(actor, node)
+        a = _addr(node)
+        if to == a:
+            raise BusError("cannot reassign to the node that is removed")
+        work = bus.open_tasks_naming(a, as_worker_only=True)
+        if work and not (to or cancel or force):
+            raise BusError(f"{a} has open tasks {[t['id'] for t in work]}: add --reassign TO (give them to another "
+                           f"session), --cancel (cancel them) or --force (remove anyway; the sweep orphans its "
+                           f"claimed tasks at lease end and tells their creators)")
+        for t in work if (to or cancel) else []:
+            if to:
+                done.append(_reassign_tx(bus, actor, t, to, pending, finals))
+            else:
+                _cancel_tx(bus, actor, t["id"], f"its worker {a} was removed by {actor}", pending)
+                finals.append(t["id"])
+                done.append({"task": t["id"], "how": "cancelled"})
+        if node["lead"] and actor != _addr(node["lead"]):
+            _notify(bus, actor, _addr(node["lead"]), f"worker {a} left the bus" +
+                    ("." if actor == a else f" (removed by {actor})."), pending)
+        for w in bus.workers_of(node["name"]):
+            _notify(bus, actor, _addr(w), f"your orchestrator {a} left the bus: you are unassigned now.", pending)
+        bus.delete_node(node["name"], why=f"removed by {actor}")
+    return {"removed": a, "tasks": done, "notices": _after_commit(bus, pending, finals, deliver)}
+
+
+def end_group(bus: Bus, actor: str, name: str | None = None, cancel_open: bool = False, deliver=None) -> dict:
+    """The orchestrator ends its group: its workers become unassigned and are told. Its open tasks stay,
+    or are cancelled with cancel_open. One transaction."""
+    actor = caller(bus, actor)
+    pending, finals = [], []
+    with bus.tx():
+        node = _target(bus, actor, name)
+        _may_manage(actor, node, lead_may=False)
+        if node["role"] != "orchestrator":
+            raise BusError(f"@{node['name']} is not an orchestrator")
+        a = _addr(node)
+        if cancel_open:
+            for t in bus.open_tasks_naming(a):
+                if t["creator"] == a:
+                    _cancel_tx(bus, a, t["id"], f"group of {a} ended", pending)
+                    finals.append(t["id"])
+        workers = bus.workers_of(node["name"])
+        for w in workers:
+            bus.set_node(w["name"], lead=None)
+            _notify(bus, a, _addr(w), f"the group of {a} ended: you are unassigned now.", pending)
+    return {"ended": a, "workers": [_addr(w) for w in workers], "cancelled": finals,
+            "notices": _after_commit(bus, pending, finals, deliver)}
+
+
+def gone_nodes(bus: Bus, alive=None) -> list[dict]:
+    """Nodes to remove: gone longer than keep_gone_nodes (Codex: no bus call that long), with no open task
+    that names them. alive(node) -> True / False / None."""
+    alive = alive or (lambda n: _alive(bus, n))
+    now, keep, out = bus.now(), bus.settings.keep_gone_nodes, []
+    for n in bus.nodes():
+        state = alive(n)
+        since = n["gone_at"] if state is False else (n["seen_at"] or n["joined_at"]) if state is None else None
+        if state is False and since is None:
+            since = now  # first seen gone now
+        if since is not None and now - since > keep and not bus.open_tasks_naming(_addr(n)):
+            out.append(n)
+    return out
+
+
+def prune(bus: Bus, actor: str, apply: bool = False, deliver=None) -> dict:
+    """Remove gone nodes with no open tasks. Dry run unless apply. Only the user (a terminal) runs it."""
+    actor = caller(bus, actor)
+    if not actor.startswith("user:"):
+        raise BusError("only the user (from a terminal) prunes nodes")
+    gone = gone_nodes(bus)
+    removed = [remove(bus, actor, n["name"], deliver=deliver)["removed"] for n in gone] if apply else []
+    return {"apply": apply, "gone": [_addr(n) for n in gone], "removed": removed}

@@ -1,4 +1,5 @@
 """Codex CLI: codex:<thread-id|name>, sent with `codex queue --thread ... --message ...` (DESIGN.md 3.4)."""
+import os
 import subprocess
 
 from .. import oslayer
@@ -23,6 +24,37 @@ def send(bus: Bus, target: str, text: str, sender: str) -> str:
 def liveness(bus: Bus, target: str) -> None:
     """Unknown: Codex has no per-thread process or registry that the bus can read."""
     return None
+
+
+# ---------- nodes: the native id is the thread id (DESIGN.md 11) ----------
+
+THREAD_VAR = "CODEX_THREAD_ID"  # set by Codex in its shell tool's environment (unverified: live test 1)
+
+
+def send_native(bus: Bus, native_id: str, text: str, sender: str) -> str:
+    return send_codex(native_id, text, sender)
+
+
+def liveness_native(bus: Bus, native_id: str) -> None:
+    return None
+
+
+def state_native(bus: Bus, native_id: str) -> None:
+    return None
+
+
+def native_of(bus: Bus, target: str) -> str:
+    return target  # a thread id, or a session name that `codex queue` accepts
+
+
+def shell_identity(bus: Bus, pid: int, env=None, allow_subagent: bool = False) -> dict:
+    from ..address import TARGET_RE
+    env = os.environ if env is None else env
+    thread = env.get(THREAD_VAR) or ""
+    if not TARGET_RE["codex"].fullmatch(thread):
+        raise BusError(f"{THREAD_VAR} is not set: run this from the Codex agent's shell tool "
+                       f"(or pass the thread id with --as codex:<thread> on the tools)")
+    return {"kind": KIND, "native_id": thread, "cwd": os.getcwd(), "raw": [f"codex:{thread}"], "display": thread}
 
 
 def identity(bus: Bus | None = None) -> None:

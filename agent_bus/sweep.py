@@ -189,12 +189,31 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             continue
         if token_alive(vals):
             continue
-        if db.execute(f"SELECT 1 FROM tasks WHERE owner=? AND state IN {ACTIVE_TASK_STATES} LIMIT 1",
-                      (f"agy:{f.stem}",)).fetchone():
+        node = bus.node_by_native("agy", f.stem)  # a node's tasks name @name (DESIGN.md 11)
+        owners = (f"agy:{f.stem}", f"@{node['name']}" if node else f"agy:{f.stem}")
+        if db.execute(f"SELECT 1 FROM tasks WHERE owner IN (?, ?) AND state IN {ACTIVE_TASK_STATES} LIMIT 1",
+                      owners).fetchone():
             continue
         actions.append(("delete_token", f.name))
         if not dry_run:
             _unlink(f)
+
+    # Rule 2, nodes (DESIGN.md 11.8): mark a node gone when its session ends (clear the mark when it is back);
+    # remove it after keep_gone_nodes (Codex: no bus call that long) when no open task names it.
+    from .ops import gone_nodes
+    for n in bus.nodes():
+        st = alive_of(f"@{n['name']}")
+        if not dry_run and (st is False) != (n["gone_at"] is not None) and st is not None:
+            bus.set_gone(n["name"], now if st is False else None)
+    for n in gone_nodes(bus, alive=lambda n: alive_of(f"@{n['name']}")):
+        actions.append(("remove_node", n["name"]))
+        if dry_run:
+            continue
+        with bus.tx():
+            for w in bus.workers_of(n["name"]):
+                notify(f"@{w['name']}", f"your orchestrator @{n['name']} is gone: you are unassigned now. "
+                                        f"Join another with `bus join --lead <name>`.", None)
+            bus.delete_node(n["name"], why="gone")
 
     # Rule 6: tmp files older than keep_tmp, anywhere under the bus dir.
     for f in bus.root.rglob(f"*{TMP_MARK}*"):

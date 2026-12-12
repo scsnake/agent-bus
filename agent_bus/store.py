@@ -48,6 +48,7 @@ class Settings:
     keep_final_tasks: float = 14 * 86400
     keep_queued: float = 7 * 86400  # a task nobody claimed in this time is cancelled (Rule 2)
     keep_tmp: float = 3600
+    keep_gone_nodes: float = 2 * 86400  # a gone node (or a Codex node with no bus call) is removed after this
     log_max_bytes: int = 5 * 1024 * 1024
     sweep_every: float = 60  # automatic sweep at most this often
     retry_after: float = 120  # a failed delivery is tried again after this long (> DELIVERY_TIMEOUT)
@@ -146,7 +147,8 @@ class Bus:
         self.db.executescript(SCHEMA)
         self.migrate()
 
-    MIGRATIONS = (("after", "TEXT NOT NULL DEFAULT '[]'"), ("woken_at", "REAL"), ("stuck_at", "REAL"), ("silent_at", "REAL"))
+    MIGRATIONS = (("tasks", "after", "TEXT NOT NULL DEFAULT '[]'"), ("tasks", "woken_at", "REAL"),
+                  ("tasks", "stuck_at", "REAL"), ("tasks", "silent_at", "REAL"), ("nodes", "gone_at", "REAL"))
 
     def migrate(self):
         """Add columns that databases made by older versions lack.
@@ -154,16 +156,18 @@ class Bus:
         The check and the ALTER run in one write transaction, so processes that open an old database at
         the same moment do not both add a column.
         """
-        if all(n in self._columns() for n, _ in self.MIGRATIONS):
+        def missing():
+            cols = {t: self._columns(t) for t in dict.fromkeys(t for t, _, _ in self.MIGRATIONS)}
+            return [(t, n, d) for t, n, d in self.MIGRATIONS if n not in cols[t]]
+
+        if not missing():
             return
         with self.tx():
-            cols = self._columns()  # again, under the write lock: another process may have migrated
-            for name, decl in self.MIGRATIONS:
-                if name not in cols:
-                    self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {decl}")
+            for table, name, decl in missing():  # again, under the write lock: another process may have migrated
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
-    def _columns(self) -> set[str]:
-        return {r["name"] for r in self.db.execute("PRAGMA table_info(tasks)")}
+    def _columns(self, table: str = "tasks") -> set[str]:
+        return {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
 
     @contextmanager
     def tx(self):
@@ -454,9 +458,10 @@ class Bus:
         self.db.execute("UPDATE tasks SET lease_until=? WHERE id=? AND owner=? AND state IN ('claimed','running','blocked')",
                         (self.now() + self.settings.lease, int(task_id), who))
 
-    def cancel_task(self, task_id: int, who: str, note: str = "") -> dict:
+    def cancel_task(self, task_id: int, who: str, note: str = "", admin: bool = False) -> dict:
+        """admin: the bus's own node commands (bus rm --cancel, task reassign), whose caller was checked there."""
         t = self.task(task_id)
-        if t["creator"] != who:
+        if t["creator"] != who and not admin:
             raise BusError(f"only the creator ({t['creator']}) can cancel task {task_id}")
         if t["state"] in FINAL_TASK_STATES:
             raise BusError(f"task {task_id} is already {t['state']}")
@@ -483,12 +488,142 @@ class Bus:
             t["after"] = json.loads(t.get("after") or "[]")
         return rows
 
+    # ---------- nodes (DESIGN.md 11) ----------
+
+    NODE_ROLES = ("orchestrator", "worker")
+    SEEN_EVERY = 60  # seconds: seen_at is written at most this often per node
+
+    def node(self, name: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM nodes WHERE name = ?", (name,)).fetchone()
+        return dict(row) if row else None
+
+    def node_by_native(self, kind: str, native_id: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM nodes WHERE kind = ? AND native_id = ?", (kind, native_id)).fetchone()
+        return dict(row) if row else None
+
+    def nodes(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM nodes ORDER BY name")]
+
+    def add_node(self, name: str, kind: str, native_id: str, role: str, lead: str | None, label: str = "",
+                 cwd: str | None = None) -> dict:
+        if role not in self.NODE_ROLES:
+            raise BusError(f"bad role {role!r}")
+        now = self.now()
+        try:
+            self.db.execute("INSERT INTO nodes (name, device, kind, native_id, role, lead, label, cwd, joined_at,"
+                            " updated_at, seen_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                            (name, self.settings.device_id, kind, native_id, role, lead, label, cwd, now, now, now))
+        except sqlite3.IntegrityError:  # the primary key or nodes_bind decides a race
+            raise BusError(f"bus name @{name} is taken, or this session joined meanwhile: try again") from None
+        return self.node(name)
+
+    def set_node(self, name: str, **cols) -> dict:
+        """Change some columns of a node (role, lead, label, cwd, kind, native_id)."""
+        allowed = {"role", "lead", "label", "cwd", "kind", "native_id"}
+        if not cols or set(cols) - allowed:
+            raise BusError(f"cannot set node columns {sorted(set(cols) - allowed)}")
+        if cols.get("role", "worker") not in self.NODE_ROLES:
+            raise BusError(f"bad role {cols['role']!r}")
+        sets = ", ".join(f"{k} = ?" for k in cols)
+        cur = self.db.execute(f"UPDATE nodes SET {sets}, updated_at = ?, seen_at = ? WHERE name = ?",
+                              (*cols.values(), self.now(), self.now(), name))
+        if cur.rowcount != 1:
+            raise BusError(f"no node @{name}")
+        return self.node(name)
+
+    def workers_of(self, lead: str) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM nodes WHERE lead = ? ORDER BY name", (lead,))]
+
+    def touch_node(self, name: str):
+        """seen_at: the last bus call of this node (Codex has no other liveness). At most once a minute."""
+        now = self.now()
+        self.db.execute("UPDATE nodes SET seen_at = ? WHERE name = ? AND (seen_at IS NULL OR seen_at < ?)",
+                        (now, name, now - self.SEEN_EVERY))
+
+    def readdress(self, old: list[str], new: str) -> dict:
+        """Open rows that name one of the old addresses now name `new` (a session joined as a node). Final
+        tasks and acked, expired or bounced messages keep the old address: they are history."""
+        old = [a for a in dict.fromkeys(old) if a and a != new]
+        if not old:
+            return {"tasks": 0, "messages": 0}
+        marks = ",".join("?" * len(old))
+        final = ",".join("?" * len(FINAL_TASK_STATES))
+        n_tasks = n_msgs = 0
+        with self.tx():
+            for col in ("creator", "assignee", "owner"):
+                n_tasks += self.db.execute(f"UPDATE tasks SET {col} = ? WHERE {col} IN ({marks}) AND state NOT IN"
+                                           f" ({final})", (new, *old, *FINAL_TASK_STATES)).rowcount
+            for col in ("sender", "recipient"):
+                n_msgs += self.db.execute(f"UPDATE messages SET {col} = ? WHERE {col} IN ({marks}) AND state IN"
+                                          " ('queued', 'delivered')", (new, *old)).rowcount
+        return {"tasks": n_tasks, "messages": n_msgs}
+
+    def rename_node(self, old: str, new: str) -> dict:
+        """The node, its workers' lead and the open rows that name it, in one transaction."""
+        with self.tx():
+            try:
+                cur = self.db.execute("UPDATE nodes SET name = ?, updated_at = ? WHERE name = ?", (new, self.now(), old))
+            except sqlite3.IntegrityError:
+                raise BusError(f"bus name @{new} is taken") from None
+            if cur.rowcount != 1:
+                raise BusError(f"no node @{old}")
+            self.db.execute("UPDATE nodes SET lead = ? WHERE lead = ?", (new, old))
+            moved = self.readdress([f"@{old}"], f"@{new}")
+        return {"node": self.node(new), "readdressed": moved}
+
+    def delete_node(self, name: str, why: str) -> dict:
+        """Remove a node: its workers become unassigned; one line goes to archive.jsonl after the commit."""
+        with self.tx():
+            node = self.node(name)
+            if node is None:
+                raise BusError(f"no node @{name}")
+            self.db.execute("UPDATE nodes SET lead = NULL WHERE lead = ?", (name,))
+            self.db.execute("DELETE FROM nodes WHERE name = ?", (name,))
+            rec = {"node": node, "removed_at": self.now(), "why": why}
+            self.after_tx(commit=lambda: self._archive_line(rec))
+        self.log("node_removed", node=name, why=why)
+        return node
+
+    def _archive_line(self, rec: dict):
+        with open(self.root / "archive.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def set_gone(self, name: str, at: float | None):
+        self.db.execute("UPDATE nodes SET gone_at = ? WHERE name = ? AND gone_at IS NOT ?", (at, name, at))
+
+    def open_tasks_naming(self, address: str, as_worker_only: bool = False) -> list[dict]:
+        """Tasks that are not final and name this address: as assignee or owner, and (unless as_worker_only)
+        as creator."""
+        final = ",".join("?" * len(FINAL_TASK_STATES))
+        cols = "assignee = ? OR owner = ?" + ("" if as_worker_only else " OR creator = ?")
+        args = (address,) * (2 if as_worker_only else 3)
+        return [dict(r) for r in self.db.execute(f"SELECT * FROM tasks WHERE ({cols}) AND state NOT IN ({final})"
+                                                 " ORDER BY id", (*args, *FINAL_TASK_STATES))]
+
+    def reassign_queued(self, task_id: int, to: str) -> dict:
+        """A queued task gets a new assignee; the start (wake) runs again for it."""
+        cur = self.db.execute("UPDATE tasks SET assignee = ?, woken_at = NULL, stuck_at = NULL, updated_at = ?"
+                              " WHERE id = ? AND state = 'queued'", (to, self.now(), int(task_id)))
+        if cur.rowcount != 1:
+            raise BusError(f"task {task_id} is not queued now (it is {self.task(task_id)['state']}): use --force")
+        return self.task(task_id)
+
+    def unread_count(self, who: str) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM messages WHERE recipient = ? AND state IN ('queued', 'delivered')",
+                               (who,)).fetchone()[0]
+
+    def last_delivery_error(self, who: str) -> dict | None:
+        row = self.db.execute("SELECT id, error, updated_at, state FROM messages WHERE recipient = ? AND error IS NOT"
+                              " NULL ORDER BY updated_at DESC LIMIT 1", (who,)).fetchone()
+        return dict(row) if row else None
+
     def status(self) -> dict:
         """Rule 7: counts by state and the oldest record of each state."""
         out = {}
         for table, col in (("tasks", "updated_at"), ("messages", "updated_at")):
             rows = self.db.execute(f"SELECT state, COUNT(*) n, MIN({col}) oldest FROM {table} GROUP BY state").fetchall()
             out[table] = {r["state"]: {"count": r["n"], "oldest_age_s": round(self.now() - r["oldest"])} for r in rows}
+        out["nodes"] = {r["role"]: r["n"] for r in self.db.execute("SELECT role, COUNT(*) n FROM nodes GROUP BY role")}
         return out
 
     # ---------- meta ----------
@@ -567,6 +702,21 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_recipient_state ON messages(recipient, state);
 CREATE INDEX IF NOT EXISTS messages_task ON messages(task_id);
+CREATE TABLE IF NOT EXISTS nodes (
+    name TEXT PRIMARY KEY,
+    device TEXT NOT NULL DEFAULT 'local',
+    kind TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    lead TEXT,
+    label TEXT NOT NULL DEFAULT '',
+    cwd TEXT,
+    joined_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    seen_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS nodes_bind ON nodes(kind, native_id);
+CREATE INDEX IF NOT EXISTS nodes_lead ON nodes(lead);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS locks (name TEXT PRIMARY KEY, owner TEXT NOT NULL, until REAL NOT NULL);
 """
