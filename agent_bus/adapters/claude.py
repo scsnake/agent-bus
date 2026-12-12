@@ -168,3 +168,40 @@ def identity(bus: Bus | None = None) -> str | None:
     pid = claude_session_pid()
     name = claude_session_name(pid) if pid else None  # read again: the file can go between the two reads
     return f"claude:{name}" if name else None
+
+
+# ---------- the model of a session (bus ls; DESIGN.md 11.12) ----------
+
+TAIL_BYTES = 256 * 1024  # the last assistant entry is near the end of the transcript
+
+
+def transcript_of(session_id: str) -> Path | None:
+    """projects/<folder>/<sessionId>.jsonl under the Claude config folder, or None."""
+    root = claude_sessions_dir().parent / "projects"
+    found = glob.glob(str(root / "*" / f"{glob.escape(session_id)}.jsonl"))
+    return Path(found[0]) if found else None
+
+
+def model_native(bus: Bus, native_id: str) -> str | None:
+    """'<model> <effort>' of the last assistant entry in the session's transcript, or None."""
+    f = transcript_of(native_id)
+    if f is None:
+        return None
+    try:
+        with open(f, "rb") as fh:
+            fh.seek(max(0, fh.seek(0, 2) - TAIL_BYTES))
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if '"assistant"' not in line or '"model"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        m = (e.get("message") or {}).get("model") if e.get("type") == "assistant" else None
+        if isinstance(m, str) and m and not m.startswith("<"):  # "<synthetic>": a message made by Claude Code
+            effort = e.get("effort")
+            return f"{m} {effort}" if isinstance(effort, str) and effort else m
+    return None

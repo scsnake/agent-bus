@@ -258,6 +258,10 @@ F = [
  ("a ls hides not joined", "agent_bus/cli.py", "    out += unjoined_text(list(not_joined))\n", "", "test_a_unjoined_list"),
  ("a etime days lost", "agent_bus/oslayer/posix.py", "    return (int(days) if days else 0) * 86400", "    return 0 * 86400", "test_a_servers"),
  ("a doctor old servers pass", "agent_bus/doctor.py", "        return check(\"mcp servers\", False,", "        return check(\"mcp servers\", True,", "test_a_servers"),
+ ("m claude synthetic model", "agent_bus/adapters/claude.py", "and not m.startswith(\"<\"):", ":", "test_m_model_readers"),
+ ("m claude no effort", "agent_bus/adapters/claude.py", "            return f\"{m} {effort}\" if isinstance(effort, str) and effort else m", "            return m", "test_m_model_readers"),
+ ("m codex oldest state db", "agent_bus/adapters/codex.py", "        con = sqlite3.connect(f\"{Path(dbs[-1]).as_uri()}?mode=ro\"", "        con = sqlite3.connect(f\"{Path(dbs[0]).as_uri()}?mode=ro\"", "test_m_model_readers"),
+ ("m ls without model", "agent_bus/cli.py", "f\"{n.get('model') or '-':<24} {short_path(n['cwd'])}\"", "f\"{short_path(n['cwd'])}\"", "test_m_ls_shows"),
 ]
 import os
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")

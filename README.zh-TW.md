@@ -135,7 +135,7 @@
 ```sh
 bus lead boss                   # 此工作階段成為協調者 @boss
 bus join api --lead boss        # 此工作階段成為 @boss 的執行者 @api
-bus ls                          # 各群組：角色、協調者、目前狀態、未結束的任務
+bus ls                          # 各群組：角色、協調者、目前狀態、模型、未結束的任務
 bus show api                    # 單一節點：綁定、未結束的任務、未讀訊息、最後一次傳送錯誤
 bus whoami                      # 此工作階段的位址與節點
 ```

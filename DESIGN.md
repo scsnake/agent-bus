@@ -1172,6 +1172,22 @@ After an upgrade, running sessions keep the old address system. Two gaps showed 
 
 Tests `test_a_*`, fault rows `a *`. 375 tests pass on macOS (3 skipped); fault check 232 of 236 rows caught (the 4 misses are the Linux-only rows).
 
+### 11.12 The model in `bus ls`, and agy tokens after a resume (2026-12-12)
+
+`bus ls`, `bus show`, `bus_list` and the not-joined list show the model of each session (`model_native` in each adapter; read only, never an error):
+
+| CLI | Source | Example |
+|---|---|---|
+| Claude | The last assistant entry of the transcript (`projects/*/<sessionId>.jsonl`, last 256 KB): `message.model` and `effort`; `<synthetic>` entries are skipped | `claude-opus-5-5 high` |
+| Codex | `threads.model` and `threads.reasoning_effort` in the newest `$CODEX_HOME/state_*.sqlite` | `gpt-6.1-sol medium` |
+| agy | Not documented: the conversation database (`conversations/<id>.db`) keeps the model only in protobuf blobs, next to a fixed list of internal tiers. The selected model is the id with a plain effort suffix. Shown with `~` | `~gemini-4-neon-medium` |
+
+The agy rule read all 9 local agy-review conversations (pinned to Neon Medium) as `~gemini-4-neon-medium`. Tests `test_m_*`, fault rows `m *`; 377 tests, fault check 236 of 240 (the 4 Linux-only rows).
+
+**agy token after a resume.** The sweep deletes an agy token only when its agy process ended (Rule 2), which is correct: the token belongs to one agy process. A conversation that is resumed in a new agy process therefore has no token until it runs `bus join`, `bus lead` or `bus agy-capture` again; until then every wake to it fails ("no token"). Seen on the first host: an agy orchestrator resumed on 12-09 had 154 failed wakes in 3 days (it still read its reports by polling).
+
+Live test 2026-12-12 (agy 1.5.28, print mode, lowest model): a `PostInvocation` hook gets only `ANTIGRAVITY_CONVERSATION_ID` in its environment, not `ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_CSRF_TOKEN`. So a hook cannot save the token, and no hook was added. The hook input (stdin JSON) has `conversationId`, `rootConversationId`, `modelName`, `transcriptPath`, `cwd`, `invocationNum` and more; its parent process is agy. Options not built: a hook that records `modelName` (an exact agy model for `bus ls`), or one that warns when the conversation is a node with no live token.
+
 ## 12. Sources
 
 - Claude Code cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging

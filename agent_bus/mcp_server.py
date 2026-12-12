@@ -209,8 +209,8 @@ class Server:
         if name == "task_cancel":
             return ops.cancel_task(b, me, args["task_id"], args.get("note", ""), deliver=d)
         if name == "bus_list":
-            return {"nodes": [{k: n[k] for k in ("address", "kind", "role", "lead", "label", "state", "cwd",
-                                                 "open_tasks")} for n in ops.list_nodes(b)],
+            return {"nodes": [{k: n[k] for k in ("address", "kind", "role", "lead", "label", "state", "model",
+                                                 "cwd", "open_tasks")} for n in ops.list_nodes(b)],
                     "not_joined": ops.unjoined(b)}
         if name == "bus_join":
             ident = self.ident(me)

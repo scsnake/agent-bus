@@ -135,7 +135,7 @@ Run these commands in the agent session itself: ask the agent to run them in its
 ```sh
 bus lead boss                   # this session becomes orchestrator @boss
 bus join api --lead boss        # this session becomes worker @api of @boss
-bus ls                          # the groups: role, lead, state now, open tasks
+bus ls                          # the groups: role, lead, state now, model, open tasks
 bus show api                    # one node: binding, open tasks, unread messages, last delivery error
 bus whoami                      # this session's address and node
 ```

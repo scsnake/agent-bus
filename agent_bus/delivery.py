@@ -57,6 +57,25 @@ def liveness(bus: Bus, address: str) -> bool | None:
     return adapters.get(kind).liveness(bus, target)
 
 
+def node_model(bus: Bus, node: dict) -> str | None:
+    """The model the node's session uses now (and its effort), or None when it cannot be read."""
+    try:
+        return adapters.get(node["kind"]).model_native(bus, node["native_id"])
+    except Exception:  # a display value: never fail `bus ls`
+        return None
+
+
+def native_model(bus: Bus, address: str) -> str | None:
+    """The same for a native address (a session that did not join)."""
+    try:
+        kind, target = split_address(address)
+        ad = adapters.get(kind)
+        native = ad.native_of(bus, target)
+        return ad.model_native(bus, native) if native else None
+    except Exception:
+        return None
+
+
 def node_state(bus: Bus, node: dict) -> str | None:
     """A short state for `bus ls`: idle, busy, shell or live; None when gone; "?" when unknown (Codex)."""
     a = adapters.get(node["kind"])

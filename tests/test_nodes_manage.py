@@ -551,3 +551,51 @@ def test_a_servers_old_and_new(monkeypatch):
     assert c["ok"] is False and "1 of 2" in c["detail"] and "pid 2" in c["detail"]
     monkeypatch.setattr(oslayer, "process_list", lambda: None)
     assert servers.mcp_servers() is None and doctor.check_servers()["ok"] is None
+
+
+# --- the model of each session in bus ls (DESIGN.md 11.12) ---
+
+def test_m_model_readers(tmp_path, monkeypatch, bus):
+    import sqlite3
+    from agent_bus.adapters import agy, claude, codex
+    cfg = tmp_path / "claude"
+    (cfg / "projects" / "-w-repo").mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+    lines = [{"type": "assistant", "message": {"model": "claude-opus-5-5"}, "effort": "high"},
+             {"type": "user", "message": {"content": "hi"}},
+             {"type": "assistant", "message": {"model": "<synthetic>"}}]
+    (cfg / "projects" / "-w-repo" / "sid-1.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    assert claude.model_native(bus, "sid-1") == "claude-opus-5-5 high"
+    assert claude.model_native(bus, "sid-none") is None
+
+    home = tmp_path / "codex"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    for n, model in ((4, "old-model"), (5, "gpt-6.1-sol")):
+        con = sqlite3.connect(home / f"state_{n}.sqlite")
+        con.execute("CREATE TABLE threads (id TEXT, model TEXT, reasoning_effort TEXT)")
+        con.execute("INSERT INTO threads VALUES ('t-1', ?, 'medium')", (model,))
+        con.commit()
+        con.close()
+    assert codex.model_native(bus, "t-1") == "gpt-6.1-sol medium" and codex.model_native(bus, "t-2") is None
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    conv = tmp_path / ".gemini" / "antigravity-cli" / "conversations"
+    conv.mkdir(parents=True)
+    con = sqlite3.connect(conv / "c-1.db")
+    con.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB, size INTEGER)")
+    con.execute("CREATE TABLE executor_metadata (idx INTEGER, data BLOB)")
+    con.execute("INSERT INTO gen_metadata VALUES (0, ?, 0)",
+                (b"\x0agemini-4-hydrogen-tiered-high\x12gemini-4-neon-low\x1a/tmp/claude-501",))
+    con.commit()
+    con.close()
+    assert agy.model_native(bus, "c-1") == "~gemini-4-neon-low" and agy.model_native(bus, "c-2") is None
+
+
+def test_m_ls_shows_the_model(group, outbox, monkeypatch, capsys):
+    monkeypatch.setattr(delivery, "node_model", lambda bus, n: {"boss": "claude-opus-5-5 high"}.get(n["name"]))
+    from agent_bus import ops as ops_mod
+    monkeypatch.setattr(ops_mod, "node_model", delivery.node_model)
+    assert cli.run(["ls"], bus=group) == 0
+    out = capsys.readouterr().out
+    assert "claude-opus-5-5 high" in out and ops.show_node(group, "boss")["model"] == "claude-opus-5-5 high"

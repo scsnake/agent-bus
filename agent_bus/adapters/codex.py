@@ -60,3 +60,27 @@ def shell_identity(bus: Bus, pid: int, env=None, allow_subagent: bool = False) -
 def identity(bus: Bus | None = None) -> None:
     """Unknown: MCP servers run under the shared app-server (DESIGN.md 7.1 test 4). Workers pass `me`."""
     return None
+
+
+# ---------- the model of a session (bus ls; DESIGN.md 11.12) ----------
+
+def model_native(bus: Bus, native_id: str) -> str | None:
+    """'<model> <reasoning effort>' of the thread, from Codex's own state database (read only), or None."""
+    import glob
+    import sqlite3
+    from pathlib import Path
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    dbs = sorted(glob.glob(str(home / "state_*.sqlite")), key=lambda p: int("".join(filter(str.isdigit, Path(p).stem)) or 0))
+    if not dbs:
+        return None
+    try:
+        con = sqlite3.connect(f"{Path(dbs[-1]).as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            row = con.execute("SELECT model, reasoning_effort FROM threads WHERE id = ?", (native_id,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    if not row or not row[0]:
+        return None
+    return f"{row[0]} {row[1]}" if row[1] else row[0]
