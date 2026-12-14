@@ -1,0 +1,455 @@
+"""Same-device improvements (DESIGN.md section 12): agy wakes, hooks, one-call tasks and compact MCP."""
+import http.server
+import io
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from agent_bus import cli, delivery, doctor, hooks, ops, oslayer
+from agent_bus.adapters import agy as ad_agy
+from agent_bus.delivery import queue_message, send
+from agent_bus.mcp_server import Server
+from agent_bus.store import INLINE_REPORT_CHARS, Bus, Settings
+
+
+def _write_agy_env(bus: Bus, conv: str, pid: int, addr: str = "127.0.0.1:1", token: str = "tok"):
+    d = bus.root / "agy"
+    d.mkdir(exist_ok=True)
+    (d / f"{conv}.env").write_text(
+        f"ANTIGRAVITY_LS_ADDRESS={addr}\nANTIGRAVITY_CSRF_TOKEN={token}\nPID={pid}\n",
+        encoding="utf-8",
+    )
+
+
+# ---------- 12.1 Part 1: agy multi-conversation identity and instant wake flush ----------
+
+def test_v1_agy_mcp_switches_conversation_on_same_pid(bus, monkeypatch):
+    monkeypatch.setattr(oslayer, "parent_chain", lambda *a, **k: [(9999, "python"), (4243, "agy"), (1, "launchd")])
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: str(pid) == "4243")
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
+    _write_agy_env(bus, "conv-a", 4243)
+    _write_agy_env(bus, "conv-b", 4243)
+    ops.lead(bus, {"kind": "agy", "native_id": "conv-b", "cwd": "/work", "raw": ["agy:conv-b"]}, "boss-b")
+
+    states = {"conv-a": "RUN_STATE_IDLE", "conv-b": "RUN_STATE_RUNNING"}
+    monkeypatch.setattr(ad_agy, "agy_run_state", lambda vals, conv, timeout=0.5: states.get(conv))
+
+    srv = Server(bus=bus, agent="agy")
+    assert srv.me({}) == "@boss-b"
+
+    # Switch active conversation on the same agy PID: must not keep stale self.detected.
+    states["conv-a"] = "RUN_STATE_RUNNING"
+    states["conv-b"] = "RUN_STATE_IDLE"
+    assert srv.me({}) == "agy:conv-a"
+
+    # Ambiguous (both running, or neither running): return agy:? unless caller passes `me`.
+    states["conv-b"] = "RUN_STATE_RUNNING"
+    assert srv.me({}) == "agy:?"
+    assert srv.me({"me": "@boss-b"}) == "@boss-b"
+    assert srv.me({"me": "agy:conv-a"}) == "agy:conv-a"
+
+    states["conv-a"] = "RUN_STATE_IDLE"
+    states["conv-b"] = "RUN_STATE_IDLE"
+    assert srv.me({}) == "agy:?"
+
+
+def test_v1_agy_run_state_refuses_non_loopback_and_maps_states(bus, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("non-loopback address must never open a socket")
+
+    monkeypatch.setattr(ad_agy.urllib.request, "build_opener", boom)
+    for bad in ("evil.example:8080", "10.0.0.1:1234", "127.0.0.1:8080/path", "user@127.0.0.1:8080", "127.0.0.1:bad"):
+        assert ad_agy.agy_run_state({"ANTIGRAVITY_LS_ADDRESS": bad, "ANTIGRAVITY_CSRF_TOKEN": "tok"}, "c1") is None
+    monkeypatch.undo()
+
+    seen = []
+    reply = {"state": {"runState": "RUN_STATE_IDLE"}}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8"))
+            seen.append((self.path, self.headers.get("x-antigravity-csrf-token"),
+                         self.headers.get("Connect-Protocol-Version"), body))
+            raw = json.dumps({"id": body["conversationId"], **reply}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setattr(oslayer, "pid_alive", lambda pid: str(pid) == "4243")
+        monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
+        _write_agy_env(bus, "conv-live", 4243, addr=f"127.0.0.1:{port}", token="csrf-xyz")
+
+        assert ad_agy.state_native(bus, "conv-live") == "idle"
+        assert seen[-1] == ("/product.v1.ConversationService/GetConversation", "csrf-xyz", "1",
+                            {"conversationId": "conv-live"})
+
+        reply["state"]["runState"] = "RUN_STATE_RUNNING"
+        assert ad_agy.state_native(bus, "conv-live") == "busy"
+
+        reply["state"]["runState"] = "RUN_STATE_CANCELLING"
+        assert ad_agy.state_native(bus, "conv-live") == "busy"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Unreachable loopback port falls back to "live".
+    _write_agy_env(bus, "conv-down", 4243, addr=f"127.0.0.1:{port}", token="csrf-xyz")
+    assert ad_agy.state_native(bus, "conv-down") == "live"
+
+
+def test_v1_capture_and_join_flush_failed_wakes_but_skip_inflight(bus, clock, outbox, monkeypatch):
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
+    env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1", "ANTIGRAVITY_CSRF_TOKEN": "sec",
+           "ANTIGRAVITY_CONVERSATION_ID": "conv-lead"}
+    chain = [(5000, "zsh"), (4243, "agy"), (1, "launchd")]
+
+    # Lead node exists (resumed after restart, so token is missing).
+    r_lead = ops.lead(bus, {"kind": "agy", "native_id": "conv-lead", "cwd": "/work", "raw": ["agy:conv-lead"]},
+                      "boss", deliver=outbox)
+    assert "End your turn after task_create" in r_lead["guide"]
+    assert "TimerCondition" in r_lead["guide"]
+
+    def fail_deliver(*a):
+        raise RuntimeError("no token for agy conversation conv-lead")
+
+    # 1) Failed delivery (attempts=1, error set): must be flushed at once on capture_agy.
+    m_failed = send(bus, "claude:w1", "@boss", "task 1 done: ok", task_id=1, deliver=fail_deliver)
+    assert m_failed["state"] == "queued" and m_failed["attempts"] == 1 and m_failed["error"]
+
+    # 2) In-flight delivery (attempts=1, error=None): must NOT be retried by flush.
+    m_inflight = queue_message(bus, "claude:w1", "@boss", "in flight msg")
+    assert bus.claim_attempt(m_inflight)
+
+    # 3) Expired message: must NOT be flushed.
+    m_exp = send(bus, "claude:w1", "@boss", "old msg", deliver=fail_deliver)
+    bus.db.execute("UPDATE messages SET expires_at=? WHERE id=?", (clock() - 10, m_exp["id"]))
+
+    res = ops.capture_agy(bus, env=env, chain=chain, deliver=outbox)
+    assert res["flushed"] == 1
+    assert "sec" not in json.dumps(res)
+    assert bus.message(m_failed["id"])["state"] == "delivered"
+    assert bus.message(m_inflight["id"])["state"] == "queued"
+    assert bus.message(m_inflight["id"])["attempts"] == 1
+    assert bus.message(m_exp["id"])["state"] == "queued"
+
+    # Also test ops.join / ops.lead flushing a failed wake addressed to the node.
+    m_failed2 = send(bus, "claude:w1", "@boss", "task 2 done: ok", task_id=2, deliver=fail_deliver)
+    assert m_failed2["state"] == "queued"
+    r2 = ops.lead(bus, {"kind": "agy", "native_id": "conv-lead", "cwd": "/work", "raw": ["agy:conv-lead"]},
+                  "boss", deliver=outbox)
+    assert r2["flushed"] == 1
+    assert bus.message(m_failed2["id"])["state"] == "delivered"
+
+
+# ---------- 12.2 Part 2: agy PreInvocation hook and doctor check ----------
+
+def test_v2_agy_pre_non_bus_session_opens_no_bus(tmp_path, monkeypatch):
+    root = tmp_path / "never-created-bus"
+    monkeypatch.setenv("AGENT_BUS_DIR", str(root))
+    opened = []
+
+    def fail_open(*a, **k):
+        opened.append(1)
+        raise RuntimeError("agy-pre must not open Bus() for a non-bus conversation")
+
+    monkeypatch.setattr(hooks, "Bus", fail_open)
+    out = io.StringIO()
+    assert hooks.run("agy-pre", io.StringIO(json.dumps({"conversationId": "plain-conv", "invocationNum": 0})), out) == 0
+    assert json.loads(out.getvalue()) == {}
+    assert opened == [] and not root.exists()
+
+    # Even when bus.db exists, an unrelated conversation must not open Bus().
+    monkeypatch.undo()
+    b = Bus(root=root)
+    b.close()
+    monkeypatch.setenv("AGENT_BUS_DIR", str(root))
+    monkeypatch.setattr(hooks, "Bus", fail_open)
+    out2 = io.StringIO()
+    assert hooks.run("agy-pre", io.StringIO(json.dumps({"conversationId": "plain-conv", "invocationNum": 0})), out2) == 0
+    assert json.loads(out2.getvalue()) == {}
+    assert opened == []
+
+    # Malformed stdin still outputs valid empty JSON object `{}` and exits 0.
+    monkeypatch.undo()
+    monkeypatch.setenv("AGENT_BUS_DIR", str(root))
+    out3 = io.StringIO()
+    assert hooks.run("agy-pre", io.StringIO("not-json"), out3) == 0
+    assert json.loads(out3.getvalue()) == {}
+
+
+def test_v2_agy_pre_warns_missing_token_only_on_invocation_zero(bus, monkeypatch):
+    ops.lead(bus, {"kind": "agy", "native_id": "conv-lead", "cwd": "/work", "raw": ["agy:conv-lead"]}, "boss")
+
+    out0 = io.StringIO()
+    assert hooks.run("agy-pre", io.StringIO(json.dumps({"conversationId": "conv-lead", "invocationNum": 0})),
+                     out0, bus=bus) == 0
+    d0 = json.loads(out0.getvalue())
+    assert set(d0) == {"injectSteps"} and len(d0["injectSteps"]) == 1
+    msg = d0["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "bus agy-capture" in msg and "@boss" in msg
+
+    # invocationNum > 0: debounced (no repeated token warning).
+    out1 = io.StringIO()
+    assert hooks.run("agy-pre", io.StringIO(json.dumps({"conversationId": "conv-lead", "invocationNum": 1})),
+                     out1, bus=bus) == 0
+    assert json.loads(out1.getvalue()) == {}
+
+    # Once a live token file exists, invocationNum == 0 warns nothing.
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: str(pid) == "4243")
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
+    _write_agy_env(bus, "conv-lead", 4243)
+    out2 = io.StringIO()
+    assert hooks.run("agy-pre", io.StringIO(json.dumps({"conversationId": "conv-lead", "invocationNum": 0})),
+                     out2, bus=bus) == 0
+    assert json.loads(out2.getvalue()) == {}
+
+
+def test_v2_agy_pre_delivers_queued_once_and_skips_delivered(bus, outbox, monkeypatch, capsys):
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: str(pid) == "4243")
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
+    _write_agy_env(bus, "conv-lead", 4243)
+    ops.lead(bus, {"kind": "agy", "native_id": "conv-lead", "cwd": "/work", "raw": ["agy:conv-lead"]},
+             "boss", deliver=outbox)
+
+    # Already delivered message: must NOT be re-injected by the hook.
+    m_del = send(bus, "claude:w1", "@boss", "already delivered text", deliver=outbox)
+    assert m_del["state"] == "delivered"
+
+    # Queued (undelivered) message: must be injected mid-turn (even at invocationNum=3) and marked delivered.
+    m_q = queue_message(bus, "claude:w1", "@boss", "queued secret report")
+    assert m_q["state"] == "queued"
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"conversationId": "conv-lead", "invocationNum": 3})))
+    assert cli.run(["hook", "agy-pre"], bus=bus) == 0
+    d = json.loads(capsys.readouterr().out)
+    assert set(d) == {"injectSteps"} and len(d["injectSteps"]) == 1
+    assert set(d["injectSteps"][0]) == {"systemMessage"}
+    assert set(d["injectSteps"][0]["systemMessage"]) == {"systemMessage"}
+    text = d["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "queued secret report" in text and "already delivered text" not in text
+    assert bus.message(m_q["id"])["state"] == "delivered"
+
+    # Second call injects nothing.
+    out2 = io.StringIO()
+    assert hooks.run("agy-pre", io.StringIO(json.dumps({"conversationId": "conv-lead", "invocationNum": 4})),
+                     out2, bus=bus) == 0
+    assert json.loads(out2.getvalue()) == {}
+
+
+def test_v2_doctor_checks_agy_hook(tmp_path, monkeypatch):
+    from agent_bus import servers
+    root = tmp_path / "bus"
+    home = tmp_path / "home"
+    monkeypatch.setenv("AGENT_BUS_DIR", str(root))
+    monkeypatch.delenv("GEMINI_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(servers, "mcp_servers", lambda now=None: [])
+    monkeypatch.setattr(oslayer, "which", lambda name: str(tmp_path / name))
+    Bus(root=root).close()
+
+    r1 = doctor.run(root=root, runner=lambda cmd, timeout=15: (0, "1.0.0\n"), home=home)
+    by1 = {c["check"]: c for c in r1["checks"]}
+    assert r1["ok"] is True
+    assert by1["agy hooks"]["ok"] is None
+
+    hooks_file = home / ".gemini" / "config" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    hooks_file.write_text(json.dumps({"agent-bus": {"PreInvocation": [{"command": "bus hook agy-pre"}]}}),
+                          encoding="utf-8")
+    r2 = doctor.run(root=root, runner=lambda cmd, timeout=15: (0, "1.0.0\n"), home=home)
+    by2 = {c["check"]: c for c in r2["checks"]}
+    assert by2["agy hooks"]["ok"] is True
+
+
+# ---------- 12.3 Part 3: one-call task start, inline reports and auto-ack inbox ----------
+
+def _fake_argv_clis(tmp_path, monkeypatch):
+    log = tmp_path / "argv.jsonl"
+    fake = tmp_path / "fake_cli.py"
+    fake.write_text(
+        "import json, sys\n"
+        f"with open({str(log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(oslayer, "command", lambda name, which: [sys.executable, str(fake), name])
+    return log
+
+
+def test_v3_pointer_routes_claim_get_and_inbox_without_leaking_secrets(tmp_path, monkeypatch):
+    secret = "TOP-SECRET-991a"
+    log = _fake_argv_clis(tmp_path, monkeypatch)
+    b = Bus(root=tmp_path / "bus", settings=Settings(argv_text="pointer"))
+    try:
+        _write_agy_env(b, "lead1", os.getpid())
+        # 1) New task wake -> points directly to task_claim(id), zero secret in argv.
+        t = ops.create_task(b, "agy:lead1", "codex:w1", f"title {secret}", f"body {secret}")["task"]
+        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        wake_argv = " ".join(rows[-1])
+        assert f"task_claim({t['id']})" in wake_argv and secret not in wake_argv
+        assert "bus_inbox" not in wake_argv
+
+        # 2) Worker claims and finishes with done/blocked/failed -> points creator to task_get(id), zero secret.
+        claimed = ops.claim_task(b, "codex:w1", t["id"])
+        assert claimed["body"] == f"body {secret}"
+        ops.update_task(b, "codex:w1", t["id"], "blocked", note=f"q {secret}")
+        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        blocked_argv = " ".join(rows[-1])
+        assert f"Task {t['id']} is blocked" in blocked_argv and f"task_get({t['id']})" in blocked_argv
+        assert secret not in blocked_argv
+
+        ops.update_task(b, "codex:w1", t["id"], "done", note=f"done {secret}", report=f"rep {secret}")
+        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        done_argv = " ".join(rows[-1])
+        assert f"Task {t['id']} is done" in done_argv and f"task_get({t['id']})" in done_argv
+        assert secret not in done_argv
+
+        # 3) Plain bus_send (with task_id) and cancel -> must point to bus_inbox(ack=true), NOT task_get.
+        ops.send_message(b, "agy:lead1", "codex:w1", f"answer {secret}", task_id=t["id"])
+        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        send_argv = " ".join(rows[-1])
+        assert "bus_inbox(ack=true)" in send_argv and "task_get" not in send_argv and secret not in send_argv
+
+        t2 = ops.create_task(b, "agy:lead1", "codex:w1", "second", "body")["task"]
+        ops.claim_task(b, "codex:w1", t2["id"])
+        ops.cancel_task(b, "agy:lead1", t2["id"], note=f"stop {secret}")
+        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        cancel_argv = " ".join(rows[-1])
+        assert "bus_inbox(ack=true)" in cancel_argv and "task_get" not in cancel_argv and secret not in cancel_argv
+    finally:
+        b.close()
+
+
+def test_v3_read_task_inlines_report_and_truncates_over_limit(bus, outbox):
+    t = ops.create_task(bus, "claude:lead", "codex:w1", "work", "do it", deliver=outbox)["task"]
+    ops.claim_task(bus, "codex:w1", t["id"])
+
+    r0 = ops.read_task(bus, "claude:lead", t["id"])
+    assert r0["report"] is None and r0["report_truncated"] is False
+
+    short_rep = "A" * 2048
+    ops.update_task(bus, "codex:w1", t["id"], "running", "part 1", report=short_rep, deliver=outbox)
+    r1 = ops.read_task(bus, "claude:lead", t["id"])
+    assert r1["report"] == short_rep and r1["report_truncated"] is False
+
+    long_rep = "B" * (INLINE_REPORT_CHARS + 500)
+    ops.update_task(bus, "codex:w1", t["id"], "done", "all done", report=long_rep, deliver=outbox)
+    r2 = ops.read_task(bus, "claude:lead", t["id"])
+    assert len(r2["report"]) == INLINE_REPORT_CHARS and r2["report"] == long_rep[:INLINE_REPORT_CHARS]
+    assert r2["report_truncated"] is True
+    assert Path(r2["report_path"]).read_text(encoding="utf-8") == long_rep
+
+
+def test_v3_inbox_ack_is_atomic_and_optional(bus, outbox, capsys):
+    m1 = send(bus, "claude:lead", "codex:w1", "first", deliver=outbox)
+    # Default ack=False: unlocked peek, message stays delivered.
+    seen_tx = []
+    real_inbox = bus.inbox
+
+    def spy_inbox(who):
+        seen_tx.append(bus.db.in_transaction)
+        return real_inbox(who)
+
+    bus.inbox = spy_inbox
+    peek = ops.inbox(bus, "codex:w1")
+    assert [m["id"] for m in peek] == [m1["id"]] and peek[0]["state"] == "delivered"
+    assert seen_tx[-1] is False
+    assert bus.message(m1["id"])["state"] == "delivered"
+
+    # ack=True: reads and acks in one transaction; a message added later is untouched.
+    got = ops.inbox(bus, "codex:w1", ack=True)
+    assert seen_tx[-1] is True
+    assert [m["id"] for m in got] == [m1["id"]] and got[0]["state"] == "acked"
+    assert bus.message(m1["id"])["state"] == "acked"
+    assert ops.inbox(bus, "codex:w1") == []
+
+    # Verify CLI --ack and MCP ack=True.
+    m2 = send(bus, "claude:lead", "codex:w1", "second", deliver=outbox)
+    assert cli.run(["--as", "codex:w1", "inbox", "--ack"], bus=bus, deliver=outbox) == 0
+    cli_rows = json.loads(capsys.readouterr().out)
+    assert [m["id"] for m in cli_rows] == [m2["id"]] and cli_rows[0]["state"] == "acked"
+    assert bus.message(m2["id"])["state"] == "acked"
+
+    m3 = send(bus, "claude:lead", "codex:w1", "third", deliver=outbox)
+    srv = Server(bus=bus, agent="codex", deliver=outbox)
+    mcp_rows = srv.call("bus_inbox", {"me": "codex:w1", "ack": True})
+    assert [m["id"] for m in mcp_rows] == [m3["id"]] and mcp_rows[0]["state"] == "acked"
+    assert bus.message(m3["id"])["state"] == "acked"
+
+
+# ---------- 12.4 Part 4: lean task_list and compact per-agent MCP surface ----------
+
+def test_v4_task_list_strips_body_unless_requested(bus, outbox, capsys):
+    big_body = "Z" * 5120
+    t = ops.create_task(bus, "claude:lead", "codex:w1", "big task", big_body, deliver=outbox)["task"]
+
+    # Default: body omitted, body_chars present (both mine=False and mine=True).
+    for mine in (False, True):
+        rows = ops.list_tasks(bus, "claude:lead", mine=mine)
+        assert len(rows) == 1 and rows[0]["id"] == t["id"]
+        assert "body" not in rows[0] and rows[0]["body_chars"] == 5120
+
+    # CLI default vs --full
+    assert cli.run(["--as", "claude:lead", "task", "list"], bus=bus, deliver=outbox) == 0
+    cli_lean = json.loads(capsys.readouterr().out)
+    assert "body" not in cli_lean[0] and cli_lean[0]["body_chars"] == 5120
+
+    assert cli.run(["--as", "claude:lead", "task", "list", "--full"], bus=bus, deliver=outbox) == 0
+    cli_full = json.loads(capsys.readouterr().out)
+    assert cli_full[0]["body"] == big_body and cli_full[0]["body_chars"] == 5120
+
+    # MCP default vs include_body=True
+    srv = Server(bus=bus, agent="codex", deliver=outbox)
+    mcp_lean = srv.call("task_list", {"me": "codex:w1", "mine": True})
+    assert "body" not in mcp_lean[0] and mcp_lean[0]["body_chars"] == 5120
+    mcp_full = srv.call("task_list", {"me": "codex:w1", "mine": True, "include_body": True})
+    assert mcp_full[0]["body"] == big_body
+
+
+def test_v4_tools_for_claude_omits_me_and_shell_only_node_tools(bus, outbox, monkeypatch):
+    from agent_bus.adapters import claude as ad_claude
+    s_claude = Server(bus=bus, agent="claude", deliver=outbox)
+    c_tools = s_claude.handle({"method": "tools/list"})["tools"]
+    c_names = {t["name"] for t in c_tools}
+    assert len(c_tools) == 11
+    assert not (c_names & {"bus_join", "bus_leave", "bus_node"})
+    assert all("me" not in t["inputSchema"]["properties"] for t in c_tools)
+    assert len(json.dumps(c_tools)) < 3200
+
+    # Direct Server.call("bus_join", ...) still works for Claude.
+    monkeypatch.setattr(ad_claude, "claude_session_pid", lambda: 4242)
+    monkeypatch.setattr(ad_claude, "claude_session_name", lambda pid: "boss-tab")
+    monkeypatch.setattr(ad_claude, "entry_for_pid", lambda pid: {"sessionId": "sid-b", "name": "boss-tab",
+                                                                 "cwd": "/work"} if pid == 4242 else None)
+    s_claude2 = Server(bus=bus, agent="claude", deliver=outbox)
+    assert s_claude2.call("bus_join", {"role": "orchestrator", "name": "boss"})["address"] == "@boss"
+
+    for kind in ("codex", "agy"):
+        tools = Server(bus=bus, agent=kind, deliver=outbox).handle({"method": "tools/list"})["tools"]
+        assert len(tools) == 14
+        assert all("me" in t["inputSchema"]["properties"] for t in tools)
+        assert len(json.dumps(tools)) < 5200
+
+
+def test_v4_initialize_returns_instructions(bus):
+    init = Server(bus=bus, agent="agy").handle({"method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+    ins = init.get("instructions") or ""
+    assert 100 < len(ins) < 900
+    for word in ("task_claim", "task_get", "bus_inbox", "task_create"):
+        assert word in ins
+
+
+

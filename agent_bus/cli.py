@@ -13,7 +13,6 @@ from pathlib import Path
 
 from . import ops
 from .servers import RECONNECT
-from .adapters.agy import agy_capture
 from .delivery import shell_identity, shell_native
 from .oslayer import check_platform
 from .store import Bus, BusError
@@ -36,6 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("text")
     s.add_argument("--task", type=int)
     s = sub.add_parser("inbox", help="unacknowledged messages to --as")
+    s.add_argument("--ack", action="store_true", help="mark the returned messages as read")
     s = sub.add_parser("ack", help="acknowledge a message to --as (after you acted on it)")
     s.add_argument("message_id")
 
@@ -96,6 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
     ls = t.add_parser("list")
     ls.add_argument("--state")
     ls.add_argument("--mine", action="store_true", help="only tasks of --as (acks their reports)")
+    ls.add_argument("--full", dest="include_body", action="store_true", help="include full task body")
     cl = t.add_parser("claim")
     cl.add_argument("id", type=int)
     u = t.add_parser("update")
@@ -117,8 +118,8 @@ def build_parser() -> argparse.ArgumentParser:
     tm = sub.add_parser("timer", help="optional OS timer that runs the sweep every minute. Dry run unless --apply")
     tm.add_argument("action", choices=("install", "uninstall", "status"))
     tm.add_argument("--apply", action="store_true")
-    hk = sub.add_parser("hook", help="Claude Code hooks for bus workers: reads the hook JSON on stdin; always exits 0")
-    hk.add_argument("kind", choices=("pretool", "stop"))
+    hk = sub.add_parser("hook", help="hooks for bus sessions (Claude Code pretool/stop, agy agy-pre): reads JSON on stdin; always exits 0")
+    hk.add_argument("kind", choices=("pretool", "stop", "agy-pre"))
     sub.add_parser("agy-capture", help="agy only: register this agy conversation (run from the agy agent's shell tool)")
     s = sub.add_parser("doctor", help="check this device's bus: settings, folder access, bus.db, nodes, timer, the "
                                       "CLIs and their bus setup. Exit 1 when a check fails")
@@ -233,7 +234,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             maybe_sweep(b, deliver=deliver)
         who = a.who or auto_sender(b)
         if a.cmd == "agy-capture":
-            out(agy_capture(b.root))
+            out(ops.capture_agy(b, deliver=deliver))
         elif a.cmd in ("lead", "join"):
             me = shell_identity(b, allow_subagent=a.subagent)
             try:
@@ -282,7 +283,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         elif a.cmd == "send":
             out(ops.send_message(b, who, a.to, a.text, task_id=a.task, deliver=deliver))
         elif a.cmd == "inbox":
-            out(ops.inbox(b, who))
+            out(ops.inbox(b, who, ack=a.ack))
         elif a.cmd == "ack":
             out(ops.ack(b, who, a.message_id))
         elif a.cmd == "task":
@@ -292,7 +293,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             elif a.tcmd == "get":
                 out(ops.read_task(b, who, a.id))
             elif a.tcmd == "list":
-                out(ops.list_tasks(b, who, a.state, a.mine))
+                out(ops.list_tasks(b, who, a.state, a.mine, include_body=a.include_body))
             elif a.tcmd == "claim":
                 out(ops.claim_task(b, who, a.id))
             elif a.tcmd == "update":

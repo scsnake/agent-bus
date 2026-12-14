@@ -202,6 +202,14 @@ def check_setup(root: Path, home: Path, installed: set[str]) -> list[dict]:
         out.append(check("claude worker hooks", None if missing else True,
                          f"missing `bus hook {' and '.join(missing)}`: a Claude worker can wait on the user"
                          if missing else "bus hook pretool and stop found"))
+    if "agy" in installed:
+        agy_dir = Path(os.environ["GEMINI_CONFIG_DIR"]) if os.environ.get("GEMINI_CONFIG_DIR") else home / ".gemini" / "config"
+        text = json.dumps(_json(agy_dir / "hooks.json") or {})
+        has = "hook agy-pre" in text
+        out.append(check("agy hooks", True if has else None,
+                         "bus hook agy-pre found" if has else
+                         "optional: add `bus hook agy-pre` to ~/.gemini/config/hooks.json (PreInvocation) for "
+                         "token-expiry reminders and mid-turn message delivery"))
     if "codex" in installed:
         cfg = _toml(Path(os.environ.get("CODEX_HOME") or home / ".codex") / "config.toml") or {}
         roots = [str(Path(r).expanduser()) for r in (cfg.get("sandbox_workspace_write") or {}).get("writable_roots") or []]

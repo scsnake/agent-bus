@@ -1,6 +1,6 @@
 # agent-bus: design
 
-Status: built and tested for one computer on macOS, Linux and Windows (sections 7 and 10). Nodes and groups on one device (section 11) are built; the rest of team init (section 8.2) and cross-device agents (section 9) are designs only. Written 2026-12-07; status updated 2026-12-12.
+Status: built and tested for one computer on macOS, Linux and Windows (sections 7 and 10). Nodes and groups on one device (section 11) and same-device wake and token improvements (section 12) are built; the rest of team init (section 8.2) and cross-device agents (section 9) are designs only. Written 2026-12-07; status updated 2026-12-14.
 Tested with: Claude Code 2.1.337, Codex CLI 0.174.0, Antigravity CLI (`agy`) 1.5.25, on macOS.
 
 This repo is planned for public use. The design must not depend on one person's devices, network or terminal. See section 1.1.
@@ -1195,7 +1195,210 @@ Live test 2026-12-12 (agy 1.5.28, print mode, lowest model): a `PostInvocation` 
 
 Tests `test_t_*`, fault rows `t *`. 379 tests pass on macOS (3 skipped); fault check 242 of 246 rows caught (the 4 Linux-only rows).
 
-## 12. Sources
+## 12. Same-device improvements: agy wakes and token cost
+
+Status: built and tested on macOS (2026-12-14), parts 12.1–12.4.
+Scope: one computer only. No schema migration, no cross-device code, and no external dependencies.
+
+Goals:
+
+1. Remove multi-minute wake delays when `agy` leads Claude or Codex workers (multi-conversation `agy` PID sharing, stale `self.detected`, missing token after resume, and mid-turn waits).
+2. Cut per-task tool calls from 4 to 1 on the worker (`task_claim`) and from 3 to 1 on the orchestrator (`task_get`).
+3. Cut idle and active context cost (`task_list` without 16 KB bodies, compact per-agent MCP schemas, and MCP `initialize` instructions).
+
+### 12.0 Implementation rules (read before Part 1)
+
+1. **Build in order:** `12.1` → `12.2` → `12.3` → `12.4`. Finish and verify one part before starting the next.
+2. **Keep the service-layer boundary:** `cli.py` and `mcp_server.py` call only `ops` (`test_svc_front_ends_call_only_ops` in `tests/test_service.py`). Add every new `Bus` board method to `BOARD_CALLS` in `tests/test_service.py`.
+3. **Tests and fault rows:** put new unit tests in `tests/test_same_device_v2.py` and add new fault rows (`v1 *` .. `v4 *`) to `tools/fault_check.py`. Never delete an existing fault row; when a line in `agent_bus/` intentionally changes and breaks an old row's search anchor, update that anchor string as noted in each part below.
+4. **Verify after every part:** run `uv run pytest` and `uv run python tools/fault_check.py`. Every row (except the 4 Linux-only rows on macOS, or POSIX rows on Windows) must report `CAUGHT`.
+5. **No live sends without approval:** unit tests must fake subprocesses and HTTP calls. Never send into real open user sessions without the user's `"go"`.
+
+---
+
+### 12.1 Part 1: agy multi-conversation identity and instant wake flush
+
+Problems solved:
+
+- One `agy` TUI (across `/new` or `/conversations`) or `agy --hub` process runs one `agent-bus-mcp` child for several conversations. `adapters/agy.py:identity` picks the first matching `.env` file in arbitrary `glob` order, and `mcp_server.py:Server.me` caches `self.detected` forever. Tasks created in a second conversation record the first conversation as `creator`, so worker reports wake the wrong conversation.
+- After an `agy` resume, worker wakes fail (`no token`) and wait for `retry_after` (120 s) plus `sweep_every` (60 s). Running `bus agy-capture` or `bus lead` / `bus join` writes the new token file, but does not flush queued messages waiting for that conversation.
+- `ops.orchestrator_guide` does not tell the orchestrator to end its turn after `task_create` (an `agy` lead that waits on `schedule` with default `TimerCondition="never"` ignores incoming wakes until the timer ends).
+
+Changes:
+
+1. **Localhost `GetConversation` helper (`agent_bus/adapters/agy.py`).**
+   - Add `LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")` and `agy_run_state(vals: dict, conv: str, timeout: float = 0.5) -> str | None`.
+   - Validate `vals.get("ANTIGRAVITY_LS_ADDRESS")` (`host:port`): check with `urllib.parse.urlsplit(f"http://{addr}")` that `hostname` is in `{"127.0.0.1", "localhost", "::1"}` and `port` is an integer, and `vals.get("ANTIGRAVITY_CSRF_TOKEN")` is non-empty. Refuse any other host (return `None`) so a bad `.env` file can never send the CSRF token off-host.
+   - Use `urllib.request.build_opener(urllib.request.ProxyHandler({}))` (bypass `HTTP_PROXY`) to `POST http://<addr>/product.v1.ConversationService/GetConversation` with JSON body `{"conversationId": conv}` and headers `Content-Type: application/json`, `Connect-Protocol-Version: 1`, `x-antigravity-csrf-token: <token>`.
+   - Note: `GetConversation` returns the conversation object at the top level (`data["state"]["runState"]`), not under `"conversation"`. Return the `runState` string (`"RUN_STATE_RUNNING"`, `"RUN_STATE_IDLE"`, `"RUN_STATE_CANCELLING"`) or `None` on any `OSError`, `ValueError` or HTTP error.
+2. **Disambiguate multiple conversations on one `agy` PID (`agent_bus/adapters/agy.py`, `agent_bus/mcp_server.py`).**
+   - In `adapters/agy.py:identity(bus)`: collect all `.env` files `(conv, vals)` whose `vals.get("PID") in pids and token_alive(vals)`.
+     - `0` matches: return `None`.
+     - `1` match: return `f"agy:{conv}"` with **no HTTP call** (keeps existing unit tests fast and offline).
+     - `>1` matches: query `agy_run_state(vals, conv)` for each. If **exactly one** returns `"RUN_STATE_RUNNING"`, return `f"agy:{conv}"`. Otherwise return `None` (ambiguous: caller passes `me`).
+   - In `adapters/agy.py:state_native(bus, native_id)`: keep `NO_TOKEN` when the file is missing (keep the exact `return NO_TOKEN\n` anchor for fault row `t agy no token as unknown`), and `None` when `not token_alive(vals)`. When alive, map `agy_run_state`: `"RUN_STATE_IDLE"` → `"idle"`, `"RUN_STATE_RUNNING"` or `"RUN_STATE_CANCELLING"` → `"busy"`, `None` → `"live"`.
+   - In `mcp_server.py:Server.me(args)`: when `self.agent == "agy"`, re-run `self.detected = detect_identity(self.agent, self.bus)` on **every** call (remove `if not self.detected`), right above `node = self.node_address()`. Keep the exact lines `if node or self.detected:\n            return node or self.detected` untouched (anchor for fault row `r mcp node only when named`). When `detect_identity` returns `None` (no token or ambiguous multi-conversation PID), `Server.me` naturally falls through to `args.get("me")` (`@name` or `agy:<conv>`).
+3. **Flush queued messages on token capture and join (`agent_bus/store.py`, `agent_bus/ops.py`, `agent_bus/cli.py`).**
+   - Keep `adapters/agy.py:agy_capture` return dict unchanged (`{"conversation", "address", "pid", "file"}`) so `tests/test_agy_capture.py:test_cap1_*` and fault row `cap token in result` stay valid.
+   - Add `Bus.queued_for(self, recipients: list[str]) -> list[dict]` in `store.py` (and add `"queued_for"` to `BOARD_CALLS` in `tests/test_service.py`):
+     `SELECT * FROM messages WHERE recipient IN (...) AND state='queued' AND expires_at >= ? AND attempts < ? AND (attempts = 0 OR error IS NOT NULL) ORDER BY created_at`.
+     *(Why `attempts = 0 OR error IS NOT NULL`? A row with `attempts > 0 AND error IS NULL` has an attempt in flight in another process; skipping it prevents a double send while bypassing `retry_after` for attempts that already failed with `"no token"`.)*
+   - Add `ops.flush_inbox(bus: Bus, recipients: list[str], deliver=None) -> list[dict]`: deduplicate empty/repeated addresses, read `bus.queued_for(recipients)`, and run `attempt(bus, m, deliver)` on each (`claim_attempt` arbitrates races with `sweep`).
+   - Add `ops.capture_agy(bus: Bus, env=None, chain=None, deliver=None) -> dict`: call `adapters.agy.agy_capture(bus.root, env, chain)`, look up `node = bus.node_by_native("agy", cap["conversation"])`, flush `[cap["address"]] + ([f"@{node['name']}"] if node else [])`, and return `{**cap, "flushed": sum(m["state"] == "delivered" for m in sent)}`. Route `cli.py` `agy-capture` through `ops.capture_agy(b, deliver=deliver)`.
+   - At the end of `ops.join` (after `readdress` and `notices` delivery), call `flush_inbox(bus, [_addr(name)], deliver)` and include `"flushed"` count in the returned dict (covers `bus lead`, `bus join`, `bus adopt` and MCP `bus_join`).
+4. **Turn-end rule in `ops.orchestrator_guide` (`agent_bus/ops.py`).**
+   - Add bullet: `"- End your turn after task_create: do not poll or wait on a timer. Reports wake you (agy schedule fallback: TimerCondition=\"any\")."`
+
+Tests (`test_v1_*`) and fault rows (`v1 *`):
+
+- `test_v1_agy_mcp_switches_conversation_on_same_pid`: two live `.env` files with one `agy` PID; fake `agy_run_state` marks `conv2` `RUN_STATE_RUNNING` → `Server.me` returns `agy:conv2` (or `@node2`), then switches to `conv1` on the next call when `conv1` is running; when both or neither are running, `Server.me` returns `agy:?` unless `me="@node2"` is passed.
+- `test_v1_agy_run_state_refuses_non_loopback_and_maps_states`: `evil.example:80` is refused with zero socket connect; `RUN_STATE_IDLE` → `"idle"`, `RUN_STATE_RUNNING` → `"busy"`, error → `"live"`.
+- `test_v1_capture_and_join_flush_failed_wakes_but_skip_inflight`: a report to `@boss` fails (`no token`, `attempts=1, error="no token..."`); `ops.capture_agy` (and `ops.lead`) delivers it at once without waiting `retry_after`; a row with `attempts=1, error=None` (in flight) is skipped; expired rows are skipped.
+- Fault rows: `v1 agy detected cached`, `v1 multi-env picks first without runState`, `v1 non-loopback allowed`, `v1 capture does not flush`, `v1 join does not flush`, `v1 flush retries inflight`.
+
+---
+
+### 12.2 Part 2: agy `PreInvocation` hook (`bus hook agy-pre`) and doctor check
+
+Problems solved:
+
+- After `agy -r` (resume), the user's first prompt runs before `bus agy-capture`, so the session stays in `no token` state unless reminded, and queued bus messages stay unread until a tool call or recapture.
+- While an `agy` session runs a multi-step turn, queued messages whose `agentapi` push failed (or arrived while `no token`) have no zero-argv pipe path into the turn.
+
+Contract of `agy` `PreInvocation` (`~/.gemini/config/hooks.json`):
+
+- Input on `stdin`: camelCase JSON with `conversationId` (`str`), `invocationNum` (`int`, `0` at turn start, `1, 2, ...` after tool results), `cwd`, etc.
+- Output on `stdout`: strict protojson `PreInvocationHookResult`. Unknown keys fail parsing. Write `{}\n` when doing nothing, or `{"injectSteps": [{"systemMessage": {"systemMessage": "<text>"}}]}\n` when injecting. Always exit `0`.
+
+Changes:
+
+1. **Read-only fast gate (`agent_bus/hooks.py`).**
+   - Add `agy_hook_target(conv: str | None) -> tuple[str | None, bool, bool]`:
+     - Validate `conv` with `TARGET_RE["agy"]`. If invalid or `bus.db` does not exist, return `(None, False, False)` without creating any folder or opening `Bus()`.
+     - Open `bus.db` read-only (`mode=ro`, `timeout=1`) and check:
+       1. `node_name`: `SELECT name FROM nodes WHERE kind='agy' AND native_id=?`.
+       2. `has_queued`: `SELECT 1 FROM messages WHERE recipient IN (?, ?) AND state='queued' AND expires_at >= ? LIMIT 1` (using `time.time()`, recipients `agy:<conv>` and `@<node_name>`).
+       3. `needs_token`: `(node_name is not None or has open task naming agy:<conv>)` and (`agy_token_file` missing or `not token_alive`).
+     - Close the read-only connection and return `(node_name, has_queued, needs_token)`. In normal non-bus `agy` conversations (the common case), `has_queued` and `needs_token` are both `False`, so no writable `Bus()` is ever opened (same rule as `test_h8_hook_opens_no_bus`).
+2. **Atomic hook delivery of queued messages (`agent_bus/store.py`, `agent_bus/ops.py`).**
+   - Add `Bus.claim_hook_messages(self, recipients: list[str]) -> list[dict]` in `store.py` (and add `"claim_hook_messages"` to `BOARD_CALLS` in `tests/test_service.py`):
+     Inside `with self.tx():`, read `SELECT * FROM messages WHERE recipient IN (...) AND state='queued' AND expires_at >= ? ORDER BY created_at`, update each matched row with `UPDATE messages SET state='delivered', delivered_at=?, updated_at=?, error=NULL WHERE id=? AND state='queued'`, and collect only the rows where `cur.rowcount == 1`. Log `"deliver"` with `via="agy_hook", ok=True` for each claimed row.
+     *(Why `state='queued'` only, never `'delivered'`? Messages delivered by `agy agentapi send-message` are already `'delivered'` and already in the conversation stream. Claiming only `'queued'` rows and marking them `'delivered'` guarantees each message is injected at most once, with no scratch state file and no `ps` `argv` exposure.)*
+   - Add `ops.deliver_hook(bus: Bus, recipients: list[str]) -> list[dict]`: wrapper calling `bus.claim_hook_messages`.
+3. **Hook handler and CLI wiring (`agent_bus/hooks.py`, `agent_bus/cli.py`).**
+   - Add `hooks.agy_pre(stdin_data: dict, bus: Bus | None = None) -> tuple[dict, Bus | None]`:
+     - Extract `conv = data.get("conversationId")`, `inv = data.get("invocationNum", 0)`.
+     - Run `agy_hook_target(conv)` (or query `bus` when a test passes one). Warn about a missing/dead token **only when `inv == 0`** (debounce across tool rounds in one turn). Claim queued messages at **any `inv`**.
+     - If nothing to warn and no queued messages claimed, return `{}, b`.
+     - Build `systemMessage` text joining:
+       - Token reminder (when `inv == 0` and `needs_token`): `"[agent-bus] Wake token missing or expired for <@name or agy:conv>: run `bus agy-capture` in your shell tool so other sessions can wake you while idle."`
+       - Each claimed message's `m["body"]` (full text is safe: stdout is a pipe, not `argv`), followed by `" Your bus address is <recipient>."`
+     - Return `{"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts)}}]}, b`.
+   - In `hooks.run(kind, stdin, stdout, bus=None, deliver=None)`: add `elif kind == "agy-pre":` inside the existing `try` block. Write `json.dumps(out) + "\n"` (always at least `"{}\n"`, including on error when `kind == "agy-pre"`). Keep the existing `except` and `finally` lines unchanged (anchors for `cls hook *` fault rows).
+   - In `cli.py:build_parser`: change `hook` `kind` choices to `("pretool", "stop", "agy-pre")`.
+4. **`bus doctor` check (`agent_bus/doctor.py`).**
+   - In `check_setup`: when `"agy" in installed`, read `home / ".gemini" / "config" / "hooks.json"` (and `$GEMINI_CONFIG_DIR/hooks.json` when set; check `~/.gemini/config/hooks.json`). Report `check("agy hooks", True if "hook agy-pre" in text else None, ...)` — informational (`None`) when missing so existing `test_doc_all_good` stays `ok=True`, and `True` when configured.
+
+Tests (`test_v2_*`) and fault rows (`v2 *`):
+
+- `test_v2_agy_pre_non_bus_session_opens_no_bus`: non-bus conversation writes `"{}\n"`, creates no `~/.agent-bus` files, opens no `Bus()`.
+- `test_v2_agy_pre_warns_missing_token_only_on_invocation_zero`: node `@boss` with dead/missing `.env` gets the `bus agy-capture` reminder at `invocationNum=0`, and `{}` at `invocationNum=1`.
+- `test_v2_agy_pre_delivers_queued_once_and_skips_delivered`: two messages (`queued` and `delivered`); `agy-pre` injects only the `queued` one, marks it `delivered`, and a second `agy-pre` call outputs `{}`. Output JSON has only `injectSteps` -> `systemMessage` -> `systemMessage`.
+- `test_v2_doctor_checks_agy_hook`: missing → `ok is None`; present → `ok is True`.
+- Fault rows: `v2 agy-pre warns every invocation`, `v2 agy-pre re-injects delivered`, `v2 agy-pre opens bus for non-node`, `v2 agy-pre bad json on error`.
+
+---
+
+### 12.3 Part 3: one-call task start, inline reports and auto-ack inbox
+
+Problems solved:
+
+- In pointer mode (the default), a worker spends 4 tool calls before doing work: `bus_inbox` → `task_get` → `task_claim` → `bus_ack`. Yet `Bus.claim_task` already returns the full task row (`title`, `body`, `creator`, `after`) and acks task messages.
+- A creator spends 3 tool calls to read a finished task: `bus_inbox` → `task_get` → `read_file(report_path)`.
+- Reading a plain `bus_send` message takes 2 calls (`bus_inbox`, then `bus_ack`).
+
+Changes:
+
+1. **One-call worker instructions (`agent_bus/ops.py`).**
+   - Update `ops.wake_text(t)` to instruct: `"New task {i}: {t['title']}. Call task_claim({i}) to claim it and read its full body (or task_get({i}) to inspect without claiming), do the work, then task_update({i}, state, note, report) (state: running, blocked, done or failed). Your bus address is {to}: pass it as \`me\` if a tool shows you as unknown."`
+   - Update `ops.worker_guide(node)` first bullet to match: `call task_claim(N) (returns title and body, and acks the wake), do the work, then task_update(...)`.
+2. **Action-specific pointers with zero user text in `argv` (`agent_bus/delivery.py`).**
+   - Keep user/model text (`title`, `body`, `note`, `report`, `bus_send` text) **100% out of `argv`** in pointer mode.
+   - Add `pointer_kind(body: str, task_id) -> str | None`: strip the leading `[bus from ...] ` header from `body`.
+     - If `task_id is not None` and the remainder starts with `f"New task {task_id}: "`: return `"claim"`.
+     - If `task_id is not None` and the remainder starts with `f"task {task_id} done:"`, `f"task {task_id} blocked:"`, or `f"task {task_id} failed:"`: return that fixed state word (`"done"`, `"blocked"`, or `"failed"`).
+     - Otherwise (plain `bus_send`, answers to `blocked`, `cancelled`, `silent`, `orphaned`, `cannot start`): return `None`.
+   - Update `pointer_text(sender: str, recipient: str, msg_id: str, task_id=None, action: str | None = None) -> str` (and pass `action=pointer_kind(text, task_id)` from `deliver_raw`):
+     - `action == "claim"`: `f"{header(sender, task_id)} New task {task_id} waits for you on agent-bus (message {msg_id}). Call task_claim({task_id}) to claim it, read its body and ack this wake, then follow its steps to the end. Your address is {recipient}: pass it as \`me\` if a tool shows you as unknown."`
+     - `action in ("done", "blocked", "failed")`: `f"{header(sender, task_id)} Task {task_id} is {action} on agent-bus (message {msg_id}). Call task_get({task_id}) to read the note and report and ack this notice. Your address is {recipient}: pass it as \`me\` if a tool shows you as unknown."`
+     - `action is None`: `f"{header(sender, task_id)} Message {msg_id} waits for you on agent-bus. Call bus_inbox(ack=true) to read and ack it, then do what it asks (a new task: follow its steps to the end). Your address is {recipient}: pass it as \`me\` if a tool shows you as unknown."`
+   - Update `tests/test_pointer.py` (`test_p1_pointer_keeps_text_out_of_argv` and `test_p2_task_title_not_in_argv`) and fault row `p1 pointer only read+ack` in `tools/fault_check.py` to match the updated `bus_inbox(ack=true)` anchor while keeping all `SECRET not in argv` checks.
+3. **Inline report content in `ops.read_task` (`agent_bus/store.py`, `agent_bus/ops.py`).**
+   - Add `INLINE_REPORT_CHARS = 8192` in `store.py`.
+   - In `ops.read_task(bus, who, task_id)`: after the `with bus.tx():` block commits (so file I/O never holds the SQLite write lock), if `t.get("report_path")`:
+     - Try reading up to `INLINE_REPORT_CHARS + 1` characters (`encoding="utf-8", errors="replace"`) from `Path(t["report_path"])`.
+     - Set `t["report"] = data[:INLINE_REPORT_CHARS]` and `t["report_truncated"] = len(data) > INLINE_REPORT_CHARS`. On `OSError`, set `t["report"] = None` and `t["report_truncated"] = False`.
+     - When `report_path` is `None`, set `t["report"] = None` and `t["report_truncated"] = False`.
+4. **Atomic `ack` option on `inbox` (`agent_bus/store.py`, `agent_bus/ops.py`, `agent_bus/cli.py`, `agent_bus/mcp_server.py`).**
+   - Default `ack: bool = False` everywhere so `bus --as @x inbox` from a terminal peeks without consuming messages and existing tests stay green.
+   - Add `Bus.ack_messages(self, mids: list[str], who: str)` in `store.py` (add `"ack_messages"` to `BOARD_CALLS` in `tests/test_service.py`): marks `id IN (...) AND recipient = ? AND state IN ('queued', 'delivered')` as `'acked'`.
+   - In `ops.inbox(bus, who, ack: bool = False)`: when `ack=False`, keep the unlocked read (`bus.inbox(who)`). When `ack=True`, run `rows = bus.inbox(who)` and `bus.ack_messages([m["id"] for m in rows], who)` inside one `with bus.tx():` transaction (a message arriving after the read is not acked), and return the rows with `"state": "acked"`.
+   - Add `--ack` to `bus inbox` in `cli.py` and `ack: {"type": "boolean"}` to `bus_inbox` in `mcp_server.py`. Update fault rows `svc cli inbox raw rows` and `svc mcp inbox own fields` in `tools/fault_check.py` for the new `ack=` keyword argument.
+
+Tests (`test_v3_*`) and fault rows (`v3 *`):
+
+- `test_v3_pointer_routes_claim_get_and_inbox_without_leaking_secrets`: `create_task` with `SECRET` in title/body → `argv` names `task_claim` and has no `SECRET`; `update_task("done", note=SECRET, report=SECRET)` → `argv` names `task_get` and `"is done"`, no `SECRET`; `bus_send(task_id=N, text=SECRET)` and `cancel_task(note=SECRET)` → `argv` names `bus_inbox(ack=true)`, no `SECRET`.
+- `test_v3_read_task_inlines_report_and_truncates_over_limit`: 2 KB report → `report` equals full text, `report_truncated is False`; 10 KB report → `len(report) == 8192`, `report_truncated is True`, `report_path` still readable on disk.
+- `test_v3_inbox_ack_is_atomic_and_optional`: `inbox(ack=False)` takes no write lock and leaves state `delivered`; `inbox(ack=True)` acks read messages in one transaction and does not ack a message inserted right after.
+- Fault rows: `v3 pointer leaks note on done`, `v3 cancel routed to task_get`, `v3 report truncated flag wrong`, `v3 inbox ack not in tx`, `v3 inbox always acks`.
+
+---
+
+### 12.4 Part 4: lean `task_list` and compact per-agent MCP surface
+
+Problems solved:
+
+- `task_list` returns `body` (up to 16 KB per task) for every row, dumping old prompts back into the orchestrator's context on every `task_list(mine=true)` check.
+- `agent-bus-mcp` registers 14 verbose schemas with `me` on every tool in all three CLIs, and returns no `instructions` in MCP `initialize` (causing `agy` to read individual lazy `.json` schema files).
+
+Changes:
+
+1. **Omit `body` from `ops.list_tasks` by default (`agent_bus/ops.py`, `agent_bus/cli.py`, `agent_bus/mcp_server.py`).**
+   - Keep `Bus.list_tasks(self, state=None, who=None)` in `store.py` unchanged (existing race tests in `tests/test_review_fixes.py` monkeypatch that exact two-argument signature).
+   - Add helper `_project_tasks(rows: list[dict], include_body: bool) -> list[dict]` in `ops.py`: always include `"body_chars": len(t["body"])`; delete `"body"` from each copied dict unless `include_body` is `True`.
+   - Change `ops.list_tasks(bus, who, state=None, mine=False, include_body=False)`: apply `_project_tasks(rows, include_body)` on both the unlocked (`not mine`) and locked (`mine=True`) return paths. Update fault row `a8 plain list takes lock` in `tools/fault_check.py` to match the new unlocked return line in `ops.py`.
+   - Add `--full` (`dest="include_body"`) to `bus task list` in `cli.py`, and `"include_body": {"type": "boolean"}` to `task_list` in `mcp_server.py`.
+2. **Per-agent MCP schema filtering and compact descriptions (`agent_bus/mcp_server.py`).**
+   - Replace static `TOOLS` consumption in `Server.handle("tools/list")` with `tools_for(self.agent) -> list[dict]` (keep `TOOLS = tools_for("unknown")` exported at module level if any import inspects it).
+   - When `agent == "claude"`:
+     - Omit `ME` (`"me"` property) from every tool's `inputSchema.properties` (Claude detects identity via session PID; `Server.me` still accepts `args.get("me")` internally if ever passed).
+     - Omit shell-fallback node tools `("bus_join", "bus_leave", "bus_node")` from `tools/list` (Claude sessions run `bus lead`, `bus join`, `bus leave` in their shell; keep all 14 handlers active in `Server.call` so `test_c_mcp_join_from_claude_uses_the_registry` and direct callers continue to work).
+   - Tighten every tool description to one short sentence (target: total `json.dumps(tools_for("claude"))` under 3,200 bytes, and `tools_for("codex")` / `tools_for("agy")` under 5,200 bytes — down from ~8,500 bytes).
+3. **MCP `initialize` `instructions` (`agent_bus/mcp_server.py`).**
+   - Add a concise `INSTRUCTIONS` constant (~10–14 lines, under 900 characters) giving the exact 1-call workflows and parameter names:
+     - Worker wake: `task_claim(task_id)` → returns `title` + `body` and acks wake → do work → `task_update(task_id, state="done"|"blocked"|"failed"|"running", note, report?)`.
+     - Creator report wake: `task_get(task_id)` → returns `state`, `note`, inline `report` (up to 8 KB) + `report_path`, and acks notices.
+     - Plain message wake: `bus_inbox(ack=true)` → reads and acks messages. Reply with `bus_send(to, text, task_id?)`.
+     - Orchestrator: `task_create(to, title, body, after?)`, then end your turn immediately (do not poll).
+     - `me`: pass `me="@your-node"` only when a tool reports unknown address (`codex:?` or multi-conversation `agy:?`).
+   - Return `"instructions": INSTRUCTIONS` inside `Server.handle("initialize")`. (`agy` saves this automatically as `mcp/agent-bus/instructions.md`.)
+
+Tests (`test_v4_*`) and fault rows (`v4 *`):
+
+- `test_v4_task_list_strips_body_unless_requested`: create task with 5 KB body; `ops.list_tasks`, `bus task list`, and MCP `task_list` omit `"body"` and return `"body_chars": 5120`; `include_body=True` and `bus task list --full` include `"body"`.
+- `test_v4_tools_for_claude_omits_me_and_shell_only_node_tools`: `tools_for("claude")` has 11 tools, zero `"me"` properties, `< 3200` serialized bytes, while `Server(agent="claude").call("bus_join", ...)` still works; `tools_for("codex")` and `tools_for("agy")` have 14 tools with `"me"` and `< 5200` serialized bytes.
+- `test_v4_initialize_returns_instructions`: MCP `initialize` response includes non-empty `"instructions"` naming `task_claim`, `task_get`, `bus_inbox`, and `task_create`.
+- Fault rows: `v4 list_tasks leaks body by default`, `v4 list_tasks full drops body`, `v4 claude schema keeps me`, `v4 codex schema drops me`, `v4 initialize omits instructions`.
+
+### 12.5 Build results (2026-12-14)
+
+All four parts (`12.1`–`12.4`) are built with `tests/test_same_device_v2.py` (`test_v1_*` .. `test_v4_*`) and 21 new fault rows (`v1 *` .. `v4 *`) in `tools/fault_check.py`.
+
+- `uv run pytest`: 392 passed, 3 skipped (Linux only).
+- `uv run python tools/fault_check.py`: 264 of 268 rows caught (the 4 misses are the Linux-only rows skipped on macOS).
+- Live tests (not run yet; need the user's `"go"`): register `bus hook agy-pre` in `~/.gemini/config/hooks.json`, reinstall with `uv tool install --reinstall .`, reconnect running MCP servers, and test an `agy` lead with a Claude worker.
+
+## 13. Sources
 
 - Claude Code cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging
 - Claude Code agent teams: https://code.claude.com/docs/en/agent-teams

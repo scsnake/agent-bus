@@ -35,6 +35,7 @@ BUSY_TIMEOUT = 10  # seconds: the longest one statement waits for another proces
 MIN_RETRY_AFTER = DELIVERY_TIMEOUT + BUSY_TIMEOUT + 10
 MAX_TASK_BODY_CHARS = 16384
 MAX_REPORT_CHARS = 512 * 1024
+INLINE_REPORT_CHARS = 8192  # ops.read_task inlines up to 8 KB of report_path (DESIGN.md 12.3)
 
 
 @dataclass
@@ -273,6 +274,19 @@ class Bus:
                         " AND state IN ('queued','delivered')", (now, now, mid))
         return self.message(mid)
 
+    def ack_messages(self, mids: list[str], who: str):
+        """Acknowledge specific message ids to who (used by ops.inbox(ack=True) inside a tx; DESIGN.md 12.3)."""
+        ids = [m for m in dict.fromkeys(mids) if m]
+        if not ids:
+            return
+        now = self.now()
+        marks = ",".join("?" * len(ids))
+        self.db.execute(
+            f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE recipient=? AND id IN ({marks})"
+            " AND state IN ('queued','delivered')",
+            (now, now, who, *ids),
+        )
+
     def ack_task_messages(self, task_id: int, who: str):
         """Rule 5: a task_claim or task_update counts as reading the task's messages to that worker."""
         now = self.now()
@@ -297,6 +311,53 @@ class Bus:
         rows = self.db.execute("SELECT * FROM messages WHERE recipient=? AND state IN ('queued','delivered')"
                                " ORDER BY created_at", (who,)).fetchall()
         return [dict(r) for r in rows]
+
+    def queued_for(self, recipients: list[str]) -> list[dict]:
+        """Queued messages to these recipients that are not expired, below max_attempts, and not in flight
+        (attempts == 0 or the last attempt already finished with an error; DESIGN.md 12.1)."""
+        recs = [r for r in dict.fromkeys(recipients) if r]
+        if not recs:
+            return []
+        now = self.now()
+        marks = ",".join("?" * len(recs))
+        rows = self.db.execute(
+            f"SELECT * FROM messages WHERE recipient IN ({marks}) AND state='queued' AND expires_at >= ?"
+            " AND attempts < ? AND (attempts = 0 OR error IS NOT NULL) ORDER BY created_at",
+            (*recs, now, self.settings.max_attempts),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def claim_hook_messages(self, recipients: list[str]) -> list[dict]:
+        """Atomically mark queued (undelivered) messages to these recipients as delivered so a hook injects
+        each message at most once (DESIGN.md 12.2)."""
+        recs = [r for r in dict.fromkeys(recipients) if r]
+        if not recs:
+            return []
+        claimed = []
+        with self.tx():
+            now = self.now()
+            marks = ",".join("?" * len(recs))
+            rows = self.db.execute(
+                f"SELECT * FROM messages WHERE recipient IN ({marks}) AND state='queued' AND expires_at >= ?"
+                " ORDER BY created_at",
+                (*recs, now),
+            ).fetchall()
+            for r in rows:
+                cur = self.db.execute(
+                    "UPDATE messages SET state='delivered', delivered_at=?, updated_at=?, error=NULL"
+                    " WHERE id=? AND state='queued'",
+                    (now, now, r["id"]),
+                )
+                if cur.rowcount == 1:
+                    m = dict(r)
+                    m["state"] = "delivered"
+                    m["delivered_at"] = now
+                    m["updated_at"] = now
+                    m["error"] = None
+                    claimed.append(m)
+        for m in claimed:
+            self.log("deliver", id=m["id"], to=m["recipient"], ok=True, via="agy_hook")
+        return claimed
 
     # ---------- tasks ----------
 

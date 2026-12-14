@@ -12,13 +12,33 @@ from .store import MAX_MESSAGE_CHARS, Bus, BusError
 CUT_MARK = " [... cut]"
 
 
-def pointer_text(sender: str, recipient: str, msg_id: str, task_id=None) -> str:
-    """The wake text when argv_text is "pointer": ids and addresses only, never the message text."""
+def pointer_kind(body: str, task_id) -> str | None:
+    """Classify a message for action-specific pointer text without putting any user text in argv (DESIGN.md 12.3)."""
+    if task_id is None:
+        return None
+    rest = body.split("] ", 1)[1] if body.startswith("[bus from ") and "] " in body else body
+    if rest.startswith(f"New task {task_id}: "):
+        return "claim"
+    for st in ("done", "blocked", "failed"):
+        if rest.startswith(f"task {task_id} {st}:"):
+            return st
+    return None
+
+
+def pointer_text(sender: str, recipient: str, msg_id: str, task_id=None, action: str | None = None) -> str:
+    """The wake text when argv_text is "pointer": ids, fixed action words and addresses only, never user text."""
+    head = header(sender, task_id)
+    tail = f" Your address is {recipient}: pass it as `me` if a tool shows you as unknown."
+    if action == "claim" and task_id is not None:
+        return (f"{head} New task {task_id} waits for you on agent-bus (message {msg_id}). Call task_claim({task_id}) "
+                f"to claim it, read its body and ack this wake, then follow its steps to the end.{tail}")
+    if action in ("done", "blocked", "failed") and task_id is not None:
+        return (f"{head} Task {task_id} is {action} on agent-bus (message {msg_id}). Call task_get({task_id}) "
+                f"to read the note and report and ack this notice.{tail}")
     # "do what it asks" matters: with only "read it, then ack it", a small model (gpt-6-luna, low) acked a task
     # message and stopped (live test, DESIGN.md 7.11).
-    return (f"{header(sender, task_id)} Message {msg_id} waits for you on agent-bus. Call bus_inbox to read it, "
-            f"then do what it asks (a new task: follow its steps to the end) and bus_ack it. Your address is "
-            f"{recipient}: pass it as `me` if a tool shows you as unknown.")
+    return (f"{head} Message {msg_id} waits for you on agent-bus. Call bus_inbox(ack=true) to read and ack it, "
+            f"then do what it asks (a new task: follow its steps to the end).{tail}")
 
 
 def deliver_raw(bus: Bus, recipient: str, text: str, sender: str, msg_id: str | None = None, task_id=None) -> str:
@@ -29,7 +49,7 @@ def deliver_raw(bus: Bus, recipient: str, text: str, sender: str, msg_id: str | 
     if adapter.ARGV_TEXT and bus.settings.argv_text == "pointer":  # the text would be in process arguments
         if msg_id is None:
             raise BusError("pointer mode needs the message id")
-        text = pointer_text(sender, recipient, msg_id, task_id)
+        text = pointer_text(sender, recipient, msg_id, task_id, action=pointer_kind(text, task_id))
     if node:
         return adapter.send_native(bus, node["native_id"], text, sender)
     return adapter.send(bus, split_address(recipient)[1], text, sender)

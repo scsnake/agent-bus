@@ -17,7 +17,7 @@ from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, 
                       routable, split_address)
 from .delivery import (CUT_MARK, attempt, native_address_of, native_model, node_cwd, node_model, node_state,
                        queue_message, send)
-from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, MAX_MESSAGE_CHARS, Bus, BusError
+from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, INLINE_REPORT_CHARS, MAX_MESSAGE_CHARS, Bus, BusError
 
 NOTIFY_STATES = ("blocked", "done", "failed")
 INBOX_FIELDS = ("id", "sender", "task_id", "body", "state", "created_at", "expires_at")
@@ -61,19 +61,46 @@ def send_message(bus: Bus, who: str, to: str, text: str, task_id: int | None = N
     return {"id": m["id"], "state": m["state"], "error": m["error"]}
 
 
-def inbox(bus: Bus, who: str) -> list[dict]:
-    """The unacknowledged messages to who, with the same fields for the CLI and the MCP server."""
-    return [{k: m[k] for k in INBOX_FIELDS} for m in bus.inbox(caller(bus, who))]
+def inbox(bus: Bus, who: str, ack: bool = False) -> list[dict]:
+    """The unacknowledged messages to who, with the same fields for the CLI and the MCP server.
+    ack=True reads and acknowledges the returned rows in one transaction (DESIGN.md 12.3)."""
+    who = caller(bus, who)
+    if not ack:
+        return [{k: m[k] for k in INBOX_FIELDS} for m in bus.inbox(who)]
+    with bus.tx():
+        rows = bus.inbox(who)
+        bus.ack_messages([m["id"] for m in rows], who)
+    return [{k: ("acked" if k == "state" else m[k]) for k in INBOX_FIELDS} for m in rows]
 
 
 def ack(bus: Bus, who: str, message_id: str) -> dict:
     return {"id": message_id, "state": bus.ack(message_id, caller(bus, who))["state"]}
 
 
+def flush_inbox(bus: Bus, recipients: list[str], deliver=None) -> list[dict]:
+    """Deliver queued messages waiting for these recipients (after token capture or join), skipping in-flight ones."""
+    return [attempt(bus, m, deliver) for m in bus.queued_for(recipients)]
+
+
+def deliver_hook(bus: Bus, recipients: list[str]) -> list[dict]:
+    """Atomically claim queued messages for a hook (such as `bus hook agy-pre`) so each injects once."""
+    return bus.claim_hook_messages(recipients)
+
+
+def capture_agy(bus: Bus, env=None, chain=None, deliver=None) -> dict:
+    """Save the agy conversation's token file, then immediately deliver queued messages waiting for it."""
+    cap = adapters.agy.agy_capture(bus.root, env, chain)
+    node = bus.node_by_native("agy", cap["conversation"])
+    recs = [cap["address"]] + ([_addr(node)] if node else [])
+    sent = flush_inbox(bus, recs, deliver)
+    return {**cap, "flushed": sum(m["state"] == "delivered" for m in sent)}
+
+
 def wake_text(t: dict) -> str:
     i, to = t["id"], t["assignee"]
-    return (f"New task {i}: {t['title']}. Call task_get({i}) for the details, task_claim({i}) to start, "
-            f"and task_update({i}, state, note, report) to report (state: running, blocked, done or failed). "
+    return (f"New task {i}: {t['title']}. Call task_claim({i}) to claim it and read its full body (or task_get({i}) "
+            f"to inspect without claiming), do the work, then task_update({i}, state, note, report) "
+            f"(state: running, blocked, done or failed). "
             f"Your bus address is {to}: pass it as `me` if a tool shows you as unknown.")
 
 
@@ -214,17 +241,40 @@ def read_task(bus: Bus, who: str, task_id: int) -> dict:
         if t["creator"] == who:
             bus.ack_creator_messages([t["id"]], who)
         t["deps"] = bus.deps_state(t)[0]
+    t["report"] = None
+    t["report_truncated"] = False
+    if t.get("report_path"):
+        try:
+            with open(t["report_path"], encoding="utf-8", errors="replace") as fh:
+                data = fh.read(INLINE_REPORT_CHARS + 1)
+            t["report"] = data[:INLINE_REPORT_CHARS]
+            t["report_truncated"] = len(data) > INLINE_REPORT_CHARS
+        except OSError:
+            pass
     return t
 
 
-def list_tasks(bus: Bus, who: str, state: str | None = None, mine: bool = False) -> list[dict]:
+def _project_tasks(rows: list[dict], include_body: bool) -> list[dict]:
+    """Keep task_list lean by omitting body (up to 16 KB each) unless include_body=True (DESIGN.md 12.4)."""
+    out = []
+    for t in rows:
+        row = dict(t)
+        row["body_chars"] = len(row.get("body") or "")
+        if not include_body:
+            row.pop("body", None)
+        out.append(row)
+    return out
+
+
+def list_tasks(bus: Bus, who: str, state: str | None = None, mine: bool = False,
+               include_body: bool = False) -> list[dict]:
     who = caller(bus, who)
     if not mine:  # a plain read acks nothing: no write lock
-        return bus.list_tasks(state)
+        return _project_tasks(bus.list_tasks(state), include_body)
     with bus.tx():  # the read and the ack are one transaction (as in read_task)
         rows = bus.list_tasks(state, who)
         bus.ack_creator_messages([t["id"] for t in rows if t["creator"] == who], who)
-    return rows
+    return _project_tasks(rows, include_body)
 
 
 # ---------- nodes: join, lead, whoami, ls, show (DESIGN.md 11) ----------
@@ -264,8 +314,8 @@ def worker_guide(node: dict) -> str:
     lead = f"your orchestrator is @{node['lead']}" if node["lead"] else "no orchestrator yet (unassigned)"
     return "\n".join([
         f"You are {me}, a worker on agent-bus; {lead}.",
-        "- A message that starts with [bus from <address>, task N] gives you task N: call task_get(N), task_claim(N),",
-        "  do the work, then task_update(N, \"done\", note, report). Use \"failed\" with the reason when you cannot finish.",
+        "- A message that starts with [bus from <address>, task N] gives you task N: call task_claim(N) (returns title",
+        "  and body and acks the wake), do the work, then task_update(N, \"done\", note, report). Use \"failed\" with the reason when you cannot finish.",
         "- Long work: task_update(N, \"running\", note) at least every 10 minutes (each update extends the lease).",
         "- Nobody watches this session: do not ask the user. Ask the task giver with",
         "  task_update(N, \"blocked\", \"<question and options>\"), then end your turn. The answer comes as a bus message.",
@@ -280,6 +330,7 @@ def orchestrator_guide(node: dict, workers: list[dict]) -> str:
     return "\n".join([
         f"You are {me}, an orchestrator on agent-bus. Workers: {names}.",
         "- Give a task: task_create(to=\"@<worker>\", title, body); after=[ids] makes it wait for other tasks.",
+        "- End your turn after task_create: do not poll or wait on a timer. Reports wake you (agy schedule fallback: TimerCondition=\"any\").",
         "- Reports come back as bus messages \"task N done|blocked|failed\": read them with task_get(N).",
         "- A blocked task waits for you: answer with bus_send(to=<worker>, task_id=N, text=<answer>).",
         "- See the group and liveness with `bus ls`; one node with `bus show <name>`.",
@@ -345,11 +396,13 @@ def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", l
         moved = bus.readdress(list(ident.get("raw") or []) + [f"{kind}:{native}"], _addr(name))
         notices += _convert(bus, old, node, renewed=bool(taken) and taken["kind"] != kind)
     sent = [attempt(bus, m, deliver) for m in notices]
+    flushed = flush_inbox(bus, [_addr(name)], deliver)
     node = bus.node(name)
     workers = bus.workers_of(name)
     guide = orchestrator_guide(node, workers) if role == "orchestrator" else worker_guide(node)
     return {"node": node, "address": _addr(name), "took_over": bool(taken), "readdressed": moved,
             "notices": [{"to": m["recipient"], "state": m["state"], "error": m["error"]} for m in sent],
+            "flushed": sum(m["state"] == "delivered" for m in flushed),
             "workers": [_addr(w) for w in workers], "guide": guide}
 
 

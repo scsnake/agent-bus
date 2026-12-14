@@ -3,8 +3,11 @@
 It needs a token file that the agy agent writes once per conversation with `bus agy-capture`
 (DESIGN.md 3.4, 7.10).
 """
+import json
 import os
 import subprocess
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from .. import oslayer
@@ -14,6 +17,47 @@ from ..store import DELIVERY_TIMEOUT, Bus, BusError, tmp_name
 KIND = "agy"
 ARGV_TEXT = True  # the text is a command argument
 AGY_VARS = ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_CONVERSATION_ID")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+RUN_STATE_MAP = {
+    "RUN_STATE_IDLE": "idle",
+    "RUN_STATE_RUNNING": "busy",
+    "RUN_STATE_CANCELLING": "busy",
+}
+
+
+def agy_run_state(vals: dict, conv: str, timeout: float = 0.5) -> str | None:
+    """Query the local agy language server for a conversation's runState (DESIGN.md 12.1).
+
+    Only loopback addresses are accepted and proxies are bypassed, so the CSRF token never leaves the host.
+    Returns RUN_STATE_RUNNING, RUN_STATE_IDLE, RUN_STATE_CANCELLING, or None when unreachable.
+    """
+    addr = (vals.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    token = (vals.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if not addr or not token or not conv:
+        return None
+    try:
+        u = urllib.parse.urlsplit(f"http://{addr}")
+        port = u.port
+    except ValueError:
+        return None
+    if u.scheme != "http" or u.hostname not in LOOPBACK_HOSTS or port is None \
+            or u.path or u.query or u.fragment or u.username is not None or u.password is not None:
+        return None
+    req = urllib.request.Request(
+        f"http://{addr}/product.v1.ConversationService/GetConversation",
+        data=json.dumps({"conversationId": conv}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                 "x-antigravity-csrf-token": token},
+        method="POST",
+    )
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    state = (data.get("state") or {}).get("runState") if isinstance(data, dict) else None
+    return state if isinstance(state, str) else None
 
 
 def agy_token_file(root: Path, conv: str) -> Path:
@@ -110,11 +154,18 @@ def liveness_native(bus: Bus, native_id: str) -> bool | None:
 
 
 def state_native(bus: Bus, native_id: str) -> str | None:
-    """live; "no token" when the conversation never saved one (or was resumed in a new agy process: run
-    `bus join` there again); None (gone) when the agy process of its token ended."""
-    if not agy_token_file(bus.root, native_id).exists():
+    """idle, busy, or live; "no token" when the conversation never saved one (or was resumed in a new agy
+    process: run `bus join` there again); None (gone) when the agy process of its token ended."""
+    f = agy_token_file(bus.root, native_id)
+    if not f.exists():
         return NO_TOKEN
-    return "live" if liveness(bus, native_id) else None
+    try:
+        vals = read_env_file(f)
+    except OSError:
+        return None
+    if not token_alive(vals):
+        return None
+    return RUN_STATE_MAP.get(agy_run_state(vals, native_id), "live")
 
 
 def cwd_native(bus: Bus, native_id: str) -> str | None:
@@ -140,20 +191,29 @@ def shell_identity(bus: Bus, pid: int, env=None, allow_subagent: bool = False) -
 
 
 def identity(bus: Bus | None = None) -> str | None:
-    """agy:<conversation> of a token file whose PID is a parent agy process, and whose START (when the file
-    has it) is that process's start time. So a file left by an old agy whose PID came back does not name
-    the new one (Windows reuses PIDs soon; DESIGN.md 10.2 W13)."""
+    """agy:<conversation> of a live token file whose PID is a parent agy process (and whose START matches).
+
+    One agy process can serve several conversations (TUI /new, /conversations, or agy --hub): when more
+    than one live token file shares the parent PID, query GetConversation for the single RUN_STATE_RUNNING
+    conversation. If zero or several are running, return None so the caller passes `me` (DESIGN.md 12.1).
+    """
     if bus is None:
         return None
     pids = {str(p) for p, comm in oslayer.parent_chain() if comm.endswith("agy")}
-    for f in (bus.root / "agy").glob("*.env") if (bus.root / "agy").is_dir() else []:
+    hits = []
+    for f in sorted((bus.root / "agy").glob("*.env")) if (bus.root / "agy").is_dir() else []:
         try:
             vals = read_env_file(f)
             if vals.get("PID") in pids and token_alive(vals):
-                return f"agy:{f.stem}"
+                hits.append((f.stem, vals))
         except OSError:
             continue
-    return None
+    if not hits:
+        return None
+    if len(hits) == 1:
+        return f"agy:{hits[0][0]}"
+    running = [conv for conv, vals in hits if agy_run_state(vals, conv) == "RUN_STATE_RUNNING"]
+    return f"agy:{running[0]}" if len(running) == 1 else None
 
 
 # ---------- the model of a session (bus ls; DESIGN.md 11.12) ----------

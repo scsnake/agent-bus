@@ -21,56 +21,65 @@ from .oslayer import check_platform
 from .store import Bus, BusError
 from .sweep import maybe_sweep
 
-ME = {"me": {"type": "string", "description": "Your own address. Only used when the server cannot detect it "
-                                             "(Codex). Example: codex:<your thread id>."}}
+ME = {"me": {"type": "string", "description": "Own address when undetected (Codex / multi-conv agy)."}}
 TASK_ID = {"task_id": {"type": "integer"}}
+CLAUDE_OMIT_TOOLS = frozenset(("bus_join", "bus_leave", "bus_node"))
 
+INSTRUCTIONS = (
+    "agent-bus local task board:\n"
+    "- New task wake: call task_claim(task_id) (returns title+body and acks wake), do work, then "
+    "task_update(task_id, state='done'|'blocked'|'failed'|'running', note, report?).\n"
+    "- Report wake: call task_get(task_id) (returns state, note, inline report up to 8 KB, report_path; acks notices).\n"
+    "- Plain message wake: call bus_inbox(ack=true) to read and ack in one call; reply with bus_send(to, text, task_id?).\n"
+    "- Orchestrator: call task_create(to, title, body, after?), then end your turn immediately; reports wake you.\n"
+    "- Pass me='@your-node' only when identity is unknown (Codex or multi-conversation agy)."
+)
 
-def tool(name, description, props=None, required=()):
-    return {"name": name, "description": description,
-            "inputSchema": {"type": "object", "properties": {**(props or {}), **ME}, "required": list(required)}}
-
-
-TOOLS = [
-    tool("bus_whoami", "Show the address agent-bus uses for this session."),
-    tool("bus_send", "Send a short message (max 4 KB) to another agent session. "
-                     "to: claude:<session-name>, codex:<thread-id> or agy:<conversation-id>.",
-         {"to": {"type": "string"}, "text": {"type": "string"}, **{"task_id": {"type": "integer"}}}, ("to", "text")),
-    tool("bus_inbox", "List messages to this session that are not acknowledged yet."),
-    tool("bus_ack", "Mark a message as read.", {"message_id": {"type": "string"}}, ("message_id",)),
-    tool("task_create", "Create a task for another agent session and wake it. The worker reports back to you. "
-                        "after: optional task ids that must be done first; the worker is woken only then.",
-         {"to": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"},
-          "after": {"type": "array", "items": {"type": "integer"}}}, ("to", "title")),
-    tool("task_get", "Read one task: title, body, state, owner, note, report path, dependencies. "
-                     "Reading your own task marks its reports as read.", TASK_ID, ("task_id",)),
-    tool("task_list", "List tasks. mine=true: only tasks you created, were given or own.",
-         {"state": {"type": "string"}, "mine": {"type": "boolean"}}),
-    tool("task_claim", "Claim a queued task that was given to you, before you start work on it.", TASK_ID, ("task_id",)),
-    tool("task_update", "Report progress or the result of a task you claimed. state: running, blocked, done or "
-                        "failed. note: short text (max 4 KB). report: optional long text, saved as a file.",
-         {**TASK_ID, "state": {"type": "string"}, "note": {"type": "string"}, "report": {"type": "string"}},
-         ("task_id", "state")),
-    tool("task_cancel", "Cancel a task that you created. Its worker is told to stop.",
-         {**TASK_ID, "note": {"type": "string"}}, ("task_id",)),
-    # Nodes (DESIGN.md 11). The same as the `bus` commands; use these when the shell cannot run `bus`.
-    tool("bus_list", "List the sessions that joined the bus (@name), as groups: role, lead, state now, open tasks. "
-                     "not_joined: old addresses that still have open tasks."),
-    tool("bus_join", "This session joins the bus as @name. role: worker (default) or orchestrator. lead: the "
-                     "orchestrator's name, or none; no lead: the only live orchestrator. Codex: pass "
-                     "me=\"codex:<your thread id>\" (the CODEX_THREAD_ID variable in your shell).",
-         {"name": {"type": "string"}, "role": {"type": "string", "enum": ["worker", "orchestrator"]},
-          "lead": {"type": "string"}, "label": {"type": "string"}, "take_over": {"type": "boolean"}}),
-    tool("bus_leave", "This session leaves the bus. Its open tasks need reassign (a node or address), cancel or "
-                      "force.", {"reassign": {"type": "string"}, "cancel": {"type": "boolean"},
-                                 "force": {"type": "boolean"}}),
-    tool("bus_node", "Show or change a node. action: show, rename (value: the new name), move (value: the new "
-                     "lead or none), end (an orchestrator ends its group), rm (remove; reassign, cancel or force "
-                     "for its open tasks). name: the node, default yourself.",
-         {"action": {"type": "string", "enum": ["show", "rename", "move", "end", "rm"]}, "name": {"type": "string"},
-          "value": {"type": "string"}, "reassign": {"type": "string"}, "cancel": {"type": "boolean"},
-          "force": {"type": "boolean"}}, ("action",)),
+_TOOL_SPECS = [
+    ("bus_whoami", "Show this session's bus address and node.", None, ()),
+    ("bus_send", "Send a short message (max 4 KB) to @name or native address.",
+     {"to": {"type": "string"}, "text": {"type": "string"}, **TASK_ID}, ("to", "text")),
+    ("bus_inbox", "List unread messages; ack=true reads and acks atomically.", {"ack": {"type": "boolean"}}, ()),
+    ("bus_ack", "Mark one message read.", {"message_id": {"type": "string"}}, ("message_id",)),
+    ("task_create", "Create a task and wake the worker (after: dependency task ids).",
+     {"to": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"},
+      "after": {"type": "array", "items": {"type": "integer"}}}, ("to", "title")),
+    ("task_get", "Read one task, inline report (<=8 KB) and ack creator reports.", TASK_ID, ("task_id",)),
+    ("task_list", "List tasks (summary by default; include_body=true for bodies; mine=true acks reports).",
+     {"state": {"type": "string"}, "mine": {"type": "boolean"}, "include_body": {"type": "boolean"}}, ()),
+    ("task_claim", "Claim a queued task, return its full body, and ack its wake.", TASK_ID, ("task_id",)),
+    ("task_update", "Update a claimed task: state=running|blocked|done|failed, note, optional report.",
+     {**TASK_ID, "state": {"type": "string"}, "note": {"type": "string"}, "report": {"type": "string"}},
+     ("task_id", "state")),
+    ("task_cancel", "Cancel a task you created and notify its worker.", {**TASK_ID, "note": {"type": "string"}},
+     ("task_id",)),
+    ("bus_list", "List joined nodes as groups and unjoined sessions with open tasks.", None, ()),
+    ("bus_join", "Join as @name (role: worker|orchestrator, lead: @name|none).",
+     {"name": {"type": "string"}, "role": {"type": "string", "enum": ["worker", "orchestrator"]},
+      "lead": {"type": "string"}, "label": {"type": "string"}, "take_over": {"type": "boolean"}}, ()),
+    ("bus_leave", "Leave the bus (open tasks need reassign, cancel or force).",
+     {"reassign": {"type": "string"}, "cancel": {"type": "boolean"}, "force": {"type": "boolean"}}, ()),
+    ("bus_node", "Manage a node: action=show|rename|move|end|rm.",
+     {"action": {"type": "string", "enum": ["show", "rename", "move", "end", "rm"]}, "name": {"type": "string"},
+      "value": {"type": "string"}, "reassign": {"type": "string"}, "cancel": {"type": "boolean"},
+      "force": {"type": "boolean"}}, ("action",)),
 ]
+
+
+def tool(name, description, props=None, required=(), include_me: bool = True):
+    p = {**(props or {}), **(ME if include_me else {})}
+    return {"name": name, "description": description,
+            "inputSchema": {"type": "object", "properties": p, "required": list(required)}}
+
+
+def tools_for(agent: str) -> list[dict]:
+    """Per-agent MCP tool list (DESIGN.md 12.4): Claude omits `me` and shell-fallback node tools."""
+    is_claude = agent == "claude"
+    return [tool(n, d, p, r, include_me=not is_claude) for n, d, p, r in _TOOL_SPECS
+            if not (is_claude and n in CLAUDE_OMIT_TOOLS)]
+
+
+TOOLS = tools_for("unknown")
 
 
 
@@ -132,8 +141,8 @@ class Server:
             if name and f"claude:{name}" != self.detected:
                 self.bus.log("renamed", agent=self.agent, old=self.detected, new=f"claude:{name}")
                 self.detected = f"claude:{name}"
-        if not self.detected and self.agent == "agy":
-            # The agy token file can appear after the server starts (`bus agy-capture` runs later): try again.
+        if self.agent == "agy":
+            # One agy process can serve several conversations (and its token can appear later): detect each call.
             self.detected = detect_identity(self.agent, self.bus)
         node = self.node_address()  # first: an unnamed Claude session that joined has a node but no native name
         if node or self.detected:
@@ -192,7 +201,7 @@ class Server:
         if name == "bus_send":
             return ops.send_message(b, me, args["to"], args["text"], task_id=args.get("task_id"), deliver=d)
         if name == "bus_inbox":
-            return ops.inbox(b, me)
+            return ops.inbox(b, me, ack=bool(args.get("ack")))
         if name == "bus_ack":
             return ops.ack(b, me, args["message_id"])
         if name == "task_create":
@@ -201,7 +210,8 @@ class Server:
         if name == "task_get":
             return ops.read_task(b, me, args["task_id"])
         if name == "task_list":
-            return ops.list_tasks(b, me, args.get("state"), bool(args.get("mine")))
+            return ops.list_tasks(b, me, args.get("state"), bool(args.get("mine")),
+                                  include_body=bool(args.get("include_body")))
         if name == "task_claim":
             return ops.claim_task(b, me, args["task_id"])
         if name == "task_update":
@@ -248,11 +258,11 @@ class Server:
         method, params = req.get("method"), req.get("params") or {}
         if method == "initialize":
             return {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "agent-bus", "version": "0.1.0"}}
+                    "serverInfo": {"name": "agent-bus", "version": "0.1.0"}, "instructions": INSTRUCTIONS}
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": TOOLS}
+            return {"tools": tools_for(self.agent)}
         if method == "tools/call":
             name, args = params.get("name"), Args(params.get("arguments") or {})
             try:

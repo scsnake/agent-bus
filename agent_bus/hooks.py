@@ -22,13 +22,14 @@ session address, the question) and opens the bus only when it may act.
 import json
 import re
 import sqlite3
+import time
 import traceback
 from pathlib import Path
 
-from .adapters import claude
-from .address import routable
-from .ops import update_task
-from .store import MAX_MESSAGE_CHARS, Bus, BusError, bus_dir
+from .adapters import agy, claude
+from .address import TARGET_RE, routable
+from .ops import deliver_hook, update_task
+from .store import FINAL_TASK_STATES, MAX_MESSAGE_CHARS, Bus, BusError, bus_dir
 
 ASK_TOOLS = ("AskUserQuestion",)
 QUESTION_TAIL = 400  # a question in the last 400 characters of the turn's text
@@ -203,6 +204,92 @@ def stop(bus: Bus, data: dict, deliver=None, plan: tuple[str, str] | None = None
     return blocked
 
 
+# ---------- agy PreInvocation hook (DESIGN.md 12.2) ----------
+
+def agy_hook_target(conv: str | None, root: Path | None = None, now: float | None = None) -> tuple[str | None, bool, bool]:
+    """Read-only fast gate for `bus hook agy-pre`: (node_name, has_queued, needs_token).
+
+    Opens no writable Bus and creates no files for normal non-bus agy conversations.
+    """
+    if not isinstance(conv, str) or not TARGET_RE["agy"].fullmatch(conv):
+        return None, False, False
+    root = Path(root or bus_dir())
+    db = root / "bus.db"
+    if not db.exists():
+        return None, False, False
+    t_now = time.time() if now is None else now
+    try:
+        con = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            try:
+                nr = con.execute("SELECT name FROM nodes WHERE kind='agy' AND native_id=?", (conv,)).fetchone()
+            except sqlite3.Error:
+                nr = None
+            node_name = nr[0] if nr else None
+            raw = f"agy:{conv}"
+            recs = [raw] + ([f"@{node_name}"] if node_name else [])
+            marks = ",".join("?" * len(recs))
+            has_queued = con.execute(
+                f"SELECT 1 FROM messages WHERE recipient IN ({marks}) AND state='queued' AND expires_at >= ? LIMIT 1",
+                (*recs, t_now),
+            ).fetchone() is not None
+            is_bus = node_name is not None
+            if not is_bus:
+                final = ",".join("?" * len(FINAL_TASK_STATES))
+                is_bus = con.execute(
+                    f"SELECT 1 FROM tasks WHERE (creator=? OR assignee=? OR owner=?) AND state NOT IN ({final}) LIMIT 1",
+                    (raw, raw, raw, *FINAL_TASK_STATES),
+                ).fetchone() is not None
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None, False, False
+    needs_token = False
+    if is_bus:
+        f = agy.agy_token_file(root, conv)
+        try:
+            needs_token = not f.exists() or not agy.token_alive(agy.read_env_file(f))
+        except OSError:
+            needs_token = True
+    return node_name, has_queued, needs_token
+
+
+def agy_pre_plan(data: dict, bus: Bus | None = None) -> tuple[str, str | None, bool, bool] | None:
+    """(conv, node_name, has_queued, warn_token) when `agy-pre` must act, else None. Opens no writable Bus."""
+    conv = data.get("conversationId")
+    if not isinstance(conv, str) or not TARGET_RE["agy"].fullmatch(conv):
+        return None
+    root = bus.root if bus is not None else bus_dir()
+    now = bus.now() if bus is not None else None
+    node_name, has_queued, needs_token = agy_hook_target(conv, root=root, now=now)
+    inv = data.get("invocationNum", 0)
+    warn_token = (inv == 0) and needs_token
+    if not has_queued and not warn_token:
+        return None
+    return conv, node_name, has_queued, warn_token
+
+
+def agy_pre(bus: Bus | None, data: dict, plan=None) -> tuple[dict, Bus | None]:
+    """Build PreInvocationHookResult (`{}` or `{"injectSteps": [{"systemMessage": ...}]}`) for agy."""
+    plan = plan if plan is not None else agy_pre_plan(data, bus)
+    if not plan:
+        return {}, bus
+    conv, node_name, has_queued, warn_token = plan
+    parts = []
+    addr = f"@{node_name}" if node_name else f"agy:{conv}"
+    if warn_token:
+        parts.append(f"[agent-bus] Wake token missing or expired for {addr}: run `bus agy-capture` in your "
+                     f"shell tool so other sessions can wake you while idle.")
+    if has_queued:
+        bus = bus or Bus()
+        recs = [f"agy:{conv}"] + ([f"@{node_name}"] if node_name else [])
+        for m in deliver_hook(bus, recs):
+            parts.append(f"{m['body']} Your bus address is {m['recipient']}.")
+    if not parts:
+        return {}, bus
+    return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts)}}]}, bus
+
+
 def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
     """Entry for `bus hook <kind>`. Always exit 0: a hook error must never stop the session.
     A Bus that this function opens, it closes (also after an error); the caller closes its own."""
@@ -210,6 +297,8 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
     try:
         data = json.loads(stdin.read() or "{}")
         if not isinstance(data, dict):
+            if kind == "agy-pre":
+                stdout.write("{}\n")
             return 0
         if kind == "pretool":
             address = pretool_address(data)
@@ -223,7 +312,13 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
             if plan:
                 b = b or Bus()
                 stop(b, data, deliver=deliver, plan=plan)
+        elif kind == "agy-pre":
+            plan = agy_pre_plan(data, b)
+            out, b = agy_pre(b, data, plan=plan) if plan else ({}, b)
+            stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
     except Exception as e:  # never break the session
+        if kind == "agy-pre":
+            stdout.write("{}\n")
         try:
             where = traceback.extract_tb(e.__traceback__)[-1]
             b = b or Bus()
