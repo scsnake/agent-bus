@@ -108,13 +108,13 @@ The package has no runtime dependencies. It uses only the Python standard librar
 
 3. Start new sessions. Sessions that were open before step 2 do not have the tools.
 
-4. In each agy conversation that will receive tasks, ask the agent to run this once:
+4. In each agy conversation that will receive tasks, ask the agent to run this once in its shell tool (not with `! bus agy-capture`, which runs in your shell without the token):
 
    ```sh
    bus agy-capture
    ```
 
-   agy gives its send token only to commands that its agent runs. The command saves the token in `~/.agent-bus/agy/<conversation id>.env` (mode 600) and prints the conversation's address. It never prints the token. The sweep deletes the file after that agy process ends.
+   agy gives its send token only to commands that its agent runs. The command saves the token in `~/.agent-bus/agy/<conversation id>.env` (mode 600), prints the conversation's address, and flushes any queued wakes waiting for that conversation. It never prints the token. The sweep deletes the file after that agy process ends. For automatic token reminders and mid-turn wake delivery in agy, also see [Agent hooks](#agent-hooks-optional).
 
 ## Use
 
@@ -130,7 +130,7 @@ The package has no runtime dependencies. It uses only the Python standard librar
 
 A session can join the bus under a short name. Its address is then `@name`. The name is bound to the session's own id, so a Claude `/rename` does not break its tasks. Sessions that did not join keep their native addresses.
 
-Run these commands in the agent session itself: ask the agent to run them in its shell, or use the `bus` skill (`/bus join`, in Claude Code and Codex). The bus finds the session from the shell's parent process, so nobody types an id.
+Run these commands in the agent session itself (ask the agent to run them in its shell). The bus finds the session from the shell's parent process, so nobody types an id.
 
 ```sh
 bus lead boss                   # this session becomes orchestrator @boss
@@ -152,11 +152,11 @@ bus whoami                      # this session's address and node
 | `bus adopt [--apply] [--name ADDRESS=NAME]` | Make nodes of the sessions that did not join, from their open tasks: a session that gave tasks leads, the sessions that work on them join its group (dry run unless `--apply`) |
 | `bus task reassign ID TO [--force]` | Give a task to another session. A started task needs `--force`: it is cancelled and TO gets a copy |
 
-`bus ls` also lists the sessions that did not join but have open tasks. After an upgrade, a running session keeps its old MCP server until you reconnect it (Claude: `/mcp`, then Reconnect; Codex and agy: exit and resume). An old server cannot send to an `@name`, so `bus doctor` names the old servers and `bus adopt --apply` waits for them.
+`bus ls` also lists the sessions that did not join but have open tasks. After an upgrade, a running session keeps its old MCP server until you reconnect it (Claude: `/mcp`, then Reconnect; Codex and agy: exit and resume). An old server misses newer tool options and cannot send to an `@name` if it predates nodes, so `bus doctor` names the old servers and `bus adopt --apply` waits for them.
 
 A node may change itself, and an orchestrator may change its own workers. Other changes need the user, from a terminal. Each change sends a notice to the sessions it affects. The sweep removes a node that is gone for `keep_gone_nodes` and that no open task names.
 
-agy: in a new conversation, `bus join` asks the agent to run `bus agy-capture` first. Codex in a `workspace-write` sandbox that cannot write the bus folder: use the `bus_join` tool (`bus doctor` shows this).
+agy: in a new conversation, `bus join` asks the agent to run `bus agy-capture` first. `bus lead` and `bus join` also flush queued wakes waiting for that session. When one `agy` process holds several conversations, the bus checks loopback `GetConversation` state to tell which conversation is active. Codex in a `workspace-write` sandbox that cannot write the bus folder: use the `bus_join` tool (`bus doctor` shows this).
 
 ### Give tasks from one session
 
@@ -172,12 +172,12 @@ Each worker gets a wake message. It calls `task_claim`, does the work, and calls
 |---|---|
 | `bus_whoami` | Show this session's bus address |
 | `bus_send` | Send a short message (max 4096 characters) to another session |
-| `bus_inbox` | List messages to this session that are not acknowledged |
+| `bus_inbox` | List unacknowledged messages to this session. Pass `ack=true` to read and acknowledge them in one call |
 | `bus_ack` | Mark a message as read |
 | `task_create` | Create a task for another session and wake it. Optional `after`: task ids that must be done first |
-| `task_get` | Read one task. The creator's read marks the reports about it as read |
-| `task_list` | List tasks. `mine=true`: only tasks that you created, were given or own |
-| `task_claim` | Claim a queued task that was given to you |
+| `task_get` | Read one task, including an inline `report` (up to 8 KB) and `report_path`. The creator's read marks reports about it as read |
+| `task_list` | List tasks (`body` is omitted by default, leaving `body_chars`; pass `include_body=true` for full bodies). `mine=true`: only tasks that you created, were given or own |
+| `task_claim` | Claim a queued task that was given to you, return its `title` and `body`, and acknowledge the wake in one call |
 | `task_update` | Report: `running`, `blocked`, `done` or `failed`, with a note and an optional long report |
 | `task_cancel` | Cancel a task that you created. The worker is told to stop |
 | `bus_list` | List the nodes as groups: role, lead, state now, open tasks |
@@ -185,7 +185,7 @@ Each worker gets a wake message. It calls `task_claim`, does the work, and calls
 | `bus_leave` | This session leaves the bus (`reassign`, `cancel` or `force` for its open tasks) |
 | `bus_node` | Show, rename, move, end or remove a node |
 
-Each tool also takes `me`. It is used only when the server cannot detect the session's address.
+Each tool accepts `me`, used only when the server cannot detect the session's address (Codex, or an ambiguous multi-conversation agy process). To save context tokens, MCP `tools/list` returns compact per-agent schemas (Claude omits `me` and the shell-fallback tools `bus_join`, `bus_leave` and `bus_node`, since Claude detects its own address and runs `bus` in its shell) and MCP `initialize` returns concise workflow `instructions`.
 
 ### Command line
 
@@ -193,10 +193,10 @@ The same functions are in the `bus` command (`bus ...`). The default sender is t
 
 ```sh
 bus status                      # counts by state, oldest record of each state
-bus task list
+bus task list                   # omits task bodies by default; add --full to include them
 bus task create codex:<thread> "Add tests" --body-file task.md
 bus send claude:<name> "Please check task 3"
-bus --as claude:<name> inbox    # unacknowledged messages to that address
+bus --as claude:<name> inbox    # unacknowledged messages to that address (add --ack to mark read)
 bus --as claude:<name> ack <message id>
 bus sweep --dry-run             # show what the sweep would do
 bus gc                          # report folders with no task (dry run)
@@ -204,7 +204,9 @@ bus doctor                      # check settings, folder access, bus.db, nodes, 
 bus doctor --apply              # also the safe fixes: remove gone nodes, unassign workers whose lead is gone
 ```
 
-### Claude Code hooks (optional)
+### Agent hooks (optional)
+
+#### Claude Code worker hooks
 
 An unattended worker must not wait on the user. `bus hook` gives two Claude Code hooks for this. Each reads the hook JSON on stdin, always exits 0, and does nothing in a session that owns no open task.
 
@@ -214,6 +216,24 @@ An unattended worker must not wait on the user. `bus hook` gives two Claude Code
 | `Stop` | `bus hook stop` | When a turn's last text asks a question (`?` near the end, not in code or a URL) and the task is still claimed or running, sets the task to `blocked` with that text as the note. If the session owns several such tasks, only the one the question is about changes: the task that the text names (`task 17` or `#17`), else the task updated last. A turn that ends without a question, or while background jobs run, is left alone |
 
 The task giver answers with `bus_send(to=<worker>, task_id=N, text=...)`. That message starts a new turn in the worker. Use full paths in the hook commands (for example `~/.local/bin/bus hook stop`), because a hook may not get your shell `PATH`.
+
+#### agy `PreInvocation` hook
+
+In `~/.gemini/config/hooks.json`, add a `PreInvocation` hook that runs `bus hook agy-pre` (use the full path to `bus`, or `bus.exe` on Windows):
+
+```json
+"agent-bus": {
+  "PreInvocation": [
+    {
+      "type": "command",
+      "command": "'/home/you/.local/bin/bus' hook agy-pre",
+      "timeout": 5
+    }
+  ]
+}
+```
+
+On non-bus conversations, it writes `{}` without opening the bus for writing. On a bus conversation, it reminds the agent once per turn when its wake token is missing or expired (`bus agy-capture`), and atomically injects queued messages over stdout with no process-argument exposure. `bus doctor` checks whether this hook is configured.
 
 ## Cleanup
 
@@ -269,7 +289,7 @@ Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are i
 | `retry_after` | 120 | Retry a failed delivery after this time (minimum 80) |
 | `max_attempts` | 5 | Delivery attempts before a message waits for its end |
 | `lock_ttl` | 120 | Sweep lock end after its last renewal (minimum 80) |
-| `argv_text` | `"pointer"` | Codex and agy sends: `"pointer"` puts only the sender, the ids and the recipient's address in the command arguments, and the agent reads the text with `bus_inbox`. `"full"` puts the whole text there (see [Security](#security)) |
+| `argv_text` | `"pointer"` | Codex and agy sends: `"pointer"` puts only the sender, ids, recipient address and action (`task_claim`, `task_get` or `bus_inbox(ack=true)`) in the command arguments, with no message text. `"full"` puts the whole text there (see [Security](#security)) |
 | `keep_gone_nodes` | 172800 | Remove a node this long after its session ended (Codex: after its last bus call), when no open task names it |
 | `device_id` | `"local"` | This device's name for cross-device delivery (not used yet). 1 to 32 of `a`–`z`, `0`–`9` and `-`, not `-` first |
 
@@ -279,7 +299,7 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 
 - **Same user, same computer.** The bus folder is mode 700, and `bus.db` and token files are mode 600. Any process of your user can read the bus and send messages into your sessions.
 - **A message starts a turn in the receiver's session.** The receiver can run tools. Give tasks only to sessions with permission settings that you accept for that work.
-- **Command arguments.** `codex queue` and `agy agentapi send-message` take their text as a command argument. While the command runs, other users on the same computer can read the arguments with `ps`, unless `/proc` is mounted with `hidepid` (Linux). So by default (`argv_text: "pointer"`), the bus sends them only a pointer: the sender, the task and message ids, and the recipient's address. The agent reads the text with `bus_inbox`. Claude sends use a socket and always carry the full text.
+- **Command arguments.** `codex queue` and `agy agentapi send-message` take their text as a command argument. While the command runs, other users on the same computer can read the arguments with `ps`, unless `/proc` is mounted with `hidepid` (Linux). So by default (`argv_text: "pointer"`), the bus sends them only an action-specific pointer: the sender, the task and message ids, the recipient's address, and which tool to call (`task_claim`, `task_get`, or `bus_inbox(ack=true)`). User and model text stays out of `argv`. Claude sends use a socket and always carry the full text.
   > **Warning:** do not set `argv_text` to `"full"` on a shared computer. Session names and addresses are still visible in the pointer.
 - The agy token file holds the agy send token for one conversation. The sweep deletes it after that agy process ends.
 - The `me` argument is trusted only when the server cannot detect the session's address. The log marks it as self-declared.
@@ -303,7 +323,7 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
    codex mcp remove agent-bus
    ```
 
-   For agy, delete the `agent-bus` entry from `~/.gemini/config/mcp_config.json`.
+   For agy, delete the `agent-bus` entry from `~/.gemini/config/mcp_config.json` (and from `~/.gemini/config/hooks.json` if you added the `agy-pre` hook). If you added Claude worker hooks, remove them from `~/.claude/settings.json`.
 
 2. If you installed the OS timer, remove it:
 

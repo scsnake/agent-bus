@@ -108,13 +108,13 @@
 
 3. 開新的工作階段。第 2 步之前就開著的工作階段沒有這些工具。
 
-4. 每個要接任務的 agy 對話，請代理先執行一次：
+4. 每個要接任務的 agy 對話，請代理在它的 shell 工具中執行一次（不要用 `! bus agy-capture`，那是你自己的 shell，拿不到 token）：
 
    ```sh
    bus agy-capture
    ```
 
-   agy 只把傳送用的 token 交給它的代理所執行的命令。這個命令把 token 存到 `~/.agent-bus/agy/<conversation id>.env`（權限 600），並印出這個對話的位址，但不會印出 token。該 agy 程序結束後，清理程序會刪除這個檔案。
+   agy 只把傳送用的 token 交給它的代理所執行的命令。這個命令把 token 存到 `~/.agent-bus/agy/<conversation id>.env`（權限 600）、印出這個對話的位址，並立即送出等待該對話的佇列喚醒訊息，但不會印出 token。該 agy 程序結束後，清理程序會刪除這個檔案。若要啟用自動提醒與回合中即時投遞，另見[代理 hooks](#代理-hooks選用)。
 
 ## 使用
 
@@ -130,7 +130,7 @@
 
 工作階段可用一個短名稱加入匯流排，位址就是 `@name`。名稱綁定工作階段本身的 id，所以 Claude 的 `/rename` 不會弄壞它的任務。沒有加入的工作階段仍用原本的位址。
 
-在代理工作階段本身執行這些命令：請代理在它的 shell 執行，或用 `bus` 技能（Claude Code 與 Codex 的 `/bus join`）。匯流排從 shell 的父程序找出工作階段，所以不必輸入任何 id。
+在代理工作階段本身執行這些命令（請代理在它的 shell 執行）。匯流排從 shell 的父程序找出工作階段，所以不必輸入任何 id。
 
 ```sh
 bus lead boss                   # 此工作階段成為協調者 @boss
@@ -152,11 +152,11 @@ bus whoami                      # 此工作階段的位址與節點
 | `bus adopt [--apply] [--name ADDRESS=NAME]` | 依未結束的任務，把沒有加入的工作階段變成節點：分派任務的成為協調者，執行任務的加入它的群組（沒加 `--apply` 時只試跑） |
 | `bus task reassign ID TO [--force]` | 把任務交給另一個工作階段。已開始的任務需 `--force`：原任務取消，TO 收到一份副本 |
 
-`bus ls` 也會列出沒有加入、但有未結束任務的工作階段。升級後，執行中的工作階段在重新連線前仍用舊的 MCP 伺服器（Claude：`/mcp` 後選 Reconnect；Codex 與 agy：結束後 resume）。舊伺服器無法傳訊給 `@name`，所以 `bus doctor` 會列出舊伺服器，`bus adopt --apply` 也會等它們重新連線。
+`bus ls` 也會列出沒有加入、但有未結束任務的工作階段。升級後，執行中的工作階段在重新連線前仍用舊的 MCP 伺服器（Claude：`/mcp` 後選 Reconnect；Codex 與 agy：結束後 resume）。舊伺服器沒有新版工具選項，若是節點功能前的版本也無法傳訊給 `@name`，所以 `bus doctor` 會列出舊伺服器，`bus adopt --apply` 也會等它們重新連線。
 
 節點可以改自己，協調者可以改自己的執行者，其他變更需由使用者從終端機執行。每次變更都會通知受影響的工作階段。工作階段結束超過 `keep_gone_nodes`、且沒有未結束任務提到它的節點，清理程序會移除。
 
-agy：在新的對話中，`bus join` 會請代理先執行 `bus agy-capture`。Codex 在 `workspace-write` 沙箱中、無法寫入匯流排資料夾時：改用 `bus_join` 工具（`bus doctor` 會顯示這個情況）。
+agy：在新的對話中，`bus join` 會請代理先執行 `bus agy-capture`。`bus lead` 與 `bus join` 也會立即送出等待該工作階段的佇列喚醒訊息。當單一 `agy` 程序有多個對話時，匯流排會透過本機 loopback 查詢 `GetConversation` 狀態，辨識目前執行中的對話。Codex 在 `workspace-write` 沙箱中、無法寫入匯流排資料夾時：改用 `bus_join` 工具（`bus doctor` 會顯示這個情況）。
 
 ### 從一個工作階段分派任務
 
@@ -172,12 +172,12 @@ agy：在新的對話中，`bus join` 會請代理先執行 `bus agy-capture`。
 |---|---|
 | `bus_whoami` | 顯示此工作階段的匯流排位址 |
 | `bus_send` | 傳一則短訊息（最多 4096 字元）給另一個工作階段 |
-| `bus_inbox` | 列出給此工作階段、尚未確認的訊息 |
+| `bus_inbox` | 列出給此工作階段、尚未確認的訊息。傳入 `ack=true` 可在同一次呼叫中讀取並標為已讀 |
 | `bus_ack` | 把訊息標為已讀 |
 | `task_create` | 為另一個工作階段建立任務並喚醒它。可選 `after`：須先完成的任務 id |
-| `task_get` | 讀取一個任務。建立者讀取時，相關回報會標為已讀 |
-| `task_list` | 列出任務。`mine=true`：只列你建立、被指派或持有的任務 |
-| `task_claim` | 認領一個指派給你、尚在佇列中的任務 |
+| `task_get` | 讀取一個任務，內嵌最多 8 KB 的 `report` 與 `report_path`。建立者讀取時，相關回報會標為已讀 |
+| `task_list` | 列出任務（預設省略 `body`，只回傳 `body_chars`；傳入 `include_body=true` 可取得完整內容）。`mine=true`：只列你建立、被指派或持有的任務 |
+| `task_claim` | 認領指派給你、尚在佇列中的任務，同時回傳 `title` 與 `body` 並確認喚醒訊息 |
 | `task_update` | 回報 `running`、`blocked`、`done` 或 `failed`，附註記與可選的長報告 |
 | `task_cancel` | 取消你建立的任務，並通知執行者停止 |
 | `bus_list` | 以群組列出節點：角色、協調者、目前狀態、未結束的任務 |
@@ -185,7 +185,7 @@ agy：在新的對話中，`bus join` 會請代理先執行 `bus agy-capture`。
 | `bus_leave` | 此工作階段離開匯流排（未結束的任務用 `reassign`、`cancel` 或 `force` 處理） |
 | `bus_node` | 顯示、改名、移動、結束或移除節點 |
 
-每個工具也接受 `me`。只有伺服器無法偵測工作階段位址時才會用它。
+每個工具也接受 `me`，只在伺服器無法偵測工作階段位址時使用（Codex，或無法消歧的多對話 agy 程序）。為了節省 context token，MCP `tools/list` 會依代理回傳精簡後的 schema（Claude 會省略 `me` 與 shell 備用工具 `bus_join`、`bus_leave`、`bus_node`，因為 Claude 能自行偵測位址並在 shell 執行 `bus`），MCP `initialize` 也會回傳精簡的工作流程 `instructions`。
 
 ### 命令列
 
@@ -193,10 +193,10 @@ agy：在新的對話中，`bus join` 會請代理先執行 `bus agy-capture`。
 
 ```sh
 bus status                      # 各狀態的數量，以及各狀態最舊的紀錄
-bus task list
+bus task list                   # 預設省略任務內文；加 --full 顯示完整內容
 bus task create codex:<thread> "Add tests" --body-file task.md
 bus send claude:<name> "Please check task 3"
-bus --as claude:<name> inbox    # 給該位址、尚未確認的訊息
+bus --as claude:<name> inbox    # 給該位址、尚未確認的訊息（加 --ack 一併標為已讀）
 bus --as claude:<name> ack <訊息 id>
 bus sweep --dry-run             # 顯示清理程序會做什麼
 bus gc                          # 沒有對應任務的報告資料夾（試跑）
@@ -204,7 +204,9 @@ bus doctor                      # 檢查設定、資料夾權限、bus.db、節�
 bus doctor --apply              # 另外做安全的修正：移除已結束的節點、把協調者已結束的執行者設為未分組
 ```
 
-### Claude Code hooks（選用）
+### 代理 hooks（選用）
+
+#### Claude Code 執行者 hooks
 
 無人看管的執行者不能停下來等使用者。`bus hook` 提供兩個 Claude Code hook。兩者都從 stdin 讀 hook JSON，一律以 0 結束；工作階段沒有未完成的任務時，什麼都不做。
 
@@ -214,6 +216,24 @@ bus doctor --apply              # 另外做安全的修正：移除已結束的�
 | `Stop` | `bus hook stop` | 一輪結束時若最後一段文字在提問（結尾附近有 `?`，不算程式碼或網址裡的），且任務仍是 claimed 或 running，把任務設為 `blocked`，附註是那段文字。若此工作階段有好幾個這樣的任務，只改問題所指的那一個：文字中提到的任務（`task 17` 或 `#17`），否則是最後更新的任務。沒有提問就結束的一輪，或背景工作還在執行時，不受影響 |
 
 派任務的一方用 `bus_send(to=<執行者>, task_id=N, text=...)` 回答，這則訊息會讓執行者開始新的一輪。hook 命令請用完整路徑（例如 `~/.local/bin/bus hook stop`），因為 hook 不一定拿到你 shell 的 `PATH`。
+
+#### agy `PreInvocation` hook
+
+在 `~/.gemini/config/hooks.json` 加入執行 `bus hook agy-pre` 的 `PreInvocation` hook（請用 `bus` 完整路徑，Windows 上為 `bus.exe`）：
+
+```json
+"agent-bus": {
+  "PreInvocation": [
+    {
+      "type": "command",
+      "command": "'/home/you/.local/bin/bus' hook agy-pre",
+      "timeout": 5
+    }
+  ]
+}
+```
+
+非匯流排對話會直接輸出 `{}`，不會以寫入模式開啟資料庫。匯流排對話在喚醒 token 遺失或過期時，每回合提醒一次執行 `bus agy-capture`，並透過 stdout 原子性注入尚未送達的佇列訊息，不經過命令參數。`bus doctor` 會檢查這項設定。
 
 ## 清理
 
@@ -269,7 +289,7 @@ bus doctor --apply              # 另外做安全的修正：移除已結束的�
 | `retry_after` | 120 | 傳送失敗後多久重試（最小 80） |
 | `max_attempts` | 5 | 訊息改為等待到期前的傳送次數 |
 | `lock_ttl` | 120 | 清理鎖在最後一次續約後的有效時間（最小 80） |
-| `argv_text` | `"pointer"` | 傳給 Codex 與 agy 的內容：`"pointer"` 只在命令參數中放寄件者、編號與收件者位址，代理再用 `bus_inbox` 讀全文；`"full"` 放入全文（見[安全](#安全)） |
+| `argv_text` | `"pointer"` | 傳給 Codex 與 agy 的內容：`"pointer"` 只在命令參數中放寄件者、編號、收件者位址與對應動作（`task_claim`、`task_get` 或 `bus_inbox(ack=true)`），不含訊息本文；`"full"` 放入全文（見[安全](#安全)） |
 | `keep_gone_nodes` | 172800 | 節點的工作階段結束後（Codex：最後一次呼叫匯流排後）經過這段時間，且沒有未結束任務提到它，就移除 |
 | `device_id` | `"local"` | 跨裝置傳送時本裝置的名稱（尚未使用）。1 到 32 個 `a`–`z`、`0`–`9` 與 `-`，第一個字元不可為 `-` |
 
@@ -279,7 +299,7 @@ bus doctor --apply              # 另外做安全的修正：移除已結束的�
 
 - **同一個使用者、同一台電腦。** 匯流排資料夾權限是 700，`bus.db` 與 token 檔是 600。你這個使用者的任何程序都能讀取匯流排，也能送訊息到你的工作階段。
 - **一則訊息會在接收端開始一輪對話。** 接收端可以執行工具。只把任務交給權限設定適合這項工作的工作階段。
-- **命令參數。** `codex queue` 與 `agy agentapi send-message` 把文字當成命令參數。命令執行期間，同一台電腦的其他使用者可以用 `ps` 看到參數，除非 `/proc` 以 `hidepid` 掛載（Linux）。所以預設（`argv_text: "pointer"`）只傳一個指標給它們：寄件者、任務與訊息編號，以及收件者位址。代理再用 `bus_inbox` 讀全文。Claude 走 socket，一律傳送全文。
+- **命令參數。** `codex queue` 與 `agy agentapi send-message` 把文字當成命令參數。命令執行期間，同一台電腦的其他使用者可以用 `ps` 看到參數，除非 `/proc` 以 `hidepid` 掛載（Linux）。所以預設（`argv_text: "pointer"`）只傳一個依動作區分的指標給它們：寄件者、任務與訊息編號、收件者位址，以及該呼叫的工具（`task_claim`、`task_get` 或 `bus_inbox(ack=true)`），使用者與模型文字絕不出現在 `argv`。Claude 走 socket，一律傳送全文。
   > **警告：** 在共用電腦上不要把 `argv_text` 設為 `"full"`。指標中仍看得到工作階段名稱與位址。
 - agy token 檔存有一個對話的 agy 傳送 token。該 agy 程序結束後，清理程序會刪除它。
 - 只有伺服器無法偵測工作階段位址時，才採用 `me` 參數，日誌會標記為自行宣告。
@@ -303,7 +323,7 @@ bus doctor --apply              # 另外做安全的修正：移除已結束的�
    codex mcp remove agent-bus
    ```
 
-   agy 則從 `~/.gemini/config/mcp_config.json` 刪除 `agent-bus` 項目。
+   agy 則從 `~/.gemini/config/mcp_config.json` 刪除 `agent-bus` 項目（若裝了 `agy-pre` hook，也從 `~/.gemini/config/hooks.json` 刪除）。若有裝 Claude 執行者 hooks，也從 `~/.claude/settings.json` 移除。
 
 2. 如果裝了作業系統計時器，將它移除：
 

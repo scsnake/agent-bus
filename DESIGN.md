@@ -999,7 +999,7 @@ Fixes from an agy review of the Windows commit (Gemini 4 Neon Medium, 2026-12-08
 - **Claude identity.** No `claude:None` when the session file goes between two reads. The server also looks for the session again when the file appears after it starts.
 - **Missing argument.** Only a missing tool argument gets the "missing argument" text, not any internal `KeyError`.
 - **node.** A `node` that resolves to a script (a version-manager shim) is refused, like `codex.cmd`.
-- **Installer** (ai-skills): user scope checked, path compared without case, and a failed `chezmoi-apply.ps1` is reported. The Codex template writes the path as a JSON string.
+- **Dotfiles installer (optional external setup):** user scope checked, path compared without case, and config-apply failures reported. The Codex template writes the path as a JSON string.
 
 ### 10.3 Risks to test
 
@@ -1017,11 +1017,11 @@ Fixes from an agy review of the Windows commit (Gemini 4 Neon Medium, 2026-12-08
 3. A Windows CI job (part of the CI plan).
 4. A live test on the Windows host with the lowest models: Claude pipe post, Codex queue, agy capture and send, both hooks, then agy orchestrator to Claude worker with a question (as in 7.12).
 
-### 10.5 Installer (ai-skills side)
+### 10.5 Dotfiles installer notes (optional external setup)
 
-- New `tools/install-agent-bus.ps1`, with the same steps as the `.sh`: back up the configs, `uv tool install`, register the Claude MCP entry, then `tools/chezmoi-apply.ps1`.
-- Templates: remove the `ne $os "windows"` gates. Test for `bus.exe` and `agent-bus-mcp.exe` on Windows.
-- Hooks take effect at once in running sessions. Rule files take effect only in new sessions.
+- If you manage CLI configs through a dotfiles tool (for example chezmoi), add a Windows install script with the same steps as macOS/Linux: back up configs, run `uv tool install`, register the Claude MCP entry, then apply templates.
+- Templates test for `bus.exe` and `agent-bus-mcp.exe` on Windows.
+- Hooks take effect at once in running sessions (for Claude Code). Rule files take effect only in new sessions.
 
 ### 10.6 Extension points kept open
 
@@ -1101,7 +1101,7 @@ The plan came from another session. Changes made while building phase A:
 |---|---|---|
 | A | `nodes`, `@name`, `canonical`, identity from the shell, `lead`, `join`, `whoami`, `ls`, `show`, Claude send by `sessionId`, agy capture inside `join` | Built 2026-12-12: `tests/test_nodes.py`, fault rows `n *`. Live test 1 not run (needs "go"): a Claude lead, Codex and agy workers join with no id typed; a task round trip by `@name`; check `CODEX_THREAD_ID` and `/clear` |
 | B | `rename`, `move`, `role`, `rm`/`leave`, `prune`, `end`, `task reassign`, node lifecycle in the sweep, `bus doctor` node checks | Built 2026-12-12 (11.8): `tests/test_nodes_manage.py` `test_b_*`, fault rows `b *` |
-| C | Skill `bus` in ai-skills, the rule line, MCP tools `bus_list`, `bus_join`, `bus_leave`, `bus_node`, CLI auto sender, README, section 8 rewritten on nodes | Built 2026-12-12 (11.9): `test_c_*`, fault rows `c *`. After the Codex review (11.10): 368 tests pass on macOS (3 skipped); fault check 219 of 223 rows caught (the 4 misses are the Linux-only rows) |
+| C | Optional `/bus` agent skill and rule line, MCP tools `bus_list`, `bus_join`, `bus_leave`, `bus_node`, CLI auto sender, README, section 8 rewritten on nodes | Built 2026-12-12 (11.9): `test_c_*`, fault rows `c *`. After the Codex review (11.10): 368 tests pass on macOS (3 skipped); fault check 219 of 223 rows caught (the 4 misses are the Linux-only rows) |
 | D | `@workers`, `policy: group`, `bus log --follow`, `bus ls --watch`, `bus spawn` | Only when asked |
 
 ### 11.7 Later: cross-device
@@ -1140,8 +1140,8 @@ Lifecycle in the sweep (rule 2): a node whose session ended gets `gone_at` (clea
 
 ### 11.9 Phase C: one command set in every CLI
 
-- **Skill `bus`** (ai-skills `private/bus/`, was `agent-bus`): `/bus X ARGS` runs `bus X ARGS` in the session's own shell. It handles exit 3 (ask the user for the lead; a worker that runs a task uses `--lead none`), and the `rm`/`leave` choices. It also keeps the task-giving steps of the old `agent-bus` skill. agy loads no skills: the shared rules point to the `bus` commands.
-- **Rule line** (ai-skills `agent-rules.md`): a session that joined has a short address `@name`; the wake message gives it, and the session passes it as `me` when a tool shows it as unknown.
+- **Optional `/bus` agent skill** (in user-managed dotfiles): maps `/bus X ARGS` to `bus X ARGS` in the session's own shell, handles exit 3 (ask the user for the lead; a worker running a task uses `--lead none`) and `rm`/`leave` choices, and lists task-giving steps.
+- **Optional agent rule line**: a session that joined has a short address `@name`; the wake message gives it, and the session passes it as `me` when a tool shows it as unknown.
 - **MCP tools** for a shell that cannot run `bus` (a Codex sandbox, no PATH): `bus_list`, `bus_join(name, role, lead, label, take_over)`, `bus_leave(reassign, cancel, force)`, `bus_node(action: show|rename|move|end|rm, name, value, ...)`. They call only `ops` (the AST test `test_svc_front_ends_call_only_ops`). `bus_join` finds the session as the server detects it (Claude: registry `sessionId`; agy: conversation id); Codex passes `me="codex:<CODEX_THREAD_ID>"`. A missing lead choice is an error that lists the choices.
 - **CLI auto sender**: with no `--as`, a `bus` command run inside an agent session sends as that session's `@name` when it joined (`delivery.shell_native`, read only), else as `user:cli`. A joined session therefore cannot act as the user by mistake: `bus role` and `bus prune` then need `--as user:...`.
 
@@ -1390,13 +1390,13 @@ Tests (`test_v4_*`) and fault rows (`v4 *`):
 - `test_v4_initialize_returns_instructions`: MCP `initialize` response includes non-empty `"instructions"` naming `task_claim`, `task_get`, `bus_inbox`, and `task_create`.
 - Fault rows: `v4 list_tasks leaks body by default`, `v4 list_tasks full drops body`, `v4 claude schema keeps me`, `v4 codex schema drops me`, `v4 initialize omits instructions`.
 
-### 12.5 Build results (2026-12-14)
+### 12.5 Build results (2026-12-14 to 2026-12-15)
 
 All four parts (`12.1`–`12.4`) are built with `tests/test_same_device_v2.py` (`test_v1_*` .. `test_v4_*`) and 21 new fault rows (`v1 *` .. `v4 *`) in `tools/fault_check.py`.
 
-- `uv run pytest`: 392 passed, 3 skipped (Linux only).
-- `uv run python tools/fault_check.py`: 264 of 268 rows caught (the 4 misses are the Linux-only rows skipped on macOS).
-- Live tests (not run yet; need the user's `"go"`): register `bus hook agy-pre` in `~/.gemini/config/hooks.json`, reinstall with `uv tool install --reinstall .`, reconnect running MCP servers, and test an `agy` lead with a Claude worker.
+- `uv run pytest`: 392 passed, 3 skipped on macOS; 394 passed, 1 skipped on Linux; 384 passed, 11 skipped on Windows 10.
+- `uv run python tools/fault_check.py`: 264 of 268 rows caught on macOS (the 4 misses are the Linux-only rows skipped on macOS).
+- Deployed with `bus hook agy-pre` in `~/.gemini/config/hooks.json` on macOS, Linux, and Windows 10 (`bus doctor` reports `agy hooks: ok`, and `bus ls` shows live `agy` `idle` state via loopback `GetConversation`).
 
 ## 13. Sources
 
