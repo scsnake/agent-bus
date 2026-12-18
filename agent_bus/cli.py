@@ -80,6 +80,12 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--force", action="store_true")
     s = sub.add_parser("prune", help="remove gone nodes with no open tasks. Dry run unless --apply")
     s.add_argument("--apply", action="store_true")
+    s = sub.add_parser("recover", help="post-reboot recovery: reconnect live nodes, flush queued messages, wake "
+                                       "active tasks, and rebind matching terminal slots. Dry run unless --apply")
+    s.add_argument("--apply", action="store_true")
+    s.add_argument("--no-wake", action="store_true", help="do not send recovery wakes to active tasks")
+    s.add_argument("--no-rebind", action="store_true", help="do not rebind gone nodes by matching term_slot")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("end", help="an orchestrator ends its group: its workers become unassigned")
     s.add_argument("name", nargs="?")
     s.add_argument("--cancel-open", action="store_true", help="also cancel the open tasks it created")
@@ -182,6 +188,54 @@ def adopt_text(r: dict) -> str:
     return "\n".join(out)
 
 
+def recover_text(r: dict) -> str:
+    out = []
+    rb = r.get("reboot") or {}
+    if rb.get("in_grace"):
+        out.append("reboot grace window is active (orphaning and queued-message bounces paused)")
+    if r["reconnected"]:
+        out.append("reconnected:")
+        for x in r["reconnected"]:
+            parts = []
+            if r["apply"]:
+                if x["flushed"]:
+                    parts.append(f"flushed {x['flushed']}")
+                if x["leases_extended"]:
+                    parts.append(f"extended leases {x['leases_extended']}")
+                if x["woken"]:
+                    parts.append("woke active tasks")
+            else:
+                if x["queued"]:
+                    parts.append(f"{x['queued']} queued")
+                if x["active_tasks"]:
+                    parts.append(f"active tasks {x['active_tasks']}")
+            tail = f"  ({', '.join(parts)})" if parts else ""
+            out.append(f"  {x['address']:<16} {x['kind']:<6} {x.get('term_slot') or '-'}{tail}")
+    if r["needs_token"]:
+        out.append("needs agy token:")
+        for x in r["needs_token"]:
+            out.append(f"  {x['address']:<16} pid={x.get('pid') or '?'}  {x['hint']}"
+                       + (f" ({x['queued']} queued)" if x["queued"] else ""))
+    if r["rebindable"]:
+        out.append("rebindable (same term_slot):")
+        for x in r["rebindable"]:
+            status = "rebound" if x["rebound"] else "would rebind"
+            out.append(f"  {x['address']:<16} {x['kind']:<6} {x['term_slot']}  "
+                       f"{x['old_native_id'][:8]} -> {x['new_native_id'][:8]}  [{status}]")
+    if r["missing"]:
+        out.append("missing:")
+        for x in r["missing"]:
+            slot = f"  [{x['term_slot']}]" if x.get("term_slot") else ""
+            unk = " (?)" if x.get("liveness_unknown") else ""
+            out.append(f"  {x['address']:<16} {x['kind']:<6}{unk}{slot}")
+            out.append(f"    {x['resume_cmd']}")
+    if not any((r["reconnected"], r["needs_token"], r["rebindable"], r["missing"])):
+        out.append("nothing to recover: no joined nodes")
+    elif not r["apply"]:
+        out.append("dry run: add --apply to flush messages, extend leases, wake active tasks and rebind matching slots")
+    return "\n".join(out)
+
+
 def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = ()) -> str:
     """The groups: each orchestrator with its workers, then the unassigned workers."""
     by = {n["name"]: n for n in nodes}
@@ -230,7 +284,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         return 0 if r["ok"] else 1
     b = bus or Bus()  # a Bus that run() opened, run() closes (the caller closes its own)
     try:
-        if a.cmd not in ("sweep", "gc", "agy-capture", "whoami"):
+        if a.cmd not in ("sweep", "gc", "agy-capture", "whoami") and not (a.cmd == "recover" and not a.apply):
             maybe_sweep(b, deliver=deliver)
         who = a.who or auto_sender(b)
         if a.cmd == "agy-capture":
@@ -276,6 +330,9 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             out(ops.remove(b, who, getattr(a, "name", None), a.reassign, a.cancel, a.force, deliver=deliver))
         elif a.cmd == "prune":
             out(ops.prune(b, who, a.apply, deliver=deliver))
+        elif a.cmd == "recover":
+            r = ops.recover(b, who, apply=a.apply, wake_active=not a.no_wake, rebind=not a.no_rebind, deliver=deliver)
+            out(r) if a.json else print(recover_text(r))
         elif a.cmd == "end":
             out(ops.end_group(b, who, a.name, a.cancel_open, deliver=deliver))
         elif a.cmd == "status":

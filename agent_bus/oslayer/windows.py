@@ -311,3 +311,23 @@ def extra_path() -> list[str]:
         if os.environ.get(var):
             out.append(str(Path(os.environ[var], *sub)))
     return out
+
+
+def boot_id() -> str | None:
+    """Coarse boot timestamp on Windows via GetTickCount64 (60 s bucket), or None when unavailable."""
+    try:
+        fn = getattr(kernel32(), "GetTickCount64", None)
+        if fn is None:
+            return None
+        fn.restype = ctypes.c_uint64
+        fn.argtypes = []
+        up_s = fn() / 1000.0
+        bucket = int(round((time.time() - up_s) / 60.0))
+        return f"windows:{bucket}" if bucket > 0 else None
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def open_files(pid) -> list[str]:
+    """Windows has no cheap /proc/<pid>/fd or lsof equivalent without external tools."""
+    return []

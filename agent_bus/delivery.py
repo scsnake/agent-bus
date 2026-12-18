@@ -115,10 +115,58 @@ def node_state(bus: Bus, node: dict) -> str | None:
     return st
 
 
+def _clean_slot(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s or len(s) > 160 or any(ord(c) < 32 for c in s):
+        return None
+    return s
+
+
+def detect_term_slot(env=None, run_tmux=None) -> str | None:
+    """Stable terminal anchor of the calling shell (DESIGN.md 13.1), or None.
+
+    tmux: `tmux:<session>:<window_index>.<pane_index>` (survives tmux-resurrect; `%pane_id` does not).
+    iTerm2: `iterm:<UUID>` (the UUID after `:` in ITERM_SESSION_ID, preserved across logout/reboot restore).
+    """
+    import os
+    import subprocess
+    env = os.environ if env is None else env
+    if env.get("TMUX") and env.get("TMUX_PANE"):
+        pane = env["TMUX_PANE"]
+        try:
+            if run_tmux is not None:
+                out = run_tmux(pane)
+            else:
+                r = subprocess.run(
+                    ["tmux", "display-message", "-p", "-t", pane, "#{session_name}:#{window_index}.#{pane_index}"],
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=2,
+                )
+                out = r.stdout.strip() if r.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            out = None
+        cleaned = _clean_slot(out)
+        if cleaned:
+            return f"tmux:{cleaned}"
+    iterm = env.get("ITERM_SESSION_ID")
+    if iterm:
+        uid = iterm.split(":", 1)[1] if ":" in iterm else iterm
+        cleaned = _clean_slot(uid)
+        if cleaned:
+            return f"iterm:{cleaned}"
+    return None
+
+
 def shell_identity(bus: Bus, env=None, chain=None, allow_subagent: bool = False) -> dict:
     """The agent session that runs this shell command (`bus join`, `bus lead`, `bus whoami`)."""
     kind, pid = adapters.shell_session(chain)
-    return adapters.get(kind).shell_identity(bus, pid, env, allow_subagent)
+    ident = adapters.get(kind).shell_identity(bus, pid, env, allow_subagent)
+    if "term_slot" not in ident:
+        slot = detect_term_slot(env)
+        if slot:
+            ident = {**ident, "term_slot": slot}
+    return ident
 
 
 def shell_native(env=None, chain=None) -> tuple[str, str] | None:

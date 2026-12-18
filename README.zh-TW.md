@@ -149,6 +149,7 @@ bus whoami                      # 此工作階段的位址與節點
 | `bus end [NAME]` | 協調者結束自己的群組：其執行者變成未分組 |
 | `bus role NAME orchestrator\|worker` | 使用者（從終端機）轉換另一個節點的角色 |
 | `bus prune [--apply]` | 移除已結束、且沒有未結束任務的節點（沒加 `--apply` 時只試跑） |
+| `bus recover [--apply] [--no-wake] [--no-rebind]` | 重開機後還原：重新連結已恢復的節點、送出佇列訊息、延長逾期任務租約、喚醒進行中的任務，並依相同 `term_slot`（tmux 窗格或 iTerm2 分頁）重新綁定新工作階段（沒加 `--apply` 時只試跑） |
 | `bus adopt [--apply] [--name ADDRESS=NAME]` | 依未結束的任務，把沒有加入的工作階段變成節點：分派任務的成為協調者，執行任務的加入它的群組（沒加 `--apply` 時只試跑） |
 | `bus task reassign ID TO [--force]` | 把任務交給另一個工作階段。已開始的任務需 `--force`：原任務取消，TO 收到一份副本 |
 
@@ -291,6 +292,7 @@ bus doctor --apply              # 另外做安全的修正：移除已結束的�
 | `lock_ttl` | 120 | 清理鎖在最後一次續約後的有效時間（最小 80） |
 | `argv_text` | `"pointer"` | 傳給 Codex 與 agy 的內容：`"pointer"` 只在命令參數中放寄件者、編號、收件者位址與對應動作（`task_claim`、`task_get` 或 `bus_inbox(ack=true)`），不含訊息本文；`"full"` 放入全文（見[安全](#安全)） |
 | `keep_gone_nodes` | 172800 | 節點的工作階段結束後（Codex：最後一次呼叫匯流排後）經過這段時間，且沒有未結束任務提到它，就移除 |
+| `reboot_grace` | 900 | 主機重開機後（依作業系統開機識別碼偵測），暫停任務孤立與佇列訊息退回這段時間，讓工作階段有時間恢復 |
 | `device_id` | `"local"` | 跨裝置傳送時本裝置的名稱（尚未使用）。1 到 32 個 `a`–`z`、`0`–`9` 與 `-`，第一個字元不可為 `-` |
 
 環境變數：`AGENT_BUS_DIR`（匯流排資料夾，預設 `~/.agent-bus`）、`AGENT_BUS_TIMER=0`（MCP 伺服器不啟動清理計時器）。

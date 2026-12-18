@@ -50,6 +50,7 @@ class Settings:
     keep_queued: float = 7 * 86400  # a task nobody claimed in this time is cancelled (Rule 2)
     keep_tmp: float = 3600
     keep_gone_nodes: float = 2 * 86400  # a gone node (or a Codex node with no bus call) is removed after this
+    reboot_grace: float = 15 * 60  # after a host reboot, pause task orphaning and queued-message bounces this long
     log_max_bytes: int = 5 * 1024 * 1024
     sweep_every: float = 60  # automatic sweep at most this often
     retry_after: float = 120  # a failed delivery is tried again after this long (> DELIVERY_TIMEOUT)
@@ -149,7 +150,8 @@ class Bus:
         self.migrate()
 
     MIGRATIONS = (("tasks", "after", "TEXT NOT NULL DEFAULT '[]'"), ("tasks", "woken_at", "REAL"),
-                  ("tasks", "stuck_at", "REAL"), ("tasks", "silent_at", "REAL"), ("nodes", "gone_at", "REAL"))
+                  ("tasks", "stuck_at", "REAL"), ("tasks", "silent_at", "REAL"),
+                  ("nodes", "term_slot", "TEXT"), ("nodes", "gone_at", "REAL"))
 
     def migrate(self):
         """Add columns that databases made by older versions lack.
@@ -312,20 +314,49 @@ class Bus:
                                " ORDER BY created_at", (who,)).fetchall()
         return [dict(r) for r in rows]
 
-    def queued_for(self, recipients: list[str]) -> list[dict]:
-        """Queued messages to these recipients that are not expired, below max_attempts, and not in flight
-        (attempts == 0 or the last attempt already finished with an error; DESIGN.md 12.1)."""
+    def queued_for(self, recipients: list[str], include_expired_since: float | None = None) -> list[dict]:
+        """Queued messages to these recipients that are not expired (or expired during a reboot grace window
+        when include_expired_since is set), below max_attempts, and not in flight
+        (attempts == 0 or the last attempt already finished with an error; DESIGN.md 12.1, 13.4)."""
         recs = [r for r in dict.fromkeys(recipients) if r]
         if not recs:
             return []
-        now = self.now()
+        cutoff = self.now() if include_expired_since is None else min(self.now(), include_expired_since)
         marks = ",".join("?" * len(recs))
         rows = self.db.execute(
             f"SELECT * FROM messages WHERE recipient IN ({marks}) AND state='queued' AND expires_at >= ?"
             " AND attempts < ? AND (attempts = 0 OR error IS NOT NULL) ORDER BY created_at",
-            (*recs, now, self.settings.max_attempts),
+            (*recs, cutoff, self.settings.max_attempts),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def renew_message_expiry(self, mid: str) -> None:
+        """Give a recovered queued message a fresh message_ttl window before delivery (DESIGN.md 13.4)."""
+        now = self.now()
+        self.db.execute(
+            "UPDATE messages SET expires_at=?, updated_at=? WHERE id=? AND state='queued' AND expires_at < ?",
+            (now + self.settings.message_ttl, now, mid, now),
+        )
+
+    def extend_task_leases(self, owner: str) -> list[int]:
+        """Extend lapsed leases on claimed/running tasks owned by `owner` after a reboot recovery (DESIGN.md 13.4)."""
+        with self.tx():
+            now = self.now()
+            new_lease = now + self.settings.lease
+            rows = self.db.execute(
+                "SELECT id FROM tasks WHERE owner=? AND state IN ('claimed','running')"
+                " AND (lease_until IS NULL OR lease_until < ?) ORDER BY id",
+                (owner, now),
+            ).fetchall()
+            ids = [r["id"] for r in rows]
+            if ids:
+                marks = ",".join("?" * len(ids))
+                self.db.execute(
+                    f"UPDATE tasks SET lease_until=?, updated_at=? WHERE id IN ({marks})"
+                    " AND owner=? AND state IN ('claimed','running')",
+                    (new_lease, now, *ids, owner),
+                )
+        return ids
 
     def claim_hook_messages(self, recipients: list[str]) -> list[dict]:
         """Atomically mark queued (undelivered) messages to these recipients as delivered so a hook injects
@@ -566,21 +597,22 @@ class Bus:
         return [dict(r) for r in self.db.execute("SELECT * FROM nodes ORDER BY name")]
 
     def add_node(self, name: str, kind: str, native_id: str, role: str, lead: str | None, label: str = "",
-                 cwd: str | None = None) -> dict:
+                 cwd: str | None = None, term_slot: str | None = None) -> dict:
         if role not in self.NODE_ROLES:
             raise BusError(f"bad role {role!r}")
         now = self.now()
         try:
-            self.db.execute("INSERT INTO nodes (name, device, kind, native_id, role, lead, label, cwd, joined_at,"
-                            " updated_at, seen_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                            (name, self.settings.device_id, kind, native_id, role, lead, label, cwd, now, now, now))
+            self.db.execute("INSERT INTO nodes (name, device, kind, native_id, role, lead, label, cwd, term_slot,"
+                            " joined_at, updated_at, seen_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (name, self.settings.device_id, kind, native_id, role, lead, label, cwd, term_slot,
+                             now, now, now))
         except sqlite3.IntegrityError:  # the primary key or nodes_bind decides a race
             raise BusError(f"bus name @{name} is taken, or this session joined meanwhile: try again") from None
         return self.node(name)
 
     def set_node(self, name: str, **cols) -> dict:
-        """Change some columns of a node (role, lead, label, cwd, kind, native_id)."""
-        allowed = {"role", "lead", "label", "cwd", "kind", "native_id"}
+        """Change some columns of a node (role, lead, label, cwd, kind, native_id, term_slot)."""
+        allowed = {"role", "lead", "label", "cwd", "kind", "native_id", "term_slot"}
         if not cols or set(cols) - allowed:
             raise BusError(f"cannot set node columns {sorted(set(cols) - allowed)}")
         if cols.get("role", "worker") not in self.NODE_ROLES:
@@ -772,6 +804,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     lead TEXT,
     label TEXT NOT NULL DEFAULT '',
     cwd TEXT,
+    term_slot TEXT,
     joined_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     seen_at REAL

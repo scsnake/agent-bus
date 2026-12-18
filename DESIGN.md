@@ -1398,7 +1398,94 @@ All four parts (`12.1`–`12.4`) are built with `tests/test_same_device_v2.py` (
 - `uv run python tools/fault_check.py`: 264 of 268 rows caught on macOS (the 4 misses are the Linux-only rows skipped on macOS).
 - Deployed with `bus hook agy-pre` in `~/.gemini/config/hooks.json` on macOS, Linux, and Windows 10 (`bus doctor` reports `agy hooks: ok`, and `bus ls` shows live `agy` `idle` state via loopback `GetConversation`).
 
-## 13. Sources
+## 13. Reboot recovery and terminal restore
+
+Status: planned and built (2026-12-18).
+Scope: one computer (`tmux`, iTerm2, and optional `agent-hover`). Core stays optional-tool-free (Rule 2 in section 1.1).
+
+Goals:
+
+1. Preserve `@name` node mappings, open tasks, and queued messages across host reboots while terminal sessions restore (`tmux-resurrect`, iTerm2 session restore, or `agent-hover reopen`).
+2. Record an optional terminal anchor (`term_slot`) per node so fresh sessions opened in the same tmux pane or iTerm2 tab can rebind to the old `@name`.
+3. Detect `agy` conversations that resumed without a wake token (`needs_token`), and auto-capture tokens when `agent-hover` reopens bus-joined `agy` tabs via `agy --resume <id> -i "..."`.
+4. Provide one idempotent command, `bus recover`, that prints a dry-run recovery plan by default and executes safe recovery with `--apply`.
+
+### 13.1 Terminal anchor (`term_slot`)
+
+1. **Schema & migration (`agent_bus/store.py`):**
+   - Add nullable `term_slot TEXT` to `nodes` in `SCHEMA` and `Bus.MIGRATIONS`.
+   - Accept `term_slot` in `Bus.add_node` and `Bus.set_node`.
+2. **Detection (`agent_bus/delivery.py`):**
+   - `detect_term_slot(env=None) -> str | None`:
+     - If `TMUX` and `TMUX_PANE` are set: query `tmux display-message -p -t <TMUX_PANE> "#{session_name}:#{window_index}.#{pane_index}"` (timeout 2 s) and return `f"tmux:{out}"`. (`%pane_id` resets after a tmux server restart; `session:window.pane` survives `tmux-resurrect`.)
+     - Else if `ITERM_SESSION_ID` is set: take the UUID after `:` (or the trimmed value if no `:`) and return `f"iterm:{uid}"`. iTerm2 preserves this UUID across logout/reboot restore.
+     - Else return `None`.
+   - `delivery.shell_identity` attaches `"term_slot"` (when detected). `ops.join` / `ops.lead` store it on the node when present.
+   - When a fresh session runs `bus join --take-over` (or `bus lead --take-over`) without giving a `NAME` and its `term_slot` uniquely matches one `gone` node of the same `kind` (and matching `cwd` when both are set), `ops.join` automatically picks that `gone` node's name.
+
+### 13.2 Reboot detection and sweep grace window
+
+1. **OS boot ID (`agent_bus/oslayer/`):**
+   - `oslayer.boot_id() -> str | None`:
+     - macOS (`posix.py`): `sysctl(CTL_KERN, KERN_BOOTTIME)` (`mib = (1, 21)`) via `ctypes` → `f"darwin:{tv_sec}"`.
+     - Linux (`posix.py`): `/proc/sys/kernel/random/boot_id` → `f"linux:{uuid}"`.
+     - Windows (`windows.py`): `GetTickCount64` boot bucket (or `None` when unavailable).
+2. **Settings (`agent_bus/store.py`):**
+   - Add `reboot_grace: float = 15 * 60` (seconds) to `Settings`.
+3. **Grace window in `sweep` (`agent_bus/sweep.py`):**
+   - `reboot_grace_active(bus, now, boot=None, dry_run=False) -> bool`:
+     - Compare `oslayer.boot_id()` with `meta["boot_id"]`.
+     - First seen (`prev is None`): save `meta["boot_id"]` (unless `dry_run`) and return `False`.
+     - Changed (`prev != cur`): reboot detected. Save `meta["boot_id"] = cur`, `meta["reboot_at"] = now`, log `"reboot_detected"`, and return `True`.
+     - Unchanged: return `True` while `meta["reboot_at"]` is within `settings.reboot_grace` of `now`, else `False`.
+   - While `reboot_grace_active` is `True`:
+     - Skip bouncing `queued` messages whose `expires_at < now` (delivered messages still expire normally).
+     - Skip orphaning active tasks and skip sending `"silent"` notices for lapsed leases.
+     - Node `gone_at` tracking still runs so `bus ls` shows offline nodes accurately.
+   - After `reboot_grace` elapses, normal orphan and bounce rules resume (Rule 2 is preserved).
+
+### 13.3 `agy` live-process lock detection
+
+1. **Open-file helper (`agent_bus/oslayer/posix.py`, `windows.py`, `__init__.py`):**
+   - `oslayer.open_files(pid) -> list[str]`: `/proc/<pid>/fd` on Linux, `lsof -p <pid> -Fn` on macOS, `[]` on Windows.
+2. **Running `agy` conversations (`agent_bus/adapters/agy.py`):**
+   - `running_conversations(procs=None, files_of=None) -> dict[str, int]`: scan live `agy` processes for open `.../presence/<uuid>.lock` files; return `{conversation_id: pid}`.
+   - `process_running(native_id) -> int | None`: returns the live `agy` PID holding that conversation's lock, or `None`.
+   - Used by `ops.recover` to distinguish `needs_token` (running `agy` without a live `.env` token) from truly `missing` nodes, without changing `state_native`'s `NO_TOKEN` behavior.
+
+### 13.4 `bus recover` command
+
+User-only (`user:*`) service operation `ops.recover(bus, actor, apply=False, wake_active=True, rebind=True, live_sessions=None, deliver=None)` and CLI `bus recover [--apply] [--no-wake] [--no-rebind] [--json]`.
+
+1. **Live session discovery (read-only, optional external hints):**
+   - Claude: live `~/.claude/sessions/*.json` entries (`kind="claude"`, `native_id`, `cwd`, `pid`).
+   - agy: live `.env` files + `agy.running_conversations()` (`has_token` flag distinguishes wakeable vs `needs_token`).
+   - Optional `term_slot` mapping for live PIDs:
+     - `tmux list-panes -a` maps pane shell PIDs to `tmux:<session>:<win>.<pane>` via parent process chain.
+     - Optional `~/.agent-hover/state/*.json` (if present, read-only) maps `(agent, agent_session)` to `iterm:<UUID>`.
+2. **Classification of every node in `bus.nodes()`:**
+   - `reconnected`: same `(kind, native_id)` is live and wakeable (or Codex verified live via process/post-reboot activity).
+   - `needs_token`: `agy` node whose `agy` process is live (lock held) without a valid `.env` token; reports PID, unread count, and `bus agy-capture` hint.
+   - `rebindable`: `gone` node whose saved `term_slot` has a bidirectional 1-to-1 match with a live unjoined session of the same `kind` (and same `cwd` when both are set).
+   - `missing`: `gone` node with no live match; includes exact `resume_cmd` (`claude --resume <id>`, `codex resume <id>`, `agy --resume <id> -i "..."`) and saved `term_slot`.
+3. **Dry run vs `--apply`:**
+   - Default (`apply=False`): skips automatic sweep and modifies nothing; prints all four buckets, resume commands, and a hint to add `--apply`.
+   - `--apply`:
+     - Records current `boot_id`/`reboot_at` before planning if not yet recorded.
+     - Rebinds `rebindable` nodes (unless `--no-rebind`) in one transaction after rechecking `old_native_id` and candidate availability (`set_node(native_id=..., cwd=..., term_slot=...)`, clears `gone_at`) and sends an identity notice (`Rebound:`).
+     - Clears `gone_at` on `reconnected` nodes.
+     - Extends already-lapsed `lease_until < now` (`now + settings.lease`) on active (`claimed`/`running`) tasks owned by reconnected/rebound nodes.
+     - Flushes queued messages for reconnected/rebound nodes (including any unbounced queued messages held across downtime during reboot grace via `include_expired_since=0.0`, renewing `expires_at` before delivery).
+     - Sends one concise recovery wake to reconnected/rebound workers owning `claimed`/`running` tasks (unless `--no-wake` or already woken for the current `reboot_at` and active task set).
+
+### 13.5 `agent-hover` reopen integration
+
+1. Add `agy` option tables and `resume_words("agy", ...)` (`agy <opts> --resume <id>`) in `agent_hover/commands.py`, and record `agy` command lines in `hook.py` and `daemon.py`.
+2. Add `"agy"` to `reopen.AGENTS` using `~/.gemini/antigravity-cli/conversations/<id>.db` (or saved `agy_dir`) as the resumable check and `agents.agy_titles` / `agy_first_prompt` for titles.
+3. In `reopen.line(e)`, do a read-only SQLite check on `~/.agent-bus/bus.db` (if present) for `agy` sessions: when the conversation is a joined `agent-bus` node, append `-i "Run bus agy-capture so agent-bus can reach this session, then wait."` so the resumed `agy` tab captures its wake token immediately.
+4. After `reopen_tabs` launches tabs, trigger a non-blocking, best-effort `bus recover --apply` (after a short settle delay) when the `bus` CLI and `~/.agent-bus/bus.db` exist.
+
+## 14. Sources
 
 - Claude Code cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging
 - Claude Code agent teams: https://code.claude.com/docs/en/agent-teams

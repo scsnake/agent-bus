@@ -77,9 +77,17 @@ def ack(bus: Bus, who: str, message_id: str) -> dict:
     return {"id": message_id, "state": bus.ack(message_id, caller(bus, who))["state"]}
 
 
-def flush_inbox(bus: Bus, recipients: list[str], deliver=None) -> list[dict]:
-    """Deliver queued messages waiting for these recipients (after token capture or join), skipping in-flight ones."""
-    return [attempt(bus, m, deliver) for m in bus.queued_for(recipients)]
+def flush_inbox(bus: Bus, recipients: list[str], deliver=None, include_expired_since: float | None = None,
+                renew_expired: bool = False) -> list[dict]:
+    """Deliver queued messages waiting for these recipients (after token capture, join, or recovery), skipping in-flight ones."""
+    rows = bus.queued_for(recipients, include_expired_since=include_expired_since)
+    out = []
+    for m in rows:
+        if renew_expired and m["expires_at"] < bus.now():
+            bus.renew_message_expiry(m["id"])
+            m = bus.message(m["id"])
+        out.append(attempt(bus, m, deliver))
+    return out
 
 
 def deliver_hook(bus: Bus, recipients: list[str]) -> list[dict]:
@@ -368,6 +376,12 @@ def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", l
     """
     kind, native = ident["kind"], ident["native_id"]
     me = bus.node_by_native(kind, native)
+    if not name and not me and take_over and ident.get("term_slot"):
+        matches = [n for n in bus.nodes() if n["kind"] == kind and n.get("term_slot") == ident["term_slot"]
+                   and _alive(bus, n) is False
+                   and (not n.get("cwd") or not ident.get("cwd") or n["cwd"] == ident["cwd"])]
+        if len(matches) == 1:
+            name = matches[0]["name"]
     name = check_node_name(name) if name else (me["name"] if me else derive_name(bus, ident))
     if me and me["name"] != name:
         raise BusError(f"this session is already @{me['name']}: rename it with `bus rename {name}`")
@@ -385,6 +399,8 @@ def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", l
     notices = []
     with bus.tx():
         cols = {"role": role, "lead": new_lead, "cwd": ident.get("cwd")}
+        if ident.get("term_slot"):
+            cols["term_slot"] = ident["term_slot"]
         if label is not None:
             cols["label"] = label
         if me:
@@ -392,7 +408,9 @@ def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", l
         elif taken:
             node = bus.set_node(name, kind=kind, native_id=native, **cols)
         else:
-            node = bus.add_node(name, kind, native, role, new_lead, label or "", ident.get("cwd"))
+            node = bus.add_node(name, kind, native, role, new_lead, label or "", ident.get("cwd"),
+                                term_slot=ident.get("term_slot"))
+        bus.set_gone(name, None)
         moved = bus.readdress(list(ident.get("raw") or []) + [f"{kind}:{native}"], _addr(name))
         notices += _convert(bus, old, node, renewed=bool(taken) and taken["kind"] != kind)
     sent = [attempt(bus, m, deliver) for m in notices]
@@ -824,3 +842,326 @@ def adopt(bus: Bus, actor: str, apply: bool = False, names: dict | None = None, 
         adopted.append(_addr(p["name"]))
     r["adopted"] = adopted
     return r
+
+
+# ---------- post-reboot recovery (DESIGN.md 13.4) ----------
+
+AGY_CAPTURE_PROMPT = "Run `bus agy-capture` so agent-bus can reach this session, then wait."
+
+
+def resume_command(node: dict) -> str:
+    """Copy-pasteable command to resume a missing node's session (DESIGN.md 13.4)."""
+    import shlex
+    kind, nid, cwd = node["kind"], node["native_id"], node.get("cwd")
+    if kind == "claude":
+        cmd = shlex.join(["claude", "--resume", nid])
+    elif kind == "codex":
+        cmd = shlex.join(["codex", "resume", nid])
+    elif kind == "agy":
+        cmd = shlex.join(["agy", "--resume", nid, "-i", AGY_CAPTURE_PROMPT])
+    else:
+        cmd = f"{kind} {nid}"
+    return f"cd {shlex.quote(cwd)} && {cmd}" if cwd else cmd
+
+
+def _tmux_pane_map(procs=None, run_tmux=None) -> dict[int, str]:
+    """Map live process PIDs to `tmux:<session>:<window_index>.<pane_index>` via ancestor pane PIDs."""
+    import subprocess
+    from . import oslayer
+    try:
+        if run_tmux is not None:
+            raw = run_tmux()
+        else:
+            r = subprocess.run(
+                ["tmux", "list-panes", "-a", "-F", "#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=2,
+            )
+            raw = r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    pane_slot: dict[int, str] = {}
+    for line in (raw or "").splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].strip():
+            pane_slot[int(parts[0])] = f"tmux:{parts[1].strip()}"
+    if not pane_slot:
+        return {}
+    procs = oslayer.process_list() if procs is None else procs
+    if not procs:
+        return pane_slot
+    ppid_of = {pid: ppid for pid, ppid, _, _ in procs}
+    resolved = dict(pane_slot)
+    for pid in ppid_of:
+        cur, seen = pid, set()
+        while cur and cur > 1 and cur not in seen:
+            if cur in resolved:
+                resolved[pid] = resolved[cur]
+                break
+            seen.add(cur)
+            cur = ppid_of.get(cur, 0)
+    return resolved
+
+
+def _hover_slot_map(hover_dir: Path | None = None) -> dict[tuple[str, str], dict]:
+    """Optional read-only hint from ~/.agent-hover/state/*.json: {(kind, native_id): {'term_slot', 'cwd'}}."""
+    import json
+    state_dir = (hover_dir or (Path.home() / ".agent-hover")) / "state"
+    if not state_dir.is_dir():
+        return {}
+    out: dict[tuple[str, str], dict] = {}
+    for path in sorted(state_dir.glob("*.json")):
+        try:
+            rec = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or rec.get("state") == "ended":
+            continue
+        kind, sid, iterm = rec.get("agent"), rec.get("agent_session"), rec.get("iterm")
+        if kind in ("claude", "codex", "agy") and isinstance(sid, str) and sid and isinstance(iterm, str) and iterm:
+            uid = iterm.split(":", 1)[1] if ":" in iterm else iterm
+            out[(kind, sid)] = {"term_slot": f"iterm:{uid.strip()}", "cwd": rec.get("cwd") or None}
+    return out
+
+
+def discover_live_sessions(bus: Bus, procs=None, files_of=None, hover_dir: Path | None = None) -> list[dict]:
+    """Read-only inventory of live local sessions across Claude, Codex, and agy (DESIGN.md 13.4)."""
+    from . import oslayer
+    procs = oslayer.process_list() if procs is None else procs
+    tmux_slots = _tmux_pane_map(procs=procs)
+    hover_slots = _hover_slot_map(hover_dir=hover_dir)
+    found: dict[tuple[str, str], dict] = {}
+
+    def slot_for(kind: str, native_id: str, pid: int | None) -> str | None:
+        if pid and pid in tmux_slots:
+            return tmux_slots[pid]
+        h = hover_slots.get((kind, native_id))
+        return h["term_slot"] if h else None
+
+    for e in adapters.claude.find_entries(lambda x: bool(x.get("sessionId") and x.get("messagingSocketPath"))):
+        sid, pid = e["sessionId"], e.get("pid")
+        found[("claude", sid)] = {
+            "kind": "claude", "native_id": sid, "cwd": e.get("cwd"), "pid": pid,
+            "term_slot": slot_for("claude", sid, pid), "has_token": True,
+        }
+
+    agy_dir = bus.root / "agy"
+    for f in sorted(agy_dir.glob("*.env")) if agy_dir.is_dir() else []:
+        try:
+            vals = adapters.agy.read_env_file(f)
+        except OSError:
+            continue
+        if not adapters.agy.token_alive(vals):
+            continue
+        try:
+            pid = int(vals.get("PID") or 0) or None
+        except ValueError:
+            pid = None
+        conv = f.stem
+        found[("agy", conv)] = {
+            "kind": "agy", "native_id": conv, "cwd": None, "pid": pid,
+            "term_slot": slot_for("agy", conv, pid), "has_token": True,
+        }
+
+    for conv, pid in adapters.agy.running_conversations(procs=procs, files_of=files_of).items():
+        if ("agy", conv) not in found:
+            h = hover_slots.get(("agy", conv))
+            found[("agy", conv)] = {
+                "kind": "agy", "native_id": conv, "cwd": h["cwd"] if h else None, "pid": pid,
+                "term_slot": slot_for("agy", conv, pid), "has_token": False,
+            }
+
+    for tid, pid in adapters.codex.running_threads(procs=procs, files_of=files_of).items():
+        h = hover_slots.get(("codex", tid))
+        found[("codex", tid)] = {
+            "kind": "codex", "native_id": tid,
+            "cwd": (h["cwd"] if h else None) or adapters.codex.cwd_native(bus, tid),
+            "pid": pid, "term_slot": slot_for("codex", tid, pid), "has_token": True,
+        }
+
+    return list(found.values())
+
+
+def _reboot_info(bus: Bus, boot_id: str | None = None, record: bool = False) -> dict:
+    from .sweep import reboot_grace_active
+    now = bus.now()
+    in_grace = reboot_grace_active(bus, now, boot=boot_id, dry_run=not record)
+    raw_at = bus.meta_get("reboot_at")
+    try:
+        reboot_at = float(raw_at) if raw_at is not None else None
+    except (TypeError, ValueError):
+        reboot_at = None
+    return {"boot_id": bus.meta_get("boot_id"), "reboot_at": reboot_at, "in_grace": in_grace}
+
+
+def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True, rebind: bool = True,
+            live_sessions: list[dict] | None = None, boot_id: str | None = None, deliver=None) -> dict:
+    """Inspect or execute post-reboot recovery for joined nodes (DESIGN.md 13.4).
+
+    Dry run unless apply=True. Only the user (user:*) runs it.
+    """
+    actor = caller(bus, actor)
+    if not actor.startswith("user:"):
+        raise BusError("only the user (from a terminal or restore hook) runs `bus recover`")
+
+    rb = _reboot_info(bus, boot_id=boot_id, record=apply)
+    # During reboot grace, any unbounced queued message held across downtime is eligible for recovery.
+    expired_since = 0.0 if rb["in_grace"] else None
+
+    live = discover_live_sessions(bus) if live_sessions is None else list(live_sessions)
+    by_key = {(s["kind"], s["native_id"]): s for s in live}
+    nodes = bus.nodes()
+    bound_keys = {(n["kind"], n["native_id"]) for n in nodes}
+    unjoined_live = [s for s in live if (s["kind"], s["native_id"]) not in bound_keys and s.get("has_token", True)]
+
+    reconnected, needs_token, rebindable, missing = [], [], [], []
+    unmatched_nodes = []
+
+    for n in nodes:
+        addr = _addr(n)
+        key = (n["kind"], n["native_id"])
+        live_hit = by_key.get(key)
+        # Fallback liveness check (e.g., unit tests that fake liveness or live Claude/agy without live_sessions).
+        if live_hit is None and live_sessions is None:
+            al = _alive(bus, n)
+            if al is True:
+                live_hit = {"kind": n["kind"], "native_id": n["native_id"], "cwd": n.get("cwd"),
+                            "pid": None, "term_slot": n.get("term_slot"), "has_token": True}
+        # Codex seen after reboot counts as live even without open_files detection (e.g. Windows).
+        if live_hit is None and n["kind"] == "codex" and rb["reboot_at"] and (n.get("seen_at") or 0) >= rb["reboot_at"]:
+            live_hit = {"kind": "codex", "native_id": n["native_id"], "cwd": n.get("cwd"),
+                        "pid": None, "term_slot": n.get("term_slot"), "has_token": True}
+
+        active_tasks = [t for t in bus.owned_tasks(addr, ("claimed", "running"))]
+        queued_msgs = bus.queued_for([addr], include_expired_since=expired_since)
+
+        if live_hit is not None:
+            if n["kind"] == "agy" and not live_hit.get("has_token", True):
+                needs_token.append({
+                    "address": addr, "name": n["name"], "native_id": n["native_id"], "pid": live_hit.get("pid"),
+                    "term_slot": live_hit.get("term_slot") or n.get("term_slot"),
+                    "queued": len(queued_msgs), "active_tasks": [t["id"] for t in active_tasks],
+                    "hint": "run `bus agy-capture` inside this agy conversation",
+                })
+                continue
+            reconnected.append({
+                "address": addr, "name": n["name"], "kind": n["kind"], "native_id": n["native_id"],
+                "was_gone": n.get("gone_at") is not None,
+                "term_slot": live_hit.get("term_slot") or n.get("term_slot"),
+                "queued": len(queued_msgs), "active_tasks": [t["id"] for t in active_tasks],
+                "flushed": 0, "leases_extended": [], "woken": False,
+            })
+            continue
+
+        unmatched_nodes.append((n, addr, active_tasks, queued_msgs))
+
+    # Bidirectional 1-to-1 matching by term_slot: require uniqueness in both directions so two gone
+    # nodes sharing one pane/tab never steal a fresh session ambiguously.
+    node_cands: dict[str, list[dict]] = {}
+    cand_nodes: dict[tuple[str, str], list[str]] = {}
+    for n, _addr_n, _active, _queued in unmatched_nodes:
+        slot = n.get("term_slot")
+        if not slot:
+            node_cands[n["name"]] = []
+            continue
+        cands = [
+            s for s in unjoined_live
+            if s["kind"] == n["kind"]
+            and s.get("term_slot") == slot
+            and (not n.get("cwd") or not s.get("cwd") or n["cwd"] == s["cwd"])
+        ]
+        node_cands[n["name"]] = cands
+        for s in cands:
+            cand_nodes.setdefault((s["kind"], s["native_id"]), []).append(n["name"])
+
+    for n, addr, active_tasks, queued_msgs in unmatched_nodes:
+        slot = n.get("term_slot")
+        cands = node_cands.get(n["name"], [])
+        if len(cands) == 1 and len(cand_nodes.get((cands[0]["kind"], cands[0]["native_id"]), [])) == 1:
+            cand = cands[0]
+            rebindable.append({
+                "address": addr, "name": n["name"], "kind": n["kind"],
+                "old_native_id": n["native_id"], "new_native_id": cand["native_id"],
+                "term_slot": slot, "cwd": cand.get("cwd") or n.get("cwd"),
+                "queued": len(queued_msgs), "active_tasks": [t["id"] for t in active_tasks],
+                "rebound": False, "flushed": 0, "leases_extended": [], "woken": False,
+            })
+        else:
+            missing.append({
+                "address": addr, "name": n["name"], "kind": n["kind"], "role": n["role"],
+                "native_id": n["native_id"], "cwd": n.get("cwd"), "term_slot": slot,
+                "liveness_unknown": n["kind"] == "codex",
+                "queued": len(queued_msgs), "active_tasks": [t["id"] for t in active_tasks],
+                "resume_cmd": resume_command(n),
+            })
+
+    if apply:
+        def _recover_ready(entry: dict, name: str, addr: str, active_ids: list[int], is_rebound: bool):
+            bus.set_gone(name, None)
+            if active_ids:
+                entry["leases_extended"] = bus.extend_task_leases(addr)
+            flushed = flush_inbox(bus, [addr], deliver=deliver, include_expired_since=expired_since,
+                                  renew_expired=rb["in_grace"])
+            entry["flushed"] = sum(m["state"] == "delivered" for m in flushed)
+            if wake_active and active_ids:
+                marker = f"{rb['reboot_at'] or 0}:{','.join(map(str, active_ids))}"
+                meta_key = f"recover_wake:{name}"
+                if rb["reboot_at"] is not None:
+                    already = bus.meta_get(meta_key) == marker
+                else:
+                    already = (bus.meta_get(meta_key) == marker) or any(
+                        m.get("sender") == "bus" and m.get("task_id") == active_ids[0]
+                        and "] Recovery: " in (m.get("body") or "")
+                        for m in bus.inbox(addr)
+                    )
+                if not already:
+                    kind_word = "rebound after reboot" if is_rebound else "reconnected after reboot"
+                    msg = (f"Recovery: host rebooted and {addr} {kind_word}. You still own active task(s) "
+                           f"{active_ids}. Continue work or call task_update. Pass me=\"{addr}\" if unknown.")
+                    m = send(bus, "bus", addr, msg, task_id=active_ids[0], deliver=deliver, cut=True)
+                    if m["state"] == "delivered":
+                        bus.meta_set(meta_key, marker)
+                        entry["woken"] = True
+
+        for r in reconnected:
+            _recover_ready(r, r["name"], r["address"], r["active_tasks"], is_rebound=False)
+
+        if rebind:
+            for r in rebindable:
+                cols = {"native_id": r["new_native_id"], "term_slot": r["term_slot"]}
+                if r.get("cwd"):
+                    cols["cwd"] = r["cwd"]
+                notice = None
+                with bus.tx():
+                    cur = bus.node(r["name"])
+                    if cur is None or cur["native_id"] != r["old_native_id"]:
+                        continue  # node changed or was taken over concurrently
+                    if bus.node_by_native(r["kind"], r["new_native_id"]) is not None:
+                        continue  # candidate session joined another node concurrently
+                    node = bus.set_node(r["name"], **cols)
+                    bus.set_gone(r["name"], None)
+                    role_info = "orchestrator" if node["role"] == "orchestrator" else (
+                        f"worker of @{node['lead']}" if node["lead"] else "unassigned worker"
+                    )
+                    notice = queue_message(
+                        bus, "bus", r["address"],
+                        f"Rebound: this session is now {r['address']} ({role_info}, slot {r['term_slot']}). "
+                        f"Pass me=\"{r['address']}\" if unknown.",
+                        cut=True,
+                    )
+                r["rebound"] = True
+                if notice is not None:
+                    attempt(bus, notice, deliver)
+                _recover_ready(r, r["name"], r["address"], r["active_tasks"], is_rebound=True)
+
+        bus.log("recover", reconnected=len(reconnected), needs_token=len(needs_token),
+                rebindable=len(rebindable), missing=len(missing),
+                rebound=sum(1 for r in rebindable if r["rebound"]))
+
+    return {
+        "apply": apply,
+        "reboot": rb,
+        "reconnected": reconnected,
+        "needs_token": needs_token,
+        "rebindable": rebindable,
+        "missing": missing,
+    }

@@ -39,7 +39,36 @@ def _unlink(path: Path):
         pass
 
 
-def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=None) -> list[tuple]:
+def reboot_grace_active(bus: Bus, now: float, boot: str | None = None, dry_run: bool = False) -> bool:
+    """True while the bus is inside its post-reboot grace window (DESIGN.md 13.2).
+
+    Compares the current OS boot ID with meta['boot_id']. First observation initializes meta['boot_id']
+    with no grace; a changed boot ID records reboot_at = now and activates grace for settings.reboot_grace.
+    """
+    cur = oslayer.boot_id() if boot is None else boot
+    if not cur:
+        return False
+    prev = bus.meta_get("boot_id")
+    if prev is None:
+        if not dry_run:
+            bus.meta_set("boot_id", cur)
+        return False
+    if prev != cur:
+        if not dry_run:
+            bus.meta_set("boot_id", cur)
+            bus.meta_set("reboot_at", now)
+            bus.log("reboot_detected", old_boot=prev, new_boot=cur, grace_s=bus.settings.reboot_grace)
+        return True
+    raw_at = bus.meta_get("reboot_at")
+    if raw_at is None:
+        return False
+    try:
+        return (now - float(raw_at)) < bus.settings.reboot_grace
+    except (TypeError, ValueError):
+        return False
+
+
+def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=None, boot_id: str | None = None) -> list[tuple]:
     """Run once. Returns the actions as (kind, id) tuples. Safe to run again: a second run finds nothing.
 
     liveness(address) -> True / False / None (unknown). deliver(recipient, body, sender) for notices.
@@ -56,6 +85,7 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
 
     live = liveness or (lambda a: real_liveness(bus, a))
     now, s, db = bus.now(), bus.settings, bus.db
+    in_grace = reboot_grace_active(bus, now, boot=boot_id, dry_run=dry_run)
     actions: list[tuple] = []
     outbox: list[dict] = []  # queued notice rows, delivered after the changes
 
@@ -77,9 +107,12 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
     actions += [("retry", m["id"]) for m in retry]
 
     # Rule 2, messages: an undelivered message past its end is bounced (the sender is told);
-    # a delivered one that nobody acked is expired.
+    # a delivered one that nobody acked is expired. During post-reboot grace, hold queued messages
+    # so `bus recover --apply` can flush them once sessions restore (DESIGN.md 13.2).
     for m in db.execute("SELECT * FROM messages WHERE state IN ('queued','delivered') AND expires_at < ?",
                         (now,)).fetchall():
+        if in_grace and m["state"] == "queued":
+            continue
         new = "bounced" if m["state"] == "queued" else "expired"
         kind = "bounce" if new == "bounced" else "expire"
         if dry_run:
@@ -96,9 +129,10 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
                                     f" (message {m['id'][:8]})", m["task_id"])
 
     # Rule 2, tasks: lease over and the owner gone; or lease far over when liveness is unknown.
-    # A worker that is known to be alive is never orphaned by time alone.
-    for t in db.execute(f"SELECT * FROM tasks WHERE state IN {ACTIVE_TASK_STATES} AND lease_until < ?",
-                        (now,)).fetchall():
+    # A worker that is known to be alive is never orphaned by time alone. During post-reboot grace,
+    # pause orphaning and silent notices while sessions restore (DESIGN.md 13.2).
+    for t in ([] if in_grace else db.execute(f"SELECT * FROM tasks WHERE state IN {ACTIVE_TASK_STATES} AND lease_until < ?",
+                         (now,)).fetchall()):
         alive = alive_of(t["owner"])
         if not (alive is False or (alive is None and now - t["lease_until"] > s.orphan_hard)):
             # Silent worker (DESIGN.md 7.12): alive or unknown, still claimed/running, lease over. Tell the

@@ -96,3 +96,34 @@ def model_native(bus: Bus, native_id: str) -> str | None:
 def cwd_native(bus: Bus, native_id: str) -> str | None:
     """The thread's working folder (Codex cannot be asked; its state database knows it), or None."""
     return (thread_row(native_id) or {}).get("cwd") or None
+
+
+# ---------- running Codex process detection (DESIGN.md 13.4) ----------
+
+CODEX_ROLLOUT_RE = None
+
+
+def running_threads(procs=None, files_of=None) -> dict[str, int]:
+    """{thread_id: pid} for live codex processes holding a rollout session file open.
+
+    Best-effort: returns {} on Windows or when process listing / open_files is unavailable.
+    """
+    import re
+    global CODEX_ROLLOUT_RE
+    if CODEX_ROLLOUT_RE is None:
+        CODEX_ROLLOUT_RE = re.compile(r"[/\\]\.codex[/\\]sessions[/\\].*rollout-.*-([0-9a-fA-F-]{36})\.jsonl$")
+    procs = oslayer.process_list() if procs is None else procs
+    if not procs:
+        return {}
+    files_of = oslayer.open_files if files_of is None else files_of
+    found: dict[str, int] = {}
+    for pid, _ppid, _age, cmd in procs:
+        parts = cmd.split()
+        names = [os.path.basename(p).lower() for p in parts[:2]]
+        if not any(n in ("codex", "codex.exe") for n in names) or "app-server" in parts[1:3]:
+            continue
+        for path in files_of(pid):
+            m = CODEX_ROLLOUT_RE.search(path)
+            if m:
+                found.setdefault(m.group(1), pid)
+    return found

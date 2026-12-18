@@ -216,6 +216,44 @@ def identity(bus: Bus | None = None) -> str | None:
     return f"agy:{running[0]}" if len(running) == 1 else None
 
 
+# ---------- running agy process detection (DESIGN.md 13.3) ----------
+
+AGY_LOCK_RE = None  # compiled lazily below
+
+
+def running_conversations(procs=None, files_of=None) -> dict[str, int]:
+    """{conversation_id: pid} for live agy processes holding presence/<uuid>.lock open.
+
+    Best-effort: returns {} on Windows or when process listing / open_files is unavailable.
+    """
+    import re
+    global AGY_LOCK_RE
+    if AGY_LOCK_RE is None:
+        AGY_LOCK_RE = re.compile(r"[/\\]presence[/\\]([0-9a-fA-F-]{36})\.lock$")
+    procs = oslayer.process_list() if procs is None else procs
+    if not procs:
+        return {}
+    files_of = oslayer.open_files if files_of is None else files_of
+    found: dict[str, int] = {}
+    for pid, _ppid, _age, cmd in procs:
+        parts = cmd.split()
+        exe = os.path.basename(parts[0]).lower() if parts else ""
+        if exe not in ("agy", "agy.exe"):
+            continue
+        for path in files_of(pid):
+            m = AGY_LOCK_RE.search(path)
+            if m and TARGET_RE["agy"].fullmatch(m.group(1)):
+                found.setdefault(m.group(1), pid)
+    return found
+
+
+def process_running(native_id: str, procs=None, files_of=None) -> int | None:
+    """PID of a live agy process holding presence/<native_id>.lock, or None."""
+    if not TARGET_RE["agy"].fullmatch(native_id or ""):
+        return None
+    return running_conversations(procs=procs, files_of=files_of).get(native_id)
+
+
 # ---------- the model of a session (bus ls; DESIGN.md 11.12) ----------
 
 # The conversation database keeps the model only inside protobuf blobs. executor_metadata lists a fixed set of

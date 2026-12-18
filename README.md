@@ -149,6 +149,7 @@ bus whoami                      # this session's address and node
 | `bus end [NAME]` | An orchestrator ends its group: its workers become unassigned |
 | `bus role NAME orchestrator\|worker` | The user converts another node (from a terminal) |
 | `bus prune [--apply]` | Remove gone nodes with no open tasks (dry run unless `--apply`) |
+| `bus recover [--apply] [--no-wake] [--no-rebind]` | Post-reboot recovery: reconnect live nodes, flush queued messages, extend lapsed task leases, wake active tasks, and rebind gone nodes whose `term_slot` (tmux pane or iTerm2 tab) matches a fresh session (dry run unless `--apply`) |
 | `bus adopt [--apply] [--name ADDRESS=NAME]` | Make nodes of the sessions that did not join, from their open tasks: a session that gave tasks leads, the sessions that work on them join its group (dry run unless `--apply`) |
 | `bus task reassign ID TO [--force]` | Give a task to another session. A started task needs `--force`: it is cancelled and TO gets a copy |
 
@@ -291,6 +292,7 @@ Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are i
 | `lock_ttl` | 120 | Sweep lock end after its last renewal (minimum 80) |
 | `argv_text` | `"pointer"` | Codex and agy sends: `"pointer"` puts only the sender, ids, recipient address and action (`task_claim`, `task_get` or `bus_inbox(ack=true)`) in the command arguments, with no message text. `"full"` puts the whole text there (see [Security](#security)) |
 | `keep_gone_nodes` | 172800 | Remove a node this long after its session ended (Codex: after its last bus call), when no open task names it |
+| `reboot_grace` | 900 | After a host reboot (detected from OS boot ID), pause task orphaning and queued-message bounces for this many seconds so sessions have time to restore |
 | `device_id` | `"local"` | This device's name for cross-device delivery (not used yet). 1 to 32 of `a`–`z`, `0`–`9` and `-`, not `-` first |
 
 Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AGENT_BUS_TIMER=0` (no sweep timer in the MCP server).

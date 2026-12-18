@@ -130,3 +130,56 @@ def command(name: str, which) -> list[str]:
 
 def extra_path() -> list[str]:
     return ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]
+
+
+def boot_id() -> str | None:
+    """Stable identifier for the current OS boot (DESIGN.md 13.2), or None when unreadable.
+
+    macOS: sysctl(CTL_KERN, KERN_BOOTTIME) tv_sec.
+    Linux: /proc/sys/kernel/random/boot_id.
+    """
+    if sys.platform == "darwin":
+        import ctypes
+        import ctypes.util
+        try:
+            libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+            mib = (ctypes.c_int * 2)(1, 21)  # CTL_KERN, KERN_BOOTTIME
+            buf = ctypes.create_string_buffer(16)
+            size = ctypes.c_size_t(len(buf))
+            if libc.sysctl(mib, 2, buf, ctypes.byref(size), None, 0) != 0 or size.value < 8:
+                return None
+            sec = ctypes.c_long.from_buffer_copy(buf.raw[:8]).value
+            return f"darwin:{sec}" if sec > 0 else None
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            return None
+    try:
+        val = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8", errors="replace").strip()
+        return f"linux:{val}" if val else None
+    except OSError:
+        return None
+
+
+def open_files(pid) -> list[str]:
+    """Paths of files a process holds open: /proc/<pid>/fd on Linux, lsof on macOS (DESIGN.md 13.3)."""
+    try:
+        pid = int(pid)
+    except (ValueError, TypeError):
+        return []
+    fd_dir = Path(f"/proc/{pid}/fd")
+    if fd_dir.is_dir():
+        paths = []
+        try:
+            for fd in fd_dir.iterdir():
+                try:
+                    paths.append(os.readlink(fd))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return paths
+    try:
+        r = subprocess.run(["lsof", "-p", str(pid), "-Fn"], capture_output=True, encoding="utf-8",
+                           errors="replace", timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line[1:] for line in r.stdout.splitlines() if line.startswith("n")]

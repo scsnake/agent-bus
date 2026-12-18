@@ -80,6 +80,16 @@ def extra_path() -> list[str]:
     return impl.extra_path()
 
 
+def boot_id() -> str | None:
+    """Stable identifier for the current OS boot (DESIGN.md 13.2), or None when unreadable."""
+    return impl.boot_id()
+
+
+def open_files(pid) -> list[str]:
+    """Paths of files a process holds open (DESIGN.md 13.3); [] when unsupported."""
+    return impl.open_files(pid)
+
+
 def which(name: str) -> str:
     return shutil.which(name) or shutil.which(name, path=os.pathsep.join(extra_path())) or name
 
