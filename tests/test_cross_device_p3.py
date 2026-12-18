@@ -487,3 +487,10 @@ def test_p3_remote_init_overlap_doctor_and_unmounted_folder(tmp_path, monkeypatc
     rel_missing = FolderRelay(folder=tmp_path / "unmounted", device_id="laptop")
     with pytest.raises(RelayOffline):
         rel_missing.pull()
+
+    # Fresh-process import order check: no circular imports between remote, crypto, and relay
+    import subprocess
+    import sys
+    for mod in ("agent_bus.crypto", "agent_bus.remote", "agent_bus.relay.folder", "agent_bus.daemon"):
+        r = subprocess.run([sys.executable, "-c", f"import {mod}"], capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, f"import {mod} failed: {r.stderr}"

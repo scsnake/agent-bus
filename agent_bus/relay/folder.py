@@ -23,7 +23,6 @@ from pathlib import Path
 
 from .. import oslayer
 from ..address import DEVICE_RE, check_device_id, parse_address
-from ..crypto import Cipher
 from ..envelope import SHA256_RE, validate_envelope
 from ..store import MAX_REPORT_CHARS, BusError, tmp_name
 from .base import Relay, RelayOffline
@@ -125,7 +124,7 @@ def find_conflict_copies(folder: Path, my_device: str | None = None) -> list[dic
 class FolderRelay(Relay):
     """Per-device handle to a shared sync folder (`outbox/`, `acks/`, `presence/`, `blobs/`)."""
 
-    def __init__(self, folder: str | Path, device_id: str, cipher: Cipher | None = None,
+    def __init__(self, folder: str | Path, device_id: str, cipher=None,
                  now=time.time, retain_days: int = 7, presence_ttl: float = 1800.0,
                  cleanup_interval: float = 300.0):
         self.root = Path(folder).expanduser()
