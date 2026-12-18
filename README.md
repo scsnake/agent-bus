@@ -173,11 +173,11 @@ Each worker gets a wake message. It calls `task_claim`, does the work, and calls
 | Tool | Use |
 |---|---|
 | `bus_whoami` | Show this session's bus address |
-| `bus_send` | Send a short message (max 4096 characters) to another session |
+| `bus_send` | Send a short message (max 4096 characters) to another session. Pass `wake=false` (CLI: `--no-wake`) to leave a passive FYI in the inbox without waking an idle session |
 | `bus_inbox` | List unacknowledged messages to this session. Pass `ack=true` to read and acknowledge them in one call |
 | `bus_ack` | Mark a message as read |
 | `task_create` | Create a task for another session and wake it. Optional `after`: task ids that must be done first |
-| `task_get` | Read one task, including an inline `report` (up to 8 KB) and `report_path`. The creator's read marks reports about it as read |
+| `task_get` | Read one task, including an inline `report` (up to 4 KB) and `report_path`. Omits `body` when a report exists unless `include_body=true` (CLI: `--full`). The creator's read marks reports about it as read |
 | `task_list` | List tasks (`body` is omitted by default, leaving `body_chars`; pass `include_body=true` for full bodies). `mine=true`: only tasks that you created, were given or own |
 | `task_claim` | Claim a queued task that was given to you, return its `title` and `body`, and acknowledge the wake in one call |
 | `task_update` | Report: `running`, `blocked`, `done` or `failed`, with a note and an optional long report |

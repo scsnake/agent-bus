@@ -25,7 +25,7 @@ WORKER_MOVES = {
     "running": ("running", "blocked", "done", "failed"),
     "blocked": ("running", "blocked", "done", "failed"),
 }
-MESSAGE_STATES = ("queued", "delivered", "acked", "expired", "bounced")
+MESSAGE_STATES = ("queued", "passive", "delivered", "acked", "expired", "bounced")
 
 MAX_MESSAGE_CHARS = 4096  # Rule 4
 MAX_TITLE_CHARS = 200
@@ -36,7 +36,7 @@ BUSY_TIMEOUT = 10  # seconds: the longest one statement waits for another proces
 MIN_RETRY_AFTER = DELIVERY_TIMEOUT + BUSY_TIMEOUT + 10
 MAX_TASK_BODY_CHARS = 16384
 MAX_REPORT_CHARS = 512 * 1024
-INLINE_REPORT_CHARS = 8192  # ops.read_task inlines up to 8 KB of report_path (DESIGN.md 12.3)
+INLINE_REPORT_CHARS = 4096  # ops.read_task inlines up to 4 KB of report_path (DESIGN.md 12.3)
 
 
 @dataclass
@@ -243,9 +243,12 @@ class Bus:
     # ---------- messages ----------
 
     def add_message(self, sender: str, recipient: str, body: str, task_id=None, limit: int = MAX_MESSAGE_CHARS,
-                    ttl_sec: float | None = None) -> dict:
+                    ttl_sec: float | None = None, state: str = "queued") -> dict:
         """limit: deliver.queue_message passes the text limit plus the length of its header.
-        ttl_sec: relative lifetime (overrides settings.message_ttl for inbound cross-device envelopes)."""
+        ttl_sec: relative lifetime (overrides settings.message_ttl for inbound cross-device envelopes).
+        state: 'queued' (wake recipient) or 'passive' (FYI; sit in inbox without waking)."""
+        if state not in ("queued", "passive"):
+            raise BusError(f"bad initial message state {state!r}")
         if len(body) > limit:
             raise BusError(f"message too long ({len(body)} > {limit} chars): put it in a task report")
         now = self.now()
@@ -253,8 +256,8 @@ class Bus:
         ttl = self.settings.message_ttl if ttl_sec is None else float(ttl_sec)
         self.db.execute(
             "INSERT INTO messages (id, sender, recipient, task_id, body, state, attempts, created_at, updated_at,"
-            " expires_at) VALUES (?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)",
-            (mid, sender, recipient, task_id, body, now, now, now + ttl))
+            " expires_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+            (mid, sender, recipient, task_id, body, state, now, now, now + ttl))
         return self.message(mid)
 
     def message(self, mid: str) -> dict:
@@ -291,7 +294,7 @@ class Bus:
             raise BusError(f"message {mid} is for {m['recipient']}, not {who}")
         now = self.now()
         self.db.execute("UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE id=?"
-                        " AND state IN ('queued','delivered')", (now, now, mid))
+                        " AND state IN ('queued','passive','delivered')", (now, now, mid))
         return self.message(mid)
 
     def ack_messages(self, mids: list[str], who: str):
@@ -303,12 +306,13 @@ class Bus:
         marks = ",".join("?" * len(ids))
         self.db.execute(
             f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE recipient=? AND id IN ({marks})"
-            " AND state IN ('queued','delivered')",
+            " AND state IN ('queued','passive','delivered')",
             (now, now, who, *ids),
         )
 
     def ack_task_messages(self, task_id: int, who: str):
-        """Rule 5: a task_claim or task_update counts as reading the task's messages to that worker."""
+        """Rule 5: a task_claim or task_update counts as reading the task's wake notices to that worker.
+        Passive FYIs (state='passive') stay unread until the worker reads its inbox explicitly."""
         now = self.now()
         self.db.execute("UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE task_id=? AND recipient=?"
                         " AND state IN ('queued','delivered')", (now, now, task_id, who))
@@ -317,7 +321,7 @@ class Bus:
         """Rule 5: the creator reading a task counts as reading the reports about it.
 
         Call it inside the same tx() as the read of the tasks (ops.read_task), so a report that arrives
-        after the read is not acked.
+        after the read is not acked. Passive FYIs (state='passive') stay unread until read via inbox.
         """
         ids = [int(i) for i in task_ids]
         if not ids:
@@ -328,7 +332,7 @@ class Bus:
                         f" ({marks}) AND state IN ('queued','delivered')", (now, now, who, *ids))
 
     def inbox(self, who: str) -> list[dict]:
-        rows = self.db.execute("SELECT * FROM messages WHERE recipient=? AND state IN ('queued','delivered')"
+        rows = self.db.execute("SELECT * FROM messages WHERE recipient=? AND state IN ('queued','passive','delivered')"
                                " ORDER BY created_at", (who,)).fetchall()
         return [dict(r) for r in rows]
 
@@ -387,14 +391,14 @@ class Bus:
             now = self.now()
             marks = ",".join("?" * len(recs))
             rows = self.db.execute(
-                f"SELECT * FROM messages WHERE recipient IN ({marks}) AND state='queued' AND expires_at >= ?"
+                f"SELECT * FROM messages WHERE recipient IN ({marks}) AND state IN ('queued','passive') AND expires_at >= ?"
                 " ORDER BY created_at",
                 (*recs, now),
             ).fetchall()
             for r in rows:
                 cur = self.db.execute(
                     "UPDATE messages SET state='delivered', delivered_at=?, updated_at=?, error=NULL"
-                    " WHERE id=? AND state='queued'",
+                    " WHERE id=? AND state IN ('queued','passive')",
                     (now, now, r["id"]),
                 )
                 if cur.rowcount == 1:
@@ -681,7 +685,7 @@ class Bus:
                                            f" ({final})", (new, *old, *FINAL_TASK_STATES)).rowcount
             for col in ("sender", "recipient"):
                 n_msgs += self.db.execute(f"UPDATE messages SET {col} = ? WHERE {col} IN ({marks}) AND state IN"
-                                          " ('queued', 'delivered')", (new, *old)).rowcount
+                                          " ('queued', 'passive', 'delivered')", (new, *old)).rowcount
         return {"tasks": n_tasks, "messages": n_msgs}
 
     def rename_node(self, old: str, new: str) -> dict:
@@ -735,7 +739,7 @@ class Bus:
         return self.task(task_id)
 
     def unread_count(self, who: str) -> int:
-        return self.db.execute("SELECT COUNT(*) FROM messages WHERE recipient = ? AND state IN ('queued', 'delivered')",
+        return self.db.execute("SELECT COUNT(*) FROM messages WHERE recipient = ? AND state IN ('queued', 'passive', 'delivered')",
                                (who,)).fetchone()[0]
 
     def last_delivery_error(self, who: str) -> dict | None:

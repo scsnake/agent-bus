@@ -34,6 +34,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("to")
     s.add_argument("text")
     s.add_argument("--task")
+    s.add_argument("--no-wake", dest="wake", action="store_false", default=True,
+                   help="store as passive FYI in recipient inbox without waking an idle session")
     s = sub.add_parser("inbox", help="unacknowledged messages to --as")
     s.add_argument("--ack", action="store_true", help="mark the returned messages as read")
     s = sub.add_parser("ack", help="acknowledge a message to --as (after you acted on it)")
@@ -103,6 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--after", type=int, nargs="+", default=[], help="task ids that must be done first")
     g = t.add_parser("get")
     g.add_argument("id")
+    g.add_argument("--full", dest="include_body", action="store_true", default=None,
+                   help="include full task body even when a report is present")
     ls = t.add_parser("list")
     ls.add_argument("--state")
     ls.add_argument("--mine", action="store_true", help="only tasks of --as (acks their reports)")
@@ -575,7 +579,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         elif a.cmd == "status":
             out(ops.status(b))
         elif a.cmd == "send":
-            out(ops.send_message(b, who, a.to, a.text, task_id=_task_ref(a.task), deliver=deliver))
+            out(ops.send_message(b, who, a.to, a.text, task_id=_task_ref(a.task), deliver=deliver, wake=a.wake))
         elif a.cmd == "inbox":
             out(ops.inbox(b, who, ack=a.ack))
         elif a.cmd == "ack":
@@ -585,7 +589,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
                 body = a.body_file.read_text(encoding="utf-8") if a.body_file else a.body
                 out(ops.create_task(b, who, a.to, a.title, body, a.after, deliver=deliver))
             elif a.tcmd == "get":
-                out(ops.read_task(b, who, _task_ref(a.id)))
+                out(ops.read_task(b, who, _task_ref(a.id), include_body=a.include_body))
             elif a.tcmd == "list":
                 out(ops.list_tasks(b, who, a.state, a.mine, include_body=a.include_body))
             elif a.tcmd == "claim":

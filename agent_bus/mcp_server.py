@@ -32,23 +32,24 @@ INSTRUCTIONS = (
     "agent-bus local task board:\n"
     "- New task wake: call task_claim(task_id) (returns title+body and acks wake), do work, then "
     "task_update(task_id, state='done'|'blocked'|'failed'|'running', note, report?).\n"
-    "- Report wake: call task_get(task_id) (returns state, note, inline report up to 8 KB, report_path; acks notices).\n"
-    "- Plain message wake: call bus_inbox(ack=true) to read and ack in one call; reply with bus_send(to, text, task_id?).\n"
+    "- Report wake: call task_get(task_id) (returns state, note, inline report up to 4 KB, report_path; omits body when report exists; acks notices).\n"
+    "- Plain message wake: call bus_inbox(ack=true) to read and ack in one call; reply with bus_send(to, text, task_id?, wake?). Pass wake=false for passive FYIs.\n"
     "- Orchestrator: call task_create(to, title, body, after?), then end your turn immediately; reports wake you.\n"
     "- Pass me='@your-node' only when identity is unknown (Codex or multi-conversation agy)."
 )
 
 _TOOL_SPECS = [
     ("bus_whoami", "Show this session's bus address and node.", None, ()),
-    ("bus_send", "Send a short message (max 4 KB) to @name or native address.",
-     {"to": {"type": "string"}, "text": {"type": "string"}, **TASK_ID}, ("to", "text")),
+    ("bus_send", "Send message (<=4 KB) to @name or address (wake=false: passive FYI).",
+     {"to": {"type": "string"}, "text": {"type": "string"}, **TASK_ID, "wake": {"type": "boolean"}}, ("to", "text")),
     ("bus_inbox", "List unread messages; ack=true reads and acks atomically.", {"ack": {"type": "boolean"}}, ()),
     ("bus_ack", "Mark one message read.", {"message_id": {"type": "string"}}, ("message_id",)),
     ("task_create", "Create a task and wake the worker (after: dependency task ids).",
      {"to": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"},
       "after": {"type": "array", "items": {"type": "integer"}}}, ("to", "title")),
-    ("task_get", "Read one task, inline report (<=8 KB) and ack creator reports.", TASK_ID, ("task_id",)),
-    ("task_list", "List tasks (summary by default; include_body=true for bodies; mine=true acks reports).",
+    ("task_get", "Read task + report (<=4 KB), ack reports (include_body overrides).",
+     {**TASK_ID, "include_body": {"type": "boolean"}}, ("task_id",)),
+    ("task_list", "List tasks (summary; include_body for bodies; mine=true acks reports).",
      {"state": {"type": "string"}, "mine": {"type": "boolean"}, "include_body": {"type": "boolean"}}, ()),
     ("task_claim", "Claim a queued task, return its full body, and ack its wake.", TASK_ID, ("task_id",)),
     ("task_update", "Update a claimed task: state=running|blocked|done|failed, note, optional report.",
@@ -56,7 +57,7 @@ _TOOL_SPECS = [
      ("task_id", "state")),
     ("task_cancel", "Cancel a task you created and notify its worker.", {**TASK_ID, "note": {"type": "string"}},
      ("task_id",)),
-    ("bus_list", "List joined nodes as groups and unjoined sessions with open tasks.", None, ()),
+    ("bus_list", "List joined nodes and unjoined sessions with open tasks.", None, ()),
     ("bus_join", "Join as @name (role: worker|orchestrator, lead: @name|none).",
      {"name": {"type": "string"}, "role": {"type": "string", "enum": ["worker", "orchestrator"]},
       "lead": {"type": "string"}, "label": {"type": "string"}, "take_over": {"type": "boolean"}}, ()),
@@ -205,7 +206,8 @@ class Server:
                     "device": b.settings.device_id,
                     "node": {k: node[k] for k in ("name", "role", "lead", "label")} if node else None}
         if name == "bus_send":
-            return ops.send_message(b, me, args["to"], args["text"], task_id=args.get("task_id"), deliver=d)
+            wake = True if args.get("wake") is None else bool(args["wake"])
+            return ops.send_message(b, me, args["to"], args["text"], task_id=args.get("task_id"), deliver=d, wake=wake)
         if name == "bus_inbox":
             return ops.inbox(b, me, ack=bool(args.get("ack")))
         if name == "bus_ack":
@@ -214,7 +216,7 @@ class Server:
             return ops.create_task(b, me, args["to"], args["title"], args.get("body", ""), args.get("after") or (),
                                    deliver=d)
         if name == "task_get":
-            return ops.read_task(b, me, args["task_id"])
+            return ops.read_task(b, me, args["task_id"], include_body=args.get("include_body"))
         if name == "task_list":
             return ops.list_tasks(b, me, args.get("state"), bool(args.get("mine")),
                                   include_body=bool(args.get("include_body")))

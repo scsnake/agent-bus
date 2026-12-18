@@ -74,7 +74,7 @@ def _hub_authority(bus: Bus) -> str | None:
     return None
 
 
-def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=None) -> dict:
+def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=None, wake: bool = True) -> dict:
     who = caller(bus, who)
     if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
         dev, local = parse_address(to, allow_device=True)
@@ -84,10 +84,10 @@ def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=N
             if task_id is not None:
                 t_dev, t_num = parse_task_ref(task_id)
                 gtask = f"{t_dev}/{t_num}" if t_dev is not None else bus.task_global_id(bus.task(t_num))
-            row = sync.send_remote_message(bus, who, to, text, task=gtask)
+            row = sync.send_remote_message(bus, who, to, text, task=gtask, wake=wake)
             return {"id": row["id"], "state": row["state"], "error": row["error"]}
         to = local
-    m = send(bus, who, canonical(bus, check_address(to)), text, task_id=task_id, deliver=deliver)
+    m = send(bus, who, canonical(bus, check_address(to)), text, task_id=task_id, deliver=deliver, wake=wake)
     return {"id": m["id"], "state": m["state"], "error": m["error"]}
 
 
@@ -328,10 +328,12 @@ def cancel_task(bus: Bus, who: str, task_id, note: str = "", deliver=None, admin
     return t
 
 
-def read_task(bus: Bus, who: str, task_id) -> dict:
+def read_task(bus: Bus, who: str, task_id, include_body: bool | None = None) -> dict:
     """task_get: the creator reading a task acks the reports about it (Rule 5).
 
     The read and the ack are one transaction: a report that arrives after the read stays unacked.
+    To keep MCP tool output compact, `body` is omitted by default when a report is present (with
+    `body_chars` kept); pass `include_body=True` to include `body` alongside the report.
     """
     who = caller(bus, who)
     if isinstance(task_id, str) and "/" in task_id:
@@ -342,6 +344,7 @@ def read_task(bus: Bus, who: str, task_id) -> dict:
         if t["creator"] in bus.actor_aliases(who):
             bus.ack_creator_messages([t["id"]], who)
         t["deps"] = bus.deps_state(t)[0]
+    t["body_chars"] = len(t.get("body") or "")
     t["report"] = None
     t["report_truncated"] = False
     if t.get("report_path"):
@@ -352,6 +355,9 @@ def read_task(bus: Bus, who: str, task_id) -> dict:
             t["report_truncated"] = len(data) > INLINE_REPORT_CHARS
         except OSError:
             pass
+    show_body = (t["report"] is None) if include_body is None else bool(include_body)
+    if not show_body:
+        t.pop("body", None)
     return t
 
 

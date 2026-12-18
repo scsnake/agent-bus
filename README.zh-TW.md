@@ -173,11 +173,11 @@ agy：在新的對話中，`bus join` 會請代理先執行 `bus agy-capture`。
 | 工具 | 用途 |
 |---|---|
 | `bus_whoami` | 顯示此工作階段的匯流排位址 |
-| `bus_send` | 傳一則短訊息（最多 4096 字元）給另一個工作階段 |
+| `bus_send` | 傳一則短訊息（最多 4096 字元）給另一個工作階段。傳入 `wake=false`（CLI：`--no-wake`）可留作被動 FYI 放進收件匣，不喚醒閒置中的工作階段 |
 | `bus_inbox` | 列出給此工作階段、尚未確認的訊息。傳入 `ack=true` 可在同一次呼叫中讀取並標為已讀 |
 | `bus_ack` | 把訊息標為已讀 |
 | `task_create` | 為另一個工作階段建立任務並喚醒它。可選 `after`：須先完成的任務 id |
-| `task_get` | 讀取一個任務，內嵌最多 8 KB 的 `report` 與 `report_path`。建立者讀取時，相關回報會標為已讀 |
+| `task_get` | 讀取一個任務，內嵌最多 4 KB 的 `report` 與 `report_path`。已有報告時預設省略 `body`，傳入 `include_body=true`（CLI：`--full`）可一併回傳。建立者讀取時，相關回報會標為已讀 |
 | `task_list` | 列出任務（預設省略 `body`，只回傳 `body_chars`；傳入 `include_body=true` 可取得完整內容）。`mine=true`：只列你建立、被指派或持有的任務 |
 | `task_claim` | 認領指派給你、尚在佇列中的任務，同時回傳 `title` 與 `body` 並確認喚醒訊息 |
 | `task_update` | 回報 `running`、`blocked`、`done` 或 `failed`，附註記與可選的長報告 |

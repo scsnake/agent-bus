@@ -518,5 +518,168 @@ def test_agy160_profile_real_home_resolution(tmp_path, monkeypatch):
     assert oslayer.user_home() == prof
 
 
+# ---------- Dogfooding fixes: 4 KB inline report + smart body omission + passive FYI (wake=False) ----------
+
+def test_v5_read_task_omits_body_when_report_present_and_4kb_inline(bus, outbox, capsys):
+    assert INLINE_REPORT_CHARS == 4096
+    big_body = "P" * 5120
+    t = ops.create_task(bus, "claude:lead", "codex:w1", "audit", big_body, deliver=outbox)["task"]
+    ops.claim_task(bus, "codex:w1", t["id"])
+
+    # Before a report exists: default includes body + body_chars; explicit include_body=False omits it.
+    r0 = ops.read_task(bus, "claude:lead", t["id"])
+    assert r0["body"] == big_body and r0["body_chars"] == 5120 and r0["report"] is None
+    r0_lean = ops.read_task(bus, "claude:lead", t["id"], include_body=False)
+    assert "body" not in r0_lean and r0_lean["body_chars"] == 5120
+
+    # Once a report exists (>4 KB): default omits body (keeping body_chars) and truncates inline report to 4 KB.
+    long_rep = "R" * (INLINE_REPORT_CHARS + 500)
+    ops.update_task(bus, "codex:w1", t["id"], "done", "finished", report=long_rep, deliver=outbox)
+
+    r1 = ops.read_task(bus, "claude:lead", t["id"])
+    assert "body" not in r1 and r1["body_chars"] == 5120
+    assert len(r1["report"]) == 4096 and r1["report_truncated"] is True
+
+    # Explicit include_body=True restores body alongside the report (ops, CLI --full, MCP).
+    r1_full = ops.read_task(bus, "claude:lead", t["id"], include_body=True)
+    assert r1_full["body"] == big_body and r1_full["report"] == long_rep[:4096]
+
+    assert cli.run(["--as", "claude:lead", "task", "get", str(t["id"])], bus=bus, deliver=outbox) == 0
+    cli_default = json.loads(capsys.readouterr().out)
+    assert "body" not in cli_default and cli_default["body_chars"] == 5120
+
+    assert cli.run(["--as", "claude:lead", "task", "get", str(t["id"]), "--full"], bus=bus, deliver=outbox) == 0
+    cli_full = json.loads(capsys.readouterr().out)
+    assert cli_full["body"] == big_body
+
+    srv = Server(bus=bus, agent="claude", deliver=outbox)
+    mcp_default = srv.call("task_get", {"me": "claude:lead", "task_id": t["id"]})
+    assert "body" not in mcp_default and mcp_default["body_chars"] == 5120
+    mcp_full = srv.call("task_get", {"me": "claude:lead", "task_id": t["id"], "include_body": True})
+    assert mcp_full["body"] == big_body
+
+
+def test_v5_send_passive_fyi_no_wake_local(bus, outbox, clock, capsys):
+    from agent_bus import sweep as sw
+
+    # ops, CLI --no-wake, and MCP wake=False all store state='passive' and never call deliver.
+    m1 = ops.send_message(bus, "claude:lead", "codex:w1", "fyi 1", deliver=outbox, wake=False)
+    assert m1["state"] == "passive" and outbox.sent == []
+
+    assert cli.run(["--as", "claude:lead", "send", "codex:w1", "fyi 2", "--no-wake"], bus=bus, deliver=outbox) == 0
+    m2 = json.loads(capsys.readouterr().out)
+    assert m2["state"] == "passive" and outbox.sent == []
+
+    srv = Server(bus=bus, agent="claude", deliver=outbox)
+    m3 = srv.call("bus_send", {"me": "claude:lead", "to": "codex:w1", "text": "fyi 3", "wake": False})
+    assert m3["state"] == "passive" and outbox.sent == []
+
+    # Visible to unread_count and inbox, invisible to queued_for / flush_inbox.
+    assert bus.unread_count("codex:w1") == 3
+    assert bus.queued_for(["codex:w1"]) == []
+    assert ops.flush_inbox(bus, ["codex:w1"], deliver=outbox) == []
+    assert outbox.sent == []
+
+    # Readdress (join / rename) carries open passive messages along.
+    bus.add_node("w1", "codex", "w1", "worker", None, cwd="/work")
+    moved = bus.readdress(["codex:w1"], "@w1")
+    assert moved["messages"] == 3
+    assert bus.unread_count("@w1") == 3
+
+    # Ack via bus.ack and ops.inbox(ack=True) both work on passive messages.
+    assert bus.ack(m1["id"], "@w1")["state"] == "acked"
+    got = ops.inbox(bus, "@w1", ack=True)
+    assert {m["id"] for m in got} == {m2["id"], m3["id"]}
+    assert all(m["state"] == "acked" for m in got)
+    assert bus.unread_count("@w1") == 0
+
+    # Automatic task acks (task_claim / task_update / task_get) MUST NOT swallow passive FYIs.
+    t = ops.create_task(bus, "claude:lead", "codex:w3", "work", "body", deliver=outbox)["task"]
+    outbox.sent.clear()
+    fyi_worker = ops.send_message(bus, "claude:lead", "codex:w3", "worker fyi", task_id=t["id"],
+                                  deliver=outbox, wake=False)
+    fyi_lead = ops.send_message(bus, "codex:w3", "claude:lead", "lead fyi", task_id=t["id"],
+                                deliver=outbox, wake=False)
+    assert outbox.sent == []
+    ops.claim_task(bus, "codex:w3", t["id"])
+    assert bus.message(fyi_worker["id"])["state"] == "passive"
+    ops.update_task(bus, "codex:w3", t["id"], "done", "all set", deliver=outbox)
+    assert bus.message(fyi_worker["id"])["state"] == "passive"
+    ops.read_task(bus, "claude:lead", t["id"])
+    assert bus.message(fyi_lead["id"])["state"] == "passive"
+    assert [m["id"] for m in ops.inbox(bus, "codex:w3", ack=True)] == [fyi_worker["id"]]
+    assert [m["id"] for m in ops.inbox(bus, "claude:lead", ack=True)] == [fyi_lead["id"]]
+    outbox.sent.clear()
+
+    # Sweep: never retries passive messages; when expired, marks 'expired' (NEVER 'bounced', no bounce notice).
+    m4 = ops.send_message(bus, "claude:lead", "codex:w2", "fyi expire", deliver=outbox, wake=False)
+    clock.advance(bus.settings.retry_after + 10)
+    res1 = sw.sweep(bus, liveness=lambda _: True, deliver=outbox)
+    assert res1 == [] and bus.message(m4["id"])["state"] == "passive" and outbox.sent == []
+
+    clock.advance(bus.settings.message_ttl + 10)
+    res2 = sw.sweep(bus, liveness=lambda _: True, deliver=outbox)
+    assert ("expire", m4["id"]) in res2
+    assert bus.message(m4["id"])["state"] == "expired"
+    assert outbox.sent == [] and ops.inbox(bus, "claude:lead") == []
+
+    # agy-pre hook injects passive messages on the next real user turn, once only.
+    cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    m5 = ops.send_message(bus, "claude:lead", f"agy:{cid}", "fyi for next turn", deliver=outbox, wake=False)
+    assert m5["state"] == "passive" and outbox.sent == []
+    assert hooks.agy_hook_target(cid, root=bus.root, now=clock())[1] is True
+
+    buf = io.StringIO()
+    assert hooks.run("agy-pre", io.StringIO(json.dumps({"conversationId": cid, "invocationNum": 1})),
+                     buf, bus=bus) == 0
+    first = json.loads(buf.getvalue())
+    assert "fyi for next turn" in first["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert bus.message(m5["id"])["state"] == "delivered"
+
+    buf2 = io.StringIO()
+    assert hooks.run("agy-pre", io.StringIO(json.dumps({"conversationId": cid, "invocationNum": 1})),
+                     buf2, bus=bus) == 0
+    assert json.loads(buf2.getvalue()) == {}
+
+
+def test_v5_send_passive_fyi_cross_device(tmp_path, clock, outbox):
+    from agent_bus import envelope, sync
+    from agent_bus.relay.fake import FakeHub
+    from agent_bus.store import BusError, Settings
+
+    hub = FakeHub()
+    r_mac, r_gpu = hub.relay("mac"), hub.relay("gpu")
+    mac = Bus(root=tmp_path / "mac",
+              settings=Settings(cross_device=True, device_id="mac"), now=clock)
+    gpu = Bus(root=tmp_path / "gpu",
+              settings=Settings(cross_device=True, device_id="gpu"), now=clock)
+    try:
+        mac.add_node("lead", "claude", "lead", "orchestrator", None, cwd="/work")
+        gpu.add_node("worker", "codex", "worker", "worker", None, cwd="/work")
+        # Envelope validation rejects non-boolean wake.
+        bad = envelope.make_envelope("message", "mac", "gpu", "mac/@lead", "gpu/@w", {"text": "hi"})
+        bad["payload"]["wake"] = "false"
+        with pytest.raises(BusError, match="wake"):
+            envelope.validate_envelope(bad)
+
+        # Passive FYI crosses the relay and lands as state='passive' with 0 deliver calls.
+        ops.send_message(mac, "@lead", "gpu/@worker", "cross-host fyi", wake=False)
+        assert sync.flush_outbox(mac, r_mac)["sent"] == 1
+        res = sync.pull_and_apply(gpu, r_gpu, deliver=outbox)
+        assert res["applied"] == 1 and outbox.sent == []
+        inbox = ops.inbox(gpu, "@worker")
+        assert len(inbox) == 1 and inbox[0]["state"] == "passive" and "cross-host fyi" in inbox[0]["body"]
+
+        # Normal wake=True still wakes the recipient.
+        ops.send_message(mac, "@lead", "gpu/@worker", "wake me", wake=True)
+        assert sync.flush_outbox(mac, r_mac)["sent"] == 1
+        res2 = sync.pull_and_apply(gpu, r_gpu, deliver=outbox)
+        assert res2["applied"] == 1 and len(outbox.sent) == 1
+    finally:
+        mac.close()
+        gpu.close()
+
+
+
 
 

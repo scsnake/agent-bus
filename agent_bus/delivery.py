@@ -201,8 +201,9 @@ def detect_identity(agent: str, bus: Bus | None = None) -> str | None:
     return adapter.identity(bus) if adapter else None
 
 
-def queue_message(bus: Bus, sender: str, recipient: str, text: str, task_id=None, cut: bool = False) -> dict:
-    """Record a message (state 'queued'), with no delivery yet. Can run inside bus.tx().
+def queue_message(bus: Bus, sender: str, recipient: str, text: str, task_id=None, cut: bool = False,
+                  state: str = "queued") -> dict:
+    """Record a message (state 'queued' or 'passive'), with no delivery yet. Can run inside bus.tx().
 
     cut=True: shorten the text to fit the message limit. Used for notices that the bus makes after a
     change (a long note must not make the notice fail after the task already changed).
@@ -216,7 +217,7 @@ def queue_message(bus: Bus, sender: str, recipient: str, text: str, task_id=None
         if not cut:
             raise BusError(f"message too long ({len(text)} > {MAX_MESSAGE_CHARS} chars): put it in a task report")
         text = text[:MAX_MESSAGE_CHARS - len(CUT_MARK)] + CUT_MARK
-    return bus.add_message(sender, recipient, head + text, task_id, limit=MAX_MESSAGE_CHARS + len(head))
+    return bus.add_message(sender, recipient, head + text, task_id, limit=MAX_MESSAGE_CHARS + len(head), state=state)
 
 
 def attempt(bus: Bus, m: dict, deliver=None) -> dict:
@@ -251,8 +252,11 @@ def attempt(bus: Bus, m: dict, deliver=None) -> dict:
     return bus.message(m["id"])
 
 
-def send(bus: Bus, sender: str, recipient: str, text: str, task_id=None, deliver=None, cut: bool = False) -> dict:
-    """Record a message, try to deliver it once, and return the message row."""
+def send(bus: Bus, sender: str, recipient: str, text: str, task_id=None, deliver=None, cut: bool = False,
+         wake: bool = True) -> dict:
+    """Record a message, try to deliver it once (unless wake=False passive FYI), and return the message row."""
+    if not wake:
+        return queue_message(bus, sender, recipient, text, task_id, cut, state="passive")
     return attempt(bus, queue_message(bus, sender, recipient, text, task_id, cut), deliver)
 
 

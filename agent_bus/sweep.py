@@ -122,7 +122,7 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
     # Rule 2, messages: an undelivered message past its end is bounced (the sender is told);
     # a delivered one that nobody acked is expired. During post-reboot grace, hold queued messages
     # so `bus recover --apply` can flush them once sessions restore (DESIGN.md 13.2).
-    for m in db.execute("SELECT * FROM messages WHERE state IN ('queued','delivered') AND expires_at < ?",
+    for m in db.execute("SELECT * FROM messages WHERE state IN ('queued','delivered','passive') AND expires_at < ?",
                         (now,)).fetchall():
         if in_grace and m["state"] == "queued":
             continue

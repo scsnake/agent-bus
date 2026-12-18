@@ -188,7 +188,7 @@ def enqueue_authoritative_sync(bus: Bus, t: dict, blob: dict | None = None, extr
 # ---------- outbound cross-device operations ----------
 
 def send_remote_message(bus: Bus, sender: str, to: str, text: str, task: str | None = None,
-                        ttl_sec: float | None = None) -> dict:
+                        ttl_sec: float | None = None, wake: bool = True) -> dict:
     """Queue a cross-device message envelope in `outbox`."""
     my_dev = _require_enabled(bus)
     to_dev, _ = parse_address(to, allow_device=True)
@@ -196,13 +196,14 @@ def send_remote_message(bus: Bus, sender: str, to: str, text: str, task: str | N
         raise BusError(f"address {to!r} is not on a remote device (this device is {my_dev!r})")
     if len(text) > MAX_MESSAGE_CHARS:
         raise BusError(f"message too long ({len(text)} > {MAX_MESSAGE_CHARS} chars): put it in a task report")
+    payload = {"text": text} if wake else {"text": text, "wake": False}
     env = make_envelope(
         kind="message",
         from_device=my_dev,
         to_device=to_dev,
         sender=_qualify(sender, my_dev),
         recipient=to,
-        payload={"text": text},
+        payload=payload,
         task=task,
         ttl_sec=bus.settings.message_ttl if ttl_sec is None else ttl_sec,
     )
@@ -438,6 +439,7 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                 _, local_to = parse_address(env["to"], allow_device=True)
                 head = f"{header(env['from'], env['task'])} "
                 text = env["payload"]["text"]
+                want_wake = env["payload"].get("wake", True)
                 body = head + text
                 m = None
                 with bus.tx():
@@ -446,7 +448,8 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                         status = _replay_seen(bus, my_dev, env, seen)
                     else:
                         m = bus.add_message(env["from"], local_to, body, task_id=None,
-                                            limit=MAX_MESSAGE_CHARS + len(head), ttl_sec=env["ttl_sec"])
+                                            limit=MAX_MESSAGE_CHARS + len(head), ttl_sec=env["ttl_sec"],
+                                            state="queued" if want_wake else "passive")
                         bus.record_seen_envelope(env["id"], None, None, ttl_sec=env["ttl_sec"])
                         status = "applied"
                 if status == "duplicate":
@@ -454,7 +457,8 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                 elif status == "replayed":
                     replayed += 1
                 else:
-                    local_deliveries.append(m)
+                    if want_wake:
+                        local_deliveries.append(m)
                     applied += 1
                 acked.append(env["id"])
 

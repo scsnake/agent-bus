@@ -230,7 +230,7 @@ def agy_hook_target(conv: str | None, root: Path | None = None, now: float | Non
             recs = [raw] + ([f"@{node_name}"] if node_name else [])
             marks = ",".join("?" * len(recs))
             has_queued = con.execute(
-                f"SELECT 1 FROM messages WHERE recipient IN ({marks}) AND state='queued' AND expires_at >= ? LIMIT 1",
+                f"SELECT 1 FROM messages WHERE recipient IN ({marks}) AND state IN ('queued','passive') AND expires_at >= ? LIMIT 1",
                 (*recs, t_now),
             ).fetchone() is not None
             is_bus = node_name is not None

@@ -136,6 +136,8 @@ def _validate_payload(kind: str, task: str | None, op_id: str | None, payload: d
             raise BusError("message payload requires string 'text'")
         if len(text) > MAX_MESSAGE_CHARS:
             raise BusError(f"message payload text too long ({len(text)} > {MAX_MESSAGE_CHARS})")
+        if "wake" in payload and not isinstance(payload["wake"], bool):
+            raise BusError("message payload 'wake' must be a boolean")
     elif kind == "task_create_req":
         if not op_id:
             raise BusError("task_create_req requires op_id")
