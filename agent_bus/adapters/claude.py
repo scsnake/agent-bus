@@ -189,6 +189,13 @@ def cwd_native(bus: Bus, native_id: str) -> str | None:
     return e.get("cwd") if e else None
 
 
+def title_native(bus: Bus, native_id: str) -> str | None:
+    """The Claude session's current /rename name, or None."""
+    e = entry_by_session(native_id)
+    name = (e.get("name") or "").strip() if e else ""
+    return name or None
+
+
 def model_native(bus: Bus, native_id: str) -> str | None:
     """'<model> <effort>' of the last assistant entry in the session's transcript, or None."""
     f = transcript_of(native_id)

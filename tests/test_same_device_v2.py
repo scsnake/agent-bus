@@ -680,6 +680,88 @@ def test_v5_send_passive_fyi_cross_device(tmp_path, clock, outbox):
         gpu.close()
 
 
+def test_v5_derive_name_uses_agy_and_claude_rename_titles(bus, outbox, tmp_path, monkeypatch):
+    """bus lead / bus join (and agent-hover Make lead / Join) default to a clean session /rename title."""
+    import sqlite3
+    from agent_bus.adapters import agy as ad_agy
+
+    real = tmp_path / "real-home"
+    prof = real / ".local" / "share" / "agy-profiles" / "default"
+    cli_dir = prof / ".gemini" / "antigravity-cli"
+    cli_dir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(real))
+    monkeypatch.setenv("USERPROFILE", str(real))
+    monkeypatch.delenv("AGY_PROFILE_REAL_HOME", raising=False)
+
+    cid1 = "11111111-1111-1111-1111-111111111111"
+    cid2 = "22222222-2222-2222-2222-222222222222"
+    cid3 = "33333333-3333-3333-3333-333333333333"
+    cid4 = "44444444-4444-4444-4444-444444444444"
+    cid5 = "55555555-5555-5555-5555-555555555555"
+    cid6 = "66666666-6666-6666-6666-666666666666"
+    con = sqlite3.connect(cli_dir / "conversation_summaries.db")
+    con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
+    con.executemany("INSERT INTO conversation_summaries VALUES (?, ?)", [
+        (cid1, "test1"),
+        (cid2, "test2"),
+        (cid3, "test2"),                         # duplicate -> test2-2
+        (cid4, "Execute Agy Capture Script"),    # auto-summary with spaces -> folder fallback
+        (cid5, "lead"),                          # reserved word -> folder fallback
+        (cid6, "My_Worker"),                     # mixed case -> my_worker
+    ])
+    con.commit()
+    con.close()
+
+    # model_native also finds profile DBs when called from outside agy-profile (e.g. agent-hover).
+    conv_dir = cli_dir / "conversations"
+    conv_dir.mkdir()
+    cdb = sqlite3.connect(conv_dir / f"{cid1}.db")
+    cdb.execute("CREATE TABLE executor_metadata (idx INTEGER, data BLOB)")
+    cdb.execute("INSERT INTO executor_metadata VALUES (1, ?)", (b"gemini-4-neon-high",))
+    cdb.commit()
+    cdb.close()
+    assert ad_agy.model_native(bus, cid1) == "~gemini-4-neon-high"
+
+    def agy_id(cid, cwd="/work/repo"):
+        return {"kind": "agy", "native_id": cid, "cwd": cwd, "raw": [f"agy:{cid}"], "display": cid}
+
+    r1 = ops.lead(bus, agy_id(cid1), deliver=outbox)
+    assert r1["address"] == "@test1"
+    r2 = ops.join(bus, agy_id(cid2), lead="test1", deliver=outbox)
+    assert r2["address"] == "@test2" and r2["node"]["lead"] == "test1"
+    r3 = ops.join(bus, agy_id(cid3), lead="test1", deliver=outbox)
+    assert r3["address"] == "@test2-2"
+    r4 = ops.join(bus, agy_id(cid4), lead="test1", deliver=outbox)
+    assert r4["address"] == "@repo-agy"
+    r5 = ops.join(bus, agy_id(cid5), lead="test1", deliver=outbox)
+    assert r5["address"] == "@repo-agy-2"
+    r6 = ops.join(bus, agy_id(cid6), lead="test1", deliver=outbox)
+    assert r6["address"] == "@my_worker"
+
+    # Claude /rename name works too; multi-word titles fall back to <folder>-claude.
+    cdir = tmp_path / "claude-cfg"
+    sdir = cdir / "sessions"
+    sdir.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cdir))
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: str(pid) in ("9101", "9102"))
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
+    (sdir / "9101.json").write_text(json.dumps({
+        "pid": 9101, "sessionId": "sid-clean", "name": "api-boss",
+        "cwd": "/work/proj", "messagingSocketPath": "/tmp/s1.sock",
+    }), encoding="utf-8")
+    (sdir / "9102.json").write_text(json.dumps({
+        "pid": 9102, "sessionId": "sid-spaced", "name": "Sprint Planning",
+        "cwd": "/work/proj", "messagingSocketPath": "/tmp/s2.sock",
+    }), encoding="utf-8")
+    c1 = ops.join(bus, {"kind": "claude", "native_id": "sid-clean", "cwd": "/work/proj",
+                        "raw": ["claude:api-boss"], "display": "api-boss"}, lead="test1", deliver=outbox)
+    c2 = ops.join(bus, {"kind": "claude", "native_id": "sid-spaced", "cwd": "/work/proj",
+                        "raw": ["claude:Sprint Planning"], "display": "Sprint Planning"}, lead="test1", deliver=outbox)
+    assert c1["address"] == "@api-boss"
+    assert c2["address"] == "@proj-claude"
+
+
+
 
 
 

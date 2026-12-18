@@ -397,11 +397,37 @@ class NeedLead(BusError):
             if options else "no orchestrator on this bus: start one with `bus lead`, or use --lead none to wait unassigned")
 
 
+def _session_name_base(bus: Bus, ident: dict) -> str | None:
+    """Clean, space-free session /rename (valid NODE_RE, non-reserved, not the raw native_id), or None."""
+    raw = ident.get("title")
+    if not raw and ident.get("kind") and ident.get("native_id"):
+        fn = getattr(adapters.ADAPTERS.get(ident["kind"]), "title_native", None)
+        if fn:
+            try:
+                raw = fn(bus, ident["native_id"])
+            except Exception:
+                raw = None
+    if not isinstance(raw, str):
+        return None
+    cand = raw.strip().lower()
+    if not cand or cand in RESERVED_NODE_NAMES or cand == (ident.get("native_id") or "").strip().lower():
+        return None
+    return cand if NODE_RE.fullmatch(cand) else None
+
+
 def derive_name(bus: Bus, ident: dict) -> str:
-    """<folder>-<kind>, then -2, -3, ... when it is taken."""
-    base = re.sub(r"[^a-z0-9_-]+", "-", Path(ident.get("cwd") or "").name.lower()).strip("-_")
-    base = (f"{base}-{ident['kind']}" if base else ident["kind"])[:28].rstrip("-_")
-    for i in range(1, 1000):
+    """Prefer a clean session /rename (e.g. test1), else <folder>-<kind>; append -2, -3, ... when taken."""
+    titled = _session_name_base(bus, ident)
+    if titled:
+        if bus.node(titled) is None:
+            return titled
+        base = titled[:28].rstrip("-_") or titled[:28]
+        start = 2
+    else:
+        base = re.sub(r"[^a-z0-9_-]+", "-", Path(ident.get("cwd") or "").name.lower()).strip("-_")
+        base = (f"{base}-{ident['kind']}" if base else ident["kind"])[:28].rstrip("-_")
+        start = 1
+    for i in range(start, 1000):
         name = base if i == 1 else f"{base}-{i}"
         if name not in RESERVED_NODE_NAMES and bus.node(name) is None:
             return name

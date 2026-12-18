@@ -263,14 +263,53 @@ def process_running(native_id: str, procs=None, files_of=None) -> int | None:
 AGY_MODEL_RE = rb"gemini-[0-9.]+-[a-z]+-(?:low|medium|high|xhigh)\b"
 
 
+def _agy_cli_dirs() -> list[Path]:
+    """Candidate .gemini/antigravity-cli dirs: active HOME first, real user home, then agy-profiles/*."""
+    rel = Path(".gemini") / "antigravity-cli"
+    dirs = [h / rel for h in dict.fromkeys((Path.home(), oslayer.user_home()))]
+    profiles = oslayer.user_home() / ".local" / "share" / "agy-profiles"
+    if profiles.is_dir():
+        try:
+            for p in sorted(profiles.iterdir()):
+                if p.is_dir():
+                    dirs.append(p / rel)
+        except OSError:
+            pass
+    return list(dict.fromkeys(dirs))
+
+
+def title_native(bus: Bus, native_id: str) -> str | None:
+    """Conversation title from agy's conversation_summaries.db (/rename or auto-summary), read-only."""
+    import sqlite3
+    if not TARGET_RE["agy"].fullmatch(native_id or ""):
+        return None
+    for d in _agy_cli_dirs():
+        db = d / "conversation_summaries.db"
+        if not db.exists():
+            continue
+        try:
+            con = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=0.5)
+            try:
+                row = con.execute("SELECT title FROM conversation_summaries WHERE conversation_id = ?",
+                                  (native_id,)).fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        title = (row[0] if row and isinstance(row[0], str) else "").strip()
+        if title:
+            return title
+    return None
+
+
 def model_native(bus: Bus, native_id: str) -> str | None:
     import re
     import sqlite3
     if not TARGET_RE["agy"].fullmatch(native_id or ""):
         return None
-    # Active profile home first (agy-profile stores conversations per profile), then real user home.
-    rel = Path(".gemini") / "antigravity-cli" / "conversations" / f"{native_id}.db"
-    f = next((h / rel for h in dict.fromkeys((Path.home(), oslayer.user_home())) if (h / rel).exists()), None)
+    # Active profile home first (agy-profile stores conversations per profile), then real user home and profiles.
+    f = next((d / "conversations" / f"{native_id}.db" for d in _agy_cli_dirs()
+              if (d / "conversations" / f"{native_id}.db").exists()), None)
     if f is None:
         return None
     try:
