@@ -93,7 +93,7 @@ def init_hub(hub_dir: Path, host: str = "127.0.0.1", port: int = 8765,
     device_id = check_device_id(device_id)
     if not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
         raise BusError(f"bad hub port {port!r}")
-    root = Path(hub_dir)
+    root = Path(hub_dir).expanduser().resolve()
     cfg = {
         "device_id": device_id,
         "host": host, "port": port, "allow_public": bool(allow_public),
@@ -277,6 +277,10 @@ def make_hub_server(hub_dir: Path, host: str | None = None, port: int | None = N
     else:
         cert = Path(cfg.get("cert") or (root / "hub.crt"))
         key = Path(cfg.get("key") or (root / "hub.key"))
+        if not cert.is_absolute():
+            cert = root / cert
+        if not key.is_absolute():
+            key = root / key
         if not cert.is_file() or not key.is_file():
             raise BusError(f"hub TLS cert/key missing in {root}: run `bus hub init --apply` first")
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

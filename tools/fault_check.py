@@ -332,6 +332,7 @@ F = [
  ("p2 daemon ignores lock", "agent_bus/daemon.py", "    if not bus.lock_acquire(\"daemon\", owner):", "    if False:", "test_p2_daemon_lock_disable_and_service_plans"),
  ("p2 daemon ignores disable", "agent_bus/daemon.py", "                    if not fresh.cross_device:", "                    if False:", "test_p2_daemon_lock_disable_and_service_plans"),
  ("p2 hub relay skips TLS check", "agent_bus/relay/hub.py", "            ctx = ssl.create_default_context(cafile=ca)", "            ctx = ssl._create_unverified_context()", "test_p2_loopback_https_hub_authority_sleeping_creator_and_512kb_blob"),
+ ("p2 hub install allows non-loopback http", "agent_bus/hub/service.py", "        if allow_http and host not in LOOPBACK_HOSTS:", "        if False:", "test_p2_hub_service_install_plans_and_guards"),
  # Cross-device Phase 3 (sync folder relay & age encryption).
  ("p3 crypto allows plaintext", "agent_bus/crypto.py", "        if not isinstance(payload, dict) or payload.get(\"_enc\") != self.scheme:", "        if False:", "test_p3_crypto_age_keygen"),
  ("p3 folder reads partial line", "agent_bus/relay/folder.py", "                last_nl = chunk.rfind(b\"\\n\")\n                if last_nl < 0:\n                    continue", "                last_nl = len(chunk) - 1\n                if False:\n                    continue", "test_p3_folder_partial_lines"),

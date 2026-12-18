@@ -35,6 +35,112 @@ When you enable cross-device mode (`bus remote init`), the wizard asks five ques
 
 ---
 
+## Quickstart: Tailscale + HTTPS Hub (Pathway A, Recommended)
+
+Use this setup when you have one always-on machine (Linux server, Mac mini, or VPS) and one or more laptops on the same Tailscale tailnet.
+
+**Before you start:** Check that your chosen port (for example `8795`) is free on the hub host and allowed between your devices in your Tailscale ACL.
+
+### 1. Initialize and start the hub (on the always-on host)
+
+1. Create the hub database and self-signed TLS certificate bound strictly to the host's Tailscale IP:
+
+   ```sh
+   TS_IP=$(tailscale ip -4)
+   bus hub init --host "$TS_IP" --port 8795 --apply
+   ```
+
+2. Install and start the hub background service (systemd user service on Linux, launchd on macOS):
+
+   ```sh
+   bus hub install --apply
+   ```
+
+   On Linux servers, enable linger once so the hub keeps running after logout:
+
+   ```sh
+   loginctl enable-linger "$USER"
+   ```
+
+3. Register each device (save each printed token once; the hub stores only its SHA-256 hash):
+
+   ```sh
+   bus hub add-device server
+   bus hub add-device laptop
+   ```
+
+4. Connect the hub host's own local bus to the hub and start its sync daemon:
+
+   ```sh
+   bus remote init --pathway hub --device server \
+     --hub-url "https://$TS_IP:8795" \
+     --cafile ~/.agent-bus/hub/hub.crt \
+     --token-file /path/to/server.token \
+     --allow-device laptop --allow-device hub --apply
+   bus daemon install --apply
+   bus doctor
+   ```
+
+### 2. Connect your laptop (or any peer device)
+
+1. Copy only the public TLS certificate (`hub.crt`) from the hub host:
+
+   ```sh
+   scp <hub-host>:~/.agent-bus/hub/hub.crt ~/.agent-bus/hub.crt
+   chmod 600 ~/.agent-bus/hub.crt
+   ```
+
+2. Configure cross-device mode and start the sync daemon:
+
+   ```sh
+   bus remote init --pathway hub --device laptop \
+     --hub-url "https://<hub-tailscale-ip>:8795" \
+     --cafile ~/.agent-bus/hub.crt \
+     --token-file /path/to/laptop.token \
+     --allow-device server --allow-device hub --apply
+   bus daemon install --apply
+   bus doctor
+   ```
+
+3. Reconnect open agent sessions (or open a new session), then check peer presence and send a task:
+
+   ```sh
+   bus ls
+   bus task create server/@worker "Run tests" --body "Run pytest and return a summary."
+   ```
+
+> **Optional `tailscale serve` variant:** If you prefer automatic Let's Encrypt HTTPS (`https://<hub-host>.<tailnet>.ts.net:8795`) without copying `hub.crt`, initialize the hub on loopback (`bus hub init --host 127.0.0.1 --port 8795 --apply`), install with `bus hub install --allow-http --apply`, and publish it to your tailnet only with `tailscale serve --bg --https=8795 http://127.0.0.1:8795`. On multi-user Linux hosts, direct TLS on the Tailscale IP with pinned `hub.crt` is safer.
+
+### 3. Disable or roll back at any time
+
+```sh
+bus remote disable --apply
+bus daemon uninstall --apply
+# On the hub host only:
+bus hub uninstall --apply
+```
+
+---
+
+## Quickstart: Encrypted Sync Folder (Pathway C)
+
+Use this setup when you have no always-on host, and your devices share a synced folder (Syncthing, Dropbox, Google Drive, OneDrive, or iCloud Drive). Never point `--folder` at `~/.agent-bus`.
+
+1. Install [`age`](https://age-encryption.org) on each device (`brew install age` / `apt install age`).
+2. On the first device, initialize with encryption on (generates `~/.agent-bus/relay.age.key` with mode `0600`):
+
+   ```sh
+   bus remote init --pathway folder --device laptop-a \
+     --folder /path/to/shared/agent-bus-sync \
+     --allow-device laptop-b --apply
+   bus daemon install --apply
+   ```
+
+3. Copy `relay.age.key` securely (never inside the synced folder) to your second device, then run `bus remote init --pathway folder --device laptop-b --folder ... --age-key ~/.agent-bus/relay.age.key --allow-device laptop-a --apply` and `bus daemon install --apply`.
+4. Run `bus doctor` to verify folder access, key permissions, and conflict status. Run `bus gc` to list conflict copies (`bus gc --apply` removes only this device's own conflict copies).
+
+---
+
 ## Security and reliability rules
 
 - **Local tokens never leave their device.** Claude `.key` files, `agy` CSRF tokens, and Codex sockets stay on their own host. Only bus envelopes cross the relay.
@@ -50,7 +156,7 @@ When you enable cross-device mode (`bus remote init`), the wizard asks five ques
 
 - **Phase 0 (Done):** Single service layer, `device_id`, `bus doctor`, and local node/reboot recovery.
 - **Phase 1 (Built):** Cross-device address helpers (`parse_address`, `parse_task_ref`), `envelope.py` v1, `relay/base.py` interface, in-memory `FakeRelay`, authority/mirror schema (`global_id`, `authority`, `version`, `outbox`, `seen_envelopes`, `remote_sessions`, `relay_cursors`), `sync.py`, and sweep integration.
-- **Phase 2 (Built):** `bus remote init|status|disable`, `bus daemon run|install|uninstall|status`, **Pathway A** self-hosted HTTPS hub (`bus hub init|add-device|revoke-device|serve`) with hub task authority, `allow_devices`, `bus ls`/`bus_list` remote sessions, and `bus doctor` hub/token/clock-skew checks. Live multi-host test pending.
+- **Phase 2 (Built):** `bus remote init|status|disable`, `bus daemon run|install|uninstall|status`, **Pathway A** self-hosted HTTPS hub (`bus hub init|add-device|revoke-device|serve|install|uninstall|status`) with hub task authority, `allow_devices`, `bus ls`/`bus_list` remote sessions, and `bus doctor` hub/token/clock-skew checks. Live multi-host test pending.
 - **Phase 3 (Built):** **Pathway C** encrypted sync folder relay (`agent_bus/relay/folder.py`, `agent_bus/crypto.py` `age` encryption, `bus remote init --pathway folder`, `bus gc` conflict copies, `bus status` peer metrics, and `bus doctor` folder/`age` checks). Live synced-folder test pending.
 - **Phase 4 (Next):** Windows logon daemon hardening, **Pathway E** Git relay, and **Pathway F** experimental vendor relays.
 

@@ -542,10 +542,46 @@ def test_p2_daemon_lock_disable_and_service_plans(tmp_path):
     finally:
         b.close()
 
-    # Service plans across platforms
+    # Service plans across platforms (daemon)
     p_mac = daemon.plan("install", home=tmp_path, platform="darwin", uid=501)
     assert p_mac["platform"] == "launchd" and any("KeepAlive" in v for v in p_mac["write"].values())
     p_lin = daemon.plan("install", home=tmp_path, platform="linux", uid=1000)
     assert p_lin["platform"] == "systemd" and any("Restart=always" in v for v in p_lin["write"].values())
     p_win = daemon.plan("install", home=tmp_path, platform="win32", uid=0)
     assert p_win["platform"] == "manual" and any("ONLOGON" in n for n in p_win["notes"])
+
+
+def test_p2_hub_service_install_plans_and_guards(tmp_path, monkeypatch, capsys):
+    hdir = tmp_path / "hub with space"
+    # Refuses install before `bus hub init --apply`
+    with pytest.raises(BusError, match="not initialized"):
+        hub.plan_service("install", hdir, home=tmp_path, platform="linux", uid=1000)
+
+    # Relative hub_dir in init_hub still stores absolute TLS cert/key paths in hub.json
+    monkeypatch.chdir(tmp_path)
+    init_res = hub.init_hub(Path("hub with space"), host="100.64.10.2", port=8795, apply=True)
+    assert Path(init_res["config"]["cert"]).is_absolute() and Path(init_res["config"]["key"]).is_absolute()
+
+    # Refuses --allow-http when hub.json host is non-loopback
+    with pytest.raises(BusError, match="loopback"):
+        hub.plan_service("install", hdir, allow_http=True, home=tmp_path, platform="linux", uid=1000)
+
+    # Valid plans across macOS, Linux (restarts active unit), and Windows (quotes spaces)
+    p_mac = hub.plan_service("install", hdir, home=tmp_path, platform="darwin", uid=501)
+    assert p_mac["platform"] == "launchd" and any("io.github.agent-bus.hub" in v and "KeepAlive" in v for v in p_mac["write"].values())
+    p_lin = hub.plan_service("install", hdir, home=tmp_path, platform="linux", uid=1000)
+    assert p_lin["platform"] == "systemd" and any("agent-bus-hub.service" in k for k in p_lin["write"])
+    assert any("Restart=always" in v and "hub serve" in v for v in p_lin["write"].values())
+    assert ["systemctl", "--user", "restart", "agent-bus-hub.service"] in p_lin["commands"]
+    p_win = hub.plan_service("install", hdir, home=tmp_path, platform="win32", uid=0)
+    assert p_win["platform"] == "manual" and any("agent-bus-hub" in n and "ONLOGON" in n and '\\"' in n for n in p_win["notes"])
+
+    # CLI dry run does not modify OS service files
+    capsys.readouterr()
+    assert cli.run(["hub", "install", "--dir", str(hdir)]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert "dry_run" in dry and dry["action"] == "install"
+
+    # CLI returns non-zero when required service command fails
+    monkeypatch.setattr(hub, "apply_service", lambda p, runner=None: [{"ran": ["systemctl", "--user", "restart", "agent-bus-hub.service"], "code": 1, "output": "failed"}])
+    assert cli.run(["hub", "install", "--dir", str(hdir), "--apply"]) == 1

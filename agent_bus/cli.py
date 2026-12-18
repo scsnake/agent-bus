@@ -185,6 +185,13 @@ def build_parser() -> argparse.ArgumentParser:
     hs.add_argument("--port", type=int)
     hs.add_argument("--allow-public", action="store_true")
     hs.add_argument("--allow-http", action="store_true")
+    for act in ("install", "uninstall", "status"):
+        hsvc = hb.add_parser(act, help=f"{act} OS service for the HTTPS hub (dry run unless --apply)")
+        hsvc.add_argument("--dir", type=Path, dest="hub_dir")
+        if act == "install":
+            hsvc.add_argument("--allow-http", action="store_true",
+                              help="pass --allow-http to `bus hub serve` (loopback only, e.g. behind tailscale serve)")
+        hsvc.add_argument("--apply", action="store_true")
 
     dm = sub.add_parser("daemon", help="cross-device sync daemon: run, install, uninstall, status").add_subparsers(
         dest="dcmd", required=True)
@@ -411,14 +418,46 @@ def _run_hub(a, root: Path) -> int:
         finally:
             store.close()
         return 0
+    if a.hcmd in ("install", "uninstall", "status"):
+        p = hub.plan_service(a.hcmd, hdir, allow_http=bool(getattr(a, "allow_http", False)))
+        failed = False
+        if a.apply or a.hcmd == "status":
+            res = hub.apply_service({**p, "write": {}, "delete": []} if a.hcmd == "status" else p)
+            p["results"] = res
+            for item in res:
+                ran = item.get("ran") or []
+                if "code" in item and item["code"] != 0:
+                    # launchctl bootout of an unloaded job before install/uninstall is expected
+                    if a.hcmd in ("install", "uninstall") and ran[:2] == ["launchctl", "bootout"]:
+                        continue
+                    failed = True
+        else:
+            p["dry_run"] = "nothing changed: add --apply to do this"
+        out(p)
+        return 1 if failed else 0
     # serve
+    import signal
+    import threading
     srv = hub.make_hub_server(hdir, host=a.host, port=a.port, allow_public=a.allow_public, allow_http=a.allow_http)
+    prev_term = None
+    if threading.current_thread() is threading.main_thread():
+        def _on_term(signum, frame):
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+        try:
+            prev_term = signal.signal(signal.SIGTERM, _on_term)
+        except (ValueError, OSError):
+            pass
     try:
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
             pass
     finally:
+        if prev_term is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_term)
+            except (ValueError, OSError):
+                pass
         srv.server_close()
     return 0
 
