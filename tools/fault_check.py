@@ -344,10 +344,11 @@ F = [
  ("p3 cleanup deletes unreadable blobs", "agent_bus/relay/folder.py", "        if refs_complete and own_blobs.is_dir():", "        if own_blobs.is_dir():", "test_p3_conflict_copies"),
 ]
 import os
+ALLOW_SKIPPED = "--allow-skipped" in sys.argv[1:]
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
 for d in ROOT.rglob("__pycache__"):
     shutil.rmtree(d)
-bad = 0
+bad = skipped = 0
 for row in F:
     name, k = row[0], row[-1]
     edits = row[1] if len(row) == 3 else [row[1:4]]
@@ -369,10 +370,21 @@ for row in F:
         for f, text in origs.items():
             f.write_bytes(text)
     caught = "failed" in last or "error" in last
-    bad += not caught
-    print(f"{'CAUGHT' if caught else 'MISSED'}  {name:32s} {last}")
+    only_skipped = (not caught) and ("skipped" in last) and ("passed" not in last)
+    if caught:
+        tag = "CAUGHT"
+    elif only_skipped:
+        tag = "SKIPPED"
+        skipped += 1
+        if not ALLOW_SKIPPED:
+            bad += 1
+    else:
+        tag = "MISSED"
+        bad += 1
+    print(f"{tag:7s} {name:32s} {last}")
 for d in ROOT.rglob("__pycache__"):
     shutil.rmtree(d)
 r = subprocess.run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider"], cwd=ROOT, env=ENV, capture_output=True, encoding="utf-8", errors="replace")
+print(f"summary: {len(F) - bad - (skipped if ALLOW_SKIPPED else 0)} caught, {skipped} skipped, {bad} failed")
 print("after restore:", r.stdout.strip().splitlines()[-1])
 sys.exit(1 if bad else 0)

@@ -144,7 +144,7 @@ class FolderRelay(Relay):
         line = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
             try:
                 start_size = os.lseek(fd, 0, os.SEEK_END)
                 if start_size > 0:

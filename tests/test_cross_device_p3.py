@@ -463,7 +463,7 @@ def test_p3_remote_init_overlap_doctor_and_unmounted_folder(tmp_path, monkeypatc
     remote.apply_init(plan)
     Bus(root=bus_root).close()
 
-    monkeypatch.setattr(oslayer, "which", lambda name: f"/usr/bin/{name}" if name == "age" else name)
+    monkeypatch.setattr(oslayer, "which", lambda name: str(tmp_path / name) if name == "age" else name)
     from agent_bus import servers as mod_servers
     monkeypatch.setattr(mod_servers, "mcp_servers", lambda now=None: [])
     fake_runner = lambda cmd, timeout=15: (1, "")
