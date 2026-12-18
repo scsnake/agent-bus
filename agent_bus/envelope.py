@@ -1,0 +1,170 @@
+"""Cross-device envelope version 1 and blob verification (DESIGN.md 9.7, 9.8 Phase 1).
+
+Every cross-device operation travels as one JSON envelope with:
+- `id`: unique UUID for at-least-once deduplication
+- `op_id`: optional UUID for idempotent retries of mutating task requests
+- `ttl_sec`: relative lifetime in seconds (immune to clock skew between devices)
+- `blob`: optional sha256 + byte length metadata for report files (up to MAX_REPORT_CHARS)
+"""
+import hashlib
+import math
+import re
+import uuid
+
+from .address import check_device_id, parse_task_ref
+from .store import MAX_MESSAGE_CHARS, MAX_REPORT_CHARS, BusError
+
+ENVELOPE_VERSION = 1
+ENVELOPE_KINDS = (
+    "message",
+    "task_create_req",
+    "task_claim_req",
+    "task_update_req",
+    "task_cancel_req",
+    "task_sync",
+    "ack",
+)
+UPDATE_STATES = ("running", "blocked", "done", "failed")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def blob_meta(data: bytes) -> dict:
+    """Build verified blob metadata for report bytes (enforces MAX_REPORT_CHARS limit)."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise BusError("blob data must be bytes")
+    if len(data) > MAX_REPORT_CHARS:
+        raise BusError(f"report blob too large ({len(data)} > {MAX_REPORT_CHARS} bytes)")
+    return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+
+def verify_blob(data: bytes, meta: dict) -> None:
+    """Verify fetched blob bytes match envelope metadata and size bounds."""
+    if not isinstance(meta, dict):
+        raise BusError("bad blob metadata")
+    sha = meta.get("sha256")
+    size = meta.get("bytes")
+    if not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
+        raise BusError(f"bad blob sha256 {sha!r}")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0 or size > MAX_REPORT_CHARS:
+        raise BusError(f"bad blob size {size!r}")
+    if not isinstance(data, (bytes, bytearray)) or len(data) != size:
+        raise BusError(f"blob size mismatch: got {len(data) if isinstance(data, (bytes, bytearray)) else 'non-bytes'}, want {size}")
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != sha:
+        raise BusError(f"blob sha256 mismatch: got {actual[:12]}, want {sha[:12]}")
+
+
+def make_envelope(kind: str, from_device: str, to_device: str, sender: str, recipient: str,
+                  payload: dict | None = None, task: str | None = None, ttl_sec: float = 3600.0,
+                  op_id: str | None = None, blob: dict | None = None, env_id: str | None = None) -> dict:
+    """Create and validate a version 1 cross-device envelope."""
+    env = {
+        "v": ENVELOPE_VERSION,
+        "id": env_id or str(uuid.uuid4()),
+        "op_id": op_id,
+        "from_device": from_device,
+        "to_device": to_device,
+        "from": sender,
+        "to": recipient,
+        "task": task,
+        "ttl_sec": float(ttl_sec),
+        "kind": kind,
+        "payload": dict(payload or {}),
+        "blob": dict(blob) if blob is not None else None,
+    }
+    return validate_envelope(env)
+
+
+def validate_envelope(env: dict) -> dict:
+    """Validate an envelope dict; raise BusError on any schema or safety violation."""
+    if not isinstance(env, dict):
+        raise BusError("envelope must be a JSON object")
+    if env.get("v") != ENVELOPE_VERSION:
+        raise BusError(f"unsupported envelope version {env.get('v')!r}")
+    eid = env.get("id")
+    if not isinstance(eid, str) or not eid.strip() or len(eid) > 128:
+        raise BusError(f"bad envelope id {eid!r}")
+    op_id = env.get("op_id")
+    if op_id is not None and (not isinstance(op_id, str) or not op_id.strip() or len(op_id) > 128):
+        raise BusError(f"bad envelope op_id {op_id!r}")
+    check_device_id(env.get("from_device"))
+    check_device_id(env.get("to_device"))
+    for k in ("from", "to"):
+        v = env.get(k)
+        if not isinstance(v, str) or not v.strip() or len(v) > 256:
+            raise BusError(f"bad envelope {k} {v!r}")
+    kind = env.get("kind")
+    if kind not in ENVELOPE_KINDS:
+        raise BusError(f"bad envelope kind {kind!r}")
+    ttl = env.get("ttl_sec")
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl <= 0:
+        raise BusError(f"bad envelope ttl_sec {ttl!r}")
+    task = env.get("task")
+    if task is not None:
+        if not isinstance(task, str):
+            raise BusError(f"bad envelope task {task!r}")
+        dev, _ = parse_task_ref(task)
+        if dev is None:
+            raise BusError(f"envelope task must be a global id '<authority>/<n>', not {task!r}")
+    payload = env.get("payload")
+    if not isinstance(payload, dict):
+        raise BusError("envelope payload must be a JSON object")
+    _validate_payload(kind, task, op_id, payload)
+    blob = env.get("blob")
+    if blob is not None:
+        if not isinstance(blob, dict):
+            raise BusError("envelope blob must be a JSON object or null")
+        sha, size = blob.get("sha256"), blob.get("bytes")
+        if not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
+            raise BusError(f"bad envelope blob sha256 {sha!r}")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0 or size > MAX_REPORT_CHARS:
+            raise BusError(f"bad envelope blob size {size!r}")
+    return env
+
+
+def _req_str(payload: dict, key: str, kind: str) -> str:
+    val = payload.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise BusError(f"{kind} payload requires non-empty string {key!r}")
+    return val
+
+
+def _validate_payload(kind: str, task: str | None, op_id: str | None, payload: dict) -> None:
+    if kind == "message":
+        text = payload.get("text")
+        if not isinstance(text, str):
+            raise BusError("message payload requires string 'text'")
+        if len(text) > MAX_MESSAGE_CHARS:
+            raise BusError(f"message payload text too long ({len(text)} > {MAX_MESSAGE_CHARS})")
+    elif kind == "task_create_req":
+        if not op_id:
+            raise BusError("task_create_req requires op_id")
+        _req_str(payload, "creator", kind)
+        _req_str(payload, "title", kind)
+    elif kind == "task_claim_req":
+        if not task or not op_id:
+            raise BusError("task_claim_req requires task and op_id")
+        _req_str(payload, "worker", kind)
+    elif kind == "task_update_req":
+        if not task or not op_id:
+            raise BusError("task_update_req requires task and op_id")
+        _req_str(payload, "worker", kind)
+        if payload.get("state") not in UPDATE_STATES:
+            raise BusError(f"task_update_req bad state {payload.get('state')!r}")
+    elif kind == "task_cancel_req":
+        if not task or not op_id:
+            raise BusError("task_cancel_req requires task and op_id")
+        _req_str(payload, "actor", kind)
+    elif kind == "task_sync":
+        if not task:
+            raise BusError("task_sync requires task")
+        gid = _req_str(payload, "global_id", kind)
+        if gid != task:
+            raise BusError(f"task_sync payload global_id {gid!r} != envelope task {task!r}")
+        check_device_id(payload.get("authority"))
+        ver = payload.get("version")
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+            raise BusError(f"task_sync bad version {ver!r}")
+        _req_str(payload, "title", kind)
+        _req_str(payload, "creator", kind)
+        _req_str(payload, "state", kind)

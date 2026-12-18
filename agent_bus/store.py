@@ -29,6 +29,7 @@ MESSAGE_STATES = ("queued", "delivered", "acked", "expired", "bounced")
 
 MAX_MESSAGE_CHARS = 4096  # Rule 4
 MAX_TITLE_CHARS = 200
+MAX_TEAM_NAME_CHARS = 64
 DELIVERY_TIMEOUT = 60  # seconds: the longest one delivery can take (codex queue, agy agentapi)
 BUSY_TIMEOUT = 10  # seconds: the longest one statement waits for another process's write lock
 # A retry or a new sweep must not start while one delivery can still run, waits for the lock included.
@@ -63,6 +64,10 @@ class Settings:
     # This device's name in cross-device addresses (<device>/<kind>:<target>, DESIGN.md 9.1). Not used for
     # delivery yet (9.8 phase 0); "local" until the device joins a relay.
     device_id: str = "local"
+    cross_device: bool = False  # default off (DESIGN.md 9.6): single-device until enabled
+    keep_seen_envelopes: float = 7 * 86400
+    presence_ttl: float = 5 * 60
+    outbox_retry_after: float = 120
 
     @classmethod
     def load(cls, root: Path) -> "Settings":
@@ -79,7 +84,10 @@ class Settings:
                 want = types[k]
                 # bool is an int in Python, and int(2.5) is 2: refuse both, do not round. A text setting
                 # takes only text: str(5) would make a number into a device name.
-                if isinstance(v, bool) or (want is int and isinstance(v, float) and not v.is_integer()) \
+                if want is bool:
+                    if not isinstance(v, bool):
+                        raise ValueError(f"{f}: setting {k!r} must be a bool, not {v!r}")
+                elif isinstance(v, bool) or (want is int and isinstance(v, float) and not v.is_integer()) \
                         or (want is str and not isinstance(v, str)):
                     raise ValueError(f"{f}: setting {k!r} must be a {want.__name__}, not {v!r}")
                 try:
@@ -94,6 +102,10 @@ class Settings:
         end at once or never, and the sweep run never or all the time. A retry or a new sweep must never
         start while one delivery can still be running."""
         for f in fields(self):
+            if f.type is bool:
+                if not isinstance(getattr(self, f.name), bool):
+                    raise ValueError(f"setting {f.name} must be a bool, not {getattr(self, f.name)!r}")
+                continue
             if f.type not in (int, float):
                 continue
             k, v = f.name, getattr(self, f.name)
@@ -148,10 +160,13 @@ class Bus:
         self._after_tx = {"commit": [], "rollback": []}
         self.db.executescript(SCHEMA)
         self.migrate()
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_global_id ON tasks(global_id) WHERE global_id IS NOT NULL")
 
     MIGRATIONS = (("tasks", "after", "TEXT NOT NULL DEFAULT '[]'"), ("tasks", "woken_at", "REAL"),
                   ("tasks", "stuck_at", "REAL"), ("tasks", "silent_at", "REAL"),
-                  ("nodes", "term_slot", "TEXT"), ("nodes", "gone_at", "REAL"))
+                  ("tasks", "global_id", "TEXT"), ("tasks", "authority", "TEXT NOT NULL DEFAULT 'local'"),
+                  ("tasks", "version", "INTEGER NOT NULL DEFAULT 1"),
+                  ("nodes", "term_slot", "TEXT"), ("nodes", "team_name", "TEXT"), ("nodes", "gone_at", "REAL"))
 
     def migrate(self):
         """Add columns that databases made by older versions lack.
@@ -227,16 +242,19 @@ class Bus:
 
     # ---------- messages ----------
 
-    def add_message(self, sender: str, recipient: str, body: str, task_id=None, limit: int = MAX_MESSAGE_CHARS) -> dict:
-        """limit: deliver.queue_message passes the text limit plus the length of its header."""
+    def add_message(self, sender: str, recipient: str, body: str, task_id=None, limit: int = MAX_MESSAGE_CHARS,
+                    ttl_sec: float | None = None) -> dict:
+        """limit: deliver.queue_message passes the text limit plus the length of its header.
+        ttl_sec: relative lifetime (overrides settings.message_ttl for inbound cross-device envelopes)."""
         if len(body) > limit:
             raise BusError(f"message too long ({len(body)} > {limit} chars): put it in a task report")
         now = self.now()
         mid = str(uuid.uuid4())
+        ttl = self.settings.message_ttl if ttl_sec is None else float(ttl_sec)
         self.db.execute(
             "INSERT INTO messages (id, sender, recipient, task_id, body, state, attempts, created_at, updated_at,"
             " expires_at) VALUES (?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)",
-            (mid, sender, recipient, task_id, body, now, now, now + self.settings.message_ttl))
+            (mid, sender, recipient, task_id, body, now, now, now + ttl))
         return self.message(mid)
 
     def message(self, mid: str) -> dict:
@@ -479,7 +497,8 @@ class Bus:
             raise BusError(f"task {task_id} waits for task(s) {', '.join(map(str, ids))} ({state})")
         now = self.now()
         cur = self.db.execute(
-            "UPDATE tasks SET state='claimed', owner=?, lease_until=?, updated_at=? WHERE id=? AND state='queued'"
+            "UPDATE tasks SET state='claimed', owner=?, lease_until=?, updated_at=?, version=version+1"
+            " WHERE id=? AND state='queued'"
             " AND (assignee IS NULL OR assignee = ?)", (who, now + self.settings.lease, now, int(task_id), who))
         if cur.rowcount != 1:
             t = self.task(task_id)
@@ -526,7 +545,7 @@ class Bus:
         # Conditional on the state and owner that were checked above: a cancel or a sweep that ran in
         # between wins, and this update is refused (no move back out of a final state).
         cur = self.db.execute(
-            "UPDATE tasks SET state=?, note=?, report_path=?, lease_until=?, updated_at=?, ended_at=?"
+            "UPDATE tasks SET state=?, note=?, report_path=?, lease_until=?, updated_at=?, ended_at=?, version=version+1"
             " WHERE id=? AND state=? AND owner=?", (state, note, report_path, None if ended else now + self.settings.lease,
                                                    now, ended, int(task_id), t["state"], who))
         if cur.rowcount != 1:
@@ -560,7 +579,8 @@ class Bus:
         if len(note) > MAX_MESSAGE_CHARS:
             raise BusError(f"note too long ({len(note)} > {MAX_MESSAGE_CHARS} chars)")
         now = self.now()
-        cur = self.db.execute("UPDATE tasks SET state='cancelled', note=?, ended_at=?, updated_at=?, lease_until=NULL"
+        cur = self.db.execute("UPDATE tasks SET state='cancelled', note=?, ended_at=?, updated_at=?, lease_until=NULL,"
+                              " version=version+1"
                               " WHERE id=? AND state=?", (note, now, now, int(task_id), t["state"]))
         if cur.rowcount != 1:
             raise BusError(f"task {task_id} changed meanwhile (now {self.task(task_id)['state']}): read it again")
@@ -611,8 +631,8 @@ class Bus:
         return self.node(name)
 
     def set_node(self, name: str, **cols) -> dict:
-        """Change some columns of a node (role, lead, label, cwd, kind, native_id, term_slot)."""
-        allowed = {"role", "lead", "label", "cwd", "kind", "native_id", "term_slot"}
+        """Change some columns of a node (role, lead, label, cwd, kind, native_id, term_slot, team_name)."""
+        allowed = {"role", "lead", "label", "cwd", "kind", "native_id", "term_slot", "team_name"}
         if not cols or set(cols) - allowed:
             raise BusError(f"cannot set node columns {sorted(set(cols) - allowed)}")
         if cols.get("role", "worker") not in self.NODE_ROLES:
@@ -753,6 +773,179 @@ class Bus:
     def lock_release(self, name: str, owner: str):
         self.db.execute("DELETE FROM locks WHERE name=? AND owner=?", (name, owner))
 
+    # ---------- cross-device Phase 1: mirrors, outbox, seen envelopes, presence, cursors (DESIGN.md 9.8) ----------
+
+    def task_global_id(self, t: dict) -> str:
+        """Canonical `<authority>/<n>` id for a task row."""
+        return t.get("global_id") or f"{self.settings.device_id}/{t['id']}"
+
+    def set_task_global_id(self, task_id: int, global_id: str, authority: str) -> dict:
+        self.db.execute("UPDATE tasks SET global_id=?, authority=? WHERE id=?", (global_id, authority, int(task_id)))
+        return self.task(task_id)
+
+    def task_by_global_id(self, global_id: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM tasks WHERE global_id = ?", (global_id,)).fetchone()
+        if row is None:
+            return None
+        t = dict(row)
+        t["after"] = json.loads(t.get("after") or "[]")
+        return t
+
+    def upsert_mirror_task(self, snap: dict, report_data: bytes | None = None) -> tuple[dict, bool]:
+        """Insert or update a mirror task row only when `snap['version']` is strictly newer (DESIGN.md 9.8).
+
+        Returns `(task_row, applied)` where `applied` is False for stale or equal-version snapshots.
+        """
+        gid = snap["global_id"]
+        ver = int(snap["version"])
+        with self.tx():
+            cur = self.task_by_global_id(gid)
+            if cur is not None:
+                if cur.get("authority") in ("local", self.settings.device_id):
+                    raise BusError(f"cannot overwrite authoritative task {gid} with remote mirror snapshot")
+                if int(cur.get("version") or 1) >= ver:
+                    return cur, False
+            now = self.now()
+            after_json = json.dumps(snap.get("after") or [])
+            if cur is None:
+                c = self.db.execute(
+                    "INSERT INTO tasks (title, body, creator, assignee, owner, state, note, report_path,"
+                    " created_at, updated_at, lease_until, ended_at, after, global_id, authority, version)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?)",
+                    (snap["title"], snap.get("body", ""), snap["creator"], snap.get("assignee"),
+                     snap.get("owner"), snap["state"], snap.get("note", ""),
+                     now, now, now if snap["state"] in FINAL_TASK_STATES else None,
+                     after_json, gid, snap["authority"], ver),
+                )
+                local_id = c.lastrowid
+                old_path = None
+            else:
+                local_id = cur["id"]
+                old_path = cur.get("report_path")
+                self.db.execute(
+                    "UPDATE tasks SET title=?, body=?, creator=?, assignee=?, owner=?, state=?, note=?,"
+                    " updated_at=?, ended_at=?, after=?, authority=?, version=? WHERE id=?",
+                    (snap["title"], snap.get("body", ""), snap["creator"], snap.get("assignee"),
+                     snap.get("owner"), snap["state"], snap.get("note", ""),
+                     now, now if snap["state"] in FINAL_TASK_STATES else None,
+                     after_json, snap["authority"], ver, local_id),
+                )
+            if report_data is not None:
+                new = self.task_dir(local_id) / f"report-{uuid.uuid4().hex[:12]}.md"
+                self.write_atomic(new, report_data.decode("utf-8", errors="replace"))
+                self.db.execute("UPDATE tasks SET report_path=? WHERE id=?", (str(new), local_id))
+                self.after_tx(commit=lambda: self._drop_report(local_id, old_path),
+                              rollback=lambda p=new: p.unlink(missing_ok=True))
+            return self.task(local_id), True
+
+    def enqueue_outbox(self, env: dict) -> dict:
+        """Queue a validated cross-device envelope in `outbox`."""
+        now = self.now()
+        exp = now + float(env["ttl_sec"])
+        raw = json.dumps(env, ensure_ascii=False)
+        self.db.execute(
+            "INSERT INTO outbox (id, to_device, envelope, state, attempts, error, created_at, updated_at,"
+            " next_try_at, expires_at) VALUES (?, ?, ?, 'queued', 0, NULL, ?, ?, ?, ?)",
+            (env["id"], env["to_device"], raw, now, now, now, exp),
+        )
+        return self.outbox_row(env["id"])
+
+    def outbox_row(self, env_id: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM outbox WHERE id = ?", (env_id,)).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["envelope"] = json.loads(d["envelope"])
+        return d
+
+    def outbox_due(self, limit: int = 50) -> list[dict]:
+        now = self.now()
+        rows = self.db.execute(
+            "SELECT * FROM outbox WHERE state='queued' AND next_try_at <= ? AND expires_at >= ?"
+            " ORDER BY created_at LIMIT ?",
+            (now, now, int(limit)),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["envelope"] = json.loads(d["envelope"])
+            out.append(d)
+        return out
+
+    def mark_outbox_sent(self, env_id: str) -> None:
+        now = self.now()
+        self.db.execute(
+            "UPDATE outbox SET state='sent', attempts=attempts+1, error=NULL, updated_at=? WHERE id=? AND state='queued'",
+            (now, env_id),
+        )
+
+    def mark_outbox_failed(self, env_id: str, error: str) -> None:
+        now = self.now()
+        self.db.execute(
+            "UPDATE outbox SET attempts=attempts+1, error=?, updated_at=?, next_try_at=? WHERE id=? AND state='queued'",
+            (error[:500], now, now + self.settings.outbox_retry_after, env_id),
+        )
+
+    def seen_envelope(self, env_id: str, op_id: str | None = None) -> dict | None:
+        """Return existing seen_envelopes row matching `env_id` or `op_id` (for dedup & idempotent retries)."""
+        row = self.db.execute("SELECT * FROM seen_envelopes WHERE id = ?", (env_id,)).fetchone()
+        if row is None and op_id is not None:
+            row = self.db.execute("SELECT * FROM seen_envelopes WHERE op_id = ?", (op_id,)).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["result"] = json.loads(d["result"]) if d.get("result") else None
+        return d
+
+    def record_seen_envelope(self, env_id: str, op_id: str | None = None, result: dict | None = None,
+                             ttl_sec: float | None = None) -> None:
+        now = self.now()
+        keep = self.settings.keep_seen_envelopes if ttl_sec is None else max(float(ttl_sec), self.settings.keep_seen_envelopes)
+        res_json = json.dumps(result, ensure_ascii=False) if result is not None else None
+        self.db.execute(
+            "INSERT OR IGNORE INTO seen_envelopes (id, op_id, result, seen_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            (env_id, op_id, res_json, now, now + keep),
+        )
+
+    def upsert_remote_presence(self, device: str, sessions: list[dict], ttl_sec: float | None = None) -> None:
+        """Replace remote presence snapshot for `device` using local clock + relative presence_ttl."""
+        now = self.now()
+        exp = now + (self.settings.presence_ttl if ttl_sec is None else float(ttl_sec))
+        with self.tx():
+            self.db.execute("DELETE FROM remote_sessions WHERE device = ?", (device,))
+            for s in sessions:
+                self.db.execute(
+                    "INSERT INTO remote_sessions (device, address, kind, role, cwd, state, updated_at, expires_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (device, s["address"], s.get("kind", ""), s.get("role", ""),
+                     s.get("cwd"), s.get("state"), now, exp),
+                )
+
+    def remote_sessions_list(self) -> list[dict]:
+        now = self.now()
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM remote_sessions WHERE expires_at >= ? ORDER BY device, address", (now,)
+        ).fetchall()]
+
+    def remote_session_alive(self, device: str, address: str) -> bool:
+        now = self.now()
+        row = self.db.execute(
+            "SELECT 1 FROM remote_sessions WHERE device=? AND address=? AND expires_at >= ? LIMIT 1",
+            (device, address, now),
+        ).fetchone()
+        return row is not None
+
+    def relay_cursor_get(self, relay: str) -> str | None:
+        row = self.db.execute("SELECT cursor FROM relay_cursors WHERE relay = ?", (relay,)).fetchone()
+        return row["cursor"] if row else None
+
+    def relay_cursor_set(self, relay: str, cursor: str | None) -> None:
+        self.db.execute(
+            "INSERT INTO relay_cursors (relay, cursor, updated_at) VALUES (?, ?, ?)"
+            " ON CONFLICT(relay) DO UPDATE SET cursor=excluded.cursor, updated_at=excluded.updated_at",
+            (relay, cursor, self.now()),
+        )
+
     def close(self):
         self.db.close()
 
@@ -775,7 +968,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     after TEXT NOT NULL DEFAULT '[]',
     woken_at REAL,
     stuck_at REAL,
-    silent_at REAL
+    silent_at REAL,
+    global_id TEXT,
+    authority TEXT NOT NULL DEFAULT 'local',
+    version INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 CREATE TABLE IF NOT EXISTS messages (
@@ -805,6 +1001,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     label TEXT NOT NULL DEFAULT '',
     cwd TEXT,
     term_slot TEXT,
+    team_name TEXT,
     joined_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     seen_at REAL
@@ -813,4 +1010,41 @@ CREATE UNIQUE INDEX IF NOT EXISTS nodes_bind ON nodes(kind, native_id);
 CREATE INDEX IF NOT EXISTS nodes_lead ON nodes(lead);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS locks (name TEXT PRIMARY KEY, owner TEXT NOT NULL, until REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY,
+    to_device TEXT NOT NULL,
+    envelope TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    next_try_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state, next_try_at);
+CREATE TABLE IF NOT EXISTS seen_envelopes (
+    id TEXT PRIMARY KEY,
+    op_id TEXT,
+    result TEXT,
+    seen_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS seen_op_id ON seen_envelopes(op_id) WHERE op_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS remote_sessions (
+    device TEXT NOT NULL,
+    address TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    cwd TEXT,
+    state TEXT,
+    updated_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    PRIMARY KEY (device, address)
+);
+CREATE TABLE IF NOT EXISTS relay_cursors (
+    relay TEXT PRIMARY KEY,
+    cursor TEXT,
+    updated_at REAL NOT NULL
+);
 """

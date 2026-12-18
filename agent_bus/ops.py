@@ -14,10 +14,11 @@ from pathlib import Path
 
 from . import adapters, servers
 from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, check_node_name, is_node,
-                      routable, split_address)
+                      is_remote_address, parse_task_ref, routable, split_address)
 from .delivery import (CUT_MARK, attempt, native_address_of, native_model, node_cwd, node_model, node_state,
                        queue_message, send)
-from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, INLINE_REPORT_CHARS, MAX_MESSAGE_CHARS, Bus, BusError
+from .store import (ACTIVE_TASK_STATES, FINAL_TASK_STATES, INLINE_REPORT_CHARS, MAX_MESSAGE_CHARS,
+                    MAX_TEAM_NAME_CHARS, Bus, BusError)
 
 NOTIFY_STATES = ("blocked", "done", "failed")
 INBOX_FIELDS = ("id", "sender", "task_id", "body", "state", "created_at", "expires_at")
@@ -121,6 +122,13 @@ def _start(bus: Bus, d: dict) -> tuple[str, int, dict | None] | None:
                 return None  # another process woke it
             m = queue_message(bus, d["creator"], d["assignee"], wake_text(d), task_id=d["id"], cut=True)
         return "wake", d["id"], m
+    if state == "ready" and d["woken_at"] is None and bus.settings.cross_device \
+            and is_remote_address(d["assignee"], bus.settings.device_id):
+        from . import sync
+        with bus.tx():
+            if not sync.enqueue_remote_start(bus, d):
+                return None
+        return "wake", d["id"], None
     if state == "broken" and d["stuck_at"] is None:
         with bus.tx():
             if not bus.reserve_stuck(d["id"]):
@@ -195,13 +203,42 @@ def after_final(bus: Bus, task_id: int, deliver=None) -> list[int]:
     return [i for kind, i, _ in events if kind == "wake"]
 
 
-def claim_task(bus: Bus, who: str, task_id: int) -> dict:
-    return bus.claim_task(task_id, caller(bus, who))
+def _resolve_task_ref(bus: Bus, task_id) -> tuple[dict, bool]:
+    """Resolve local integer id or global `<authority>/<n>` ref -> (task_row, is_remote_mirror)."""
+    dev, num = parse_task_ref(task_id)
+    if dev is not None:
+        t = bus.task_by_global_id(f"{dev}/{num}")
+        if t is None:
+            if dev == bus.settings.device_id:
+                t = bus.task(num)
+            else:
+                raise BusError(f"no task {dev}/{num}")
+    else:
+        t = bus.task(num)
+    auth = t.get("authority") or "local"
+    return t, auth not in ("local", bus.settings.device_id)
 
 
-def update_task(bus: Bus, who: str, task_id: int, state: str, note: str = "", report: str | None = None,
+def claim_task(bus: Bus, who: str, task_id) -> dict:
+    who = caller(bus, who)
+    if isinstance(task_id, str) and "/" in task_id:
+        t, remote = _resolve_task_ref(bus, task_id)
+        if remote:
+            from . import sync
+            return sync.claim_remote_task(bus, who, t["global_id"])
+        return bus.claim_task(t["id"], who)
+    return bus.claim_task(task_id, who)
+
+
+def update_task(bus: Bus, who: str, task_id, state: str, note: str = "", report: str | None = None,
                 deliver=None, if_updated_at: float | None = None) -> dict:
     who = caller(bus, who)
+    if isinstance(task_id, str) and "/" in task_id:
+        t, remote = _resolve_task_ref(bus, task_id)
+        if remote:
+            from . import sync
+            return sync.update_remote_task(bus, who, t["global_id"], state, note, report)
+        task_id = t["id"]
     notice = None
     with bus.tx():  # the state change and the notice row commit together
         t = bus.update_task(task_id, who, state, note, report, if_updated_at)
@@ -223,9 +260,15 @@ def update_task(bus: Bus, who: str, task_id: int, state: str, note: str = "", re
     return out
 
 
-def cancel_task(bus: Bus, who: str, task_id: int, note: str = "", deliver=None, admin: bool = False) -> dict:
+def cancel_task(bus: Bus, who: str, task_id, note: str = "", deliver=None, admin: bool = False) -> dict:
     """admin: from a node command (bus rm --cancel, task reassign) that checked the caller itself."""
     who = caller(bus, who)
+    if isinstance(task_id, str) and "/" in task_id:
+        t, remote = _resolve_task_ref(bus, task_id)
+        if remote:
+            from . import sync
+            return sync.cancel_remote_task(bus, who, t["global_id"], note)
+        task_id = t["id"]
     notice = None
     with bus.tx():
         t = bus.cancel_task(task_id, who, note, admin=admin)
@@ -238,12 +281,15 @@ def cancel_task(bus: Bus, who: str, task_id: int, note: str = "", deliver=None, 
     return t
 
 
-def read_task(bus: Bus, who: str, task_id: int) -> dict:
+def read_task(bus: Bus, who: str, task_id) -> dict:
     """task_get: the creator reading a task acks the reports about it (Rule 5).
 
     The read and the ack are one transaction: a report that arrives after the read stays unacked.
     """
     who = caller(bus, who)
+    if isinstance(task_id, str) and "/" in task_id:
+        t_ref, _ = _resolve_task_ref(bus, task_id)
+        task_id = t_ref["id"]
     with bus.tx():
         t = bus.task(task_id)
         if t["creator"] == who:
@@ -399,6 +445,8 @@ def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", l
     notices = []
     with bus.tx():
         cols = {"role": role, "lead": new_lead, "cwd": ident.get("cwd")}
+        if role == "worker":
+            cols["team_name"] = None
         if ident.get("term_slot"):
             cols["term_slot"] = ident["term_slot"]
         if label is not None:
@@ -574,11 +622,68 @@ def set_role(bus: Bus, actor: str, name: str, role: str, lead: str | None = None
     new_lead = _pick_lead(bus, node["name"], lead or "none", None) if role == "worker" else None
     notices = []
     with bus.tx():
-        new = bus.set_node(node["name"], role=role, lead=new_lead)
+        cols = {"role": role, "lead": new_lead}
+        if role == "worker":
+            cols["team_name"] = None
+        new = bus.set_node(node["name"], **cols)
         notices += _convert(bus, node, new)
         _notify(bus, actor, _addr(node), f"you are now {'an orchestrator' if role == 'orchestrator' else 'a worker'}"
                 + (f" of @{new_lead}" if new_lead else "") + " on agent-bus.", notices)
     return {"node": bus.node(node["name"]), "notices": _send_all(bus, notices, deliver)}
+
+
+def check_team_name(value: str | None) -> str | None:
+    """Validate an optional custom team name (max 64 chars, no control chars; empty/None clears to default)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise BusError(f"team name must be text, not {value!r}")
+    s = value.strip()
+    if not s:
+        return None
+    if len(s) > MAX_TEAM_NAME_CHARS:
+        raise BusError(f"team name too long ({len(s)} > {MAX_TEAM_NAME_CHARS} chars)")
+    if any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise BusError("team name cannot contain control characters")
+    return s
+
+
+def set_team_name(bus: Bus, actor: str, lead: str | None = None, team_name: str | None = None) -> dict:
+    """Set or clear a custom team display name on an orchestrator node (default: leader's @name).
+
+    The user (user:*), the orchestrator itself, or a worker of that team may change it.
+    """
+    actor = caller(bus, actor)
+    if lead:
+        node = bus.node(_bare(lead))
+        if node is None:
+            raise BusError(f"no node @{_bare(lead)}: see `bus ls`")
+    else:
+        if not is_node(actor):
+            raise BusError("give an orchestrator name: `bus team LEAD NAME` (or `--clear`)")
+        me_node = bus.node(actor[1:])
+        if me_node is None:
+            raise BusError(f"no node {actor}: see `bus ls`")
+        if me_node["role"] == "orchestrator":
+            node = me_node
+        elif me_node.get("lead"):
+            node = bus.node(me_node["lead"])
+            if node is None:
+                raise BusError(f"no orchestrator @{me_node['lead']}: see `bus ls`")
+        else:
+            raise BusError(f"{actor} is unassigned: join a group or give an orchestrator name")
+    if node["role"] != "orchestrator":
+        raise BusError(f"@{node['name']} is a {node['role']}, not an orchestrator")
+    actor_node = bus.node(actor[1:]) if is_node(actor) else None
+    if not (actor.startswith("user:") or actor == _addr(node)
+            or (actor_node is not None and actor_node.get("lead") == node["name"])):
+        raise BusError(f"{actor} may not name @{node['name']}'s team: only the orchestrator, its workers, or the user")
+    cleaned = check_team_name(team_name)
+    with bus.tx():
+        updated = bus.set_node(node["name"], team_name=cleaned)
+    bus.log("team_name", lead=node["name"], team_name=cleaned, by=actor)
+    return {"lead": _addr(node), "team_name": updated["team_name"],
+            "display": updated["team_name"] or _addr(node), "node": updated}
 
 
 def _cancel_tx(bus: Bus, actor: str, task_id: int, note: str, pending: list) -> dict:

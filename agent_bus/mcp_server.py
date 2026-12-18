@@ -22,7 +22,7 @@ from .store import Bus, BusError
 from .sweep import maybe_sweep
 
 ME = {"me": {"type": "string", "description": "Own address when undetected (Codex / multi-conv agy)."}}
-TASK_ID = {"task_id": {"type": "integer"}}
+TASK_ID = {"task_id": {"type": ["integer", "string"]}}
 CLAUDE_OMIT_TOOLS = frozenset(("bus_join", "bus_leave", "bus_node"))
 
 INSTRUCTIONS = (
@@ -59,8 +59,8 @@ _TOOL_SPECS = [
       "lead": {"type": "string"}, "label": {"type": "string"}, "take_over": {"type": "boolean"}}, ()),
     ("bus_leave", "Leave the bus (open tasks need reassign, cancel or force).",
      {"reassign": {"type": "string"}, "cancel": {"type": "boolean"}, "force": {"type": "boolean"}}, ()),
-    ("bus_node", "Manage a node: action=show|rename|move|end|rm.",
-     {"action": {"type": "string", "enum": ["show", "rename", "move", "end", "rm"]}, "name": {"type": "string"},
+    ("bus_node", "Manage a node: action=show|rename|move|team|end|rm.",
+     {"action": {"type": "string", "enum": ["show", "rename", "move", "team", "end", "rm"]}, "name": {"type": "string"},
       "value": {"type": "string"}, "reassign": {"type": "string"}, "cancel": {"type": "boolean"},
       "force": {"type": "boolean"}}, ("action",)),
 ]
@@ -246,6 +246,8 @@ class Server:
                 return ops.rename(b, me, node, value, deliver=d)
             if act == "move":
                 return ops.move(b, me, node, value, deliver=d)
+            if act == "team":
+                return ops.set_team_name(b, me, node, value)
             if act == "end":
                 return ops.end_group(b, me, node, deliver=d)
             if act == "rm":

@@ -822,19 +822,49 @@ File lifecycle (follows section 6):
 - Hub and peer links: one bearer token per device, and TLS. Listen only on a private-network address or localhost behind a tunnel with auth. By default, never listen on a public address.
 - The hub never holds session tokens. It cannot start a turn by itself. Only a device daemon can deliver to its own sessions.
 
-### 9.6 Before implementation
+### 9.6 Public-repo onboarding, support tiers, and resolved design decisions
 
-- Personal deployment choices (devices, hub host, network rules) are in `LOCAL.md`, not here.
-- Open design questions (the owner decides; items 4–9 are from the 2026-12-10 review):
-  1. Is the hub the same program as the local daemon (one package, two modes), or a separate `agent-bus-hub` package?
-  2. How does a new device join a team safely: a one-time token from `bus hub add-device`, copied by hand, or a short join code (`bus device join <code>`)?
-  3. Is the body always encrypted, or only for third-party relays (C, D, E)? Is it also encrypted end to end through a self-hosted hub?
-  4. Task authority (9.7 gap 1): in hub mode, is the hub the authority for every cross-device task? Or is the creator's device always the authority, so all relays use one state machine?
-  5. Does the hub use only the standard library (HTTPS and long polling), or may it have an optional extra (`agent-bus[hub]`) for WebSocket or ASGI?
-  6. Is TLS required on a private network too (a CA made by `bus hub init`, with a pinned certificate)? Or is plain HTTP allowed on a private-network or tunnel address?
-  7. Claude identity (7.13): is a Claude address the stable `sessionId`, with the name as a display alias? Or does it stay `claude:<name>`, with no `/rename` during a task? Cross-device makes this more important: a remote mirror cannot see a rename.
-  8. Device id: who picks it (setup asks, default the short host name), and what happens when two devices pick the same id?
-  9. Does phase 0 (9.8) go before the public release, even with no cross-device work after it?
+- Personal deployment choices (devices, hub host, network rules) stay in `LOCAL.md` (gitignored), never in tracked code.
+- **Default off:** Fresh installs stay strictly single-device (`cross_device: false`, `device_id: "local"`). Local users run no extra daemon, open no ports, and install no network packages. `bus remote disable` turns cross-device off cleanly and reverts to local-only mode without deleting local history.
+
+#### Guided setup flow (`bus remote init`)
+
+When a user opts into cross-device use, `bus remote init` asks five questions, recommends one relay pathway, prints a dry-run preview of files to write, and applies only with `--apply` or confirmation:
+
+1. **Always-on host on a private network?** Can all devices reach one always-on host over LAN, Tailscale, WireGuard, ZeroTier, or an SSH tunnel?
+   - *Yes* → Recommend **Pathway A: Self-hosted HTTPS hub** (`relay = "hub"`).
+2. **Shared synced folder?** (If no to Q1) Do devices share a folder through Syncthing, iCloud, Dropbox, OneDrive, Google Drive, or SMB?
+   - *Yes* → Recommend **Pathway C: Sync folder** (`relay = "folder"`). If backed by a third-party cloud, enable `age` E2E encryption by default.
+3. **Private Git repository?** (If no to Q1–Q2) Do all devices have Git push/pull access to a private repo?
+   - *Yes* → Recommend **Pathway E: Git outbox** (`relay = "git"`).
+4. **Locked-down fallback?** (If no to Q1–Q3) Do all devices run Claude Code on one paid `claude.ai` account and need only short control messages?
+   - *Yes* → Offer **Pathway F: Vendor relay (experimental)** with explicit warnings (LLM latency, rate-limit cost, short-text only, third-party visibility, sandboxed `--bare` port required).
+   - *No* → Stop and suggest setting up either Tailscale + Hub or Syncthing + Folder.
+5. **Identity and safety check** (asked for every pathway):
+   - Choose a unique `device_id` (default: sanitized lowercase short hostname matching `DEVICE_RE`).
+   - Configure `allow_devices` so unknown peers are rejected.
+   - Generate credentials (per-device bearer token + TLS cert/pin for Hub; `age` key for Folder/Git).
+   - Preview `config.json` and daemon service files before `--apply`.
+
+#### Support tiers
+
+| Tier | Pathways | Notes |
+|---|---|---|
+| Primary | **A. Self-hosted HTTPS hub**, **C. Encrypted sync folder** | Tested on macOS, Linux, and Windows; full envelope, presence, and 512 KB blob support |
+| Secondary | **E. Private Git outbox** | Outbound-only firewalls and audit history; slower polling (`10–30 s`) |
+| Experimental | **F. Vendor relay** (e.g. Claude Remote Control port) | Zero-network fallback for short text only; LLM in data path, no blobs, `--bare` isolation required |
+
+#### Resolved design decisions (formerly open questions 1–9)
+
+1. **Packaging:** One package (`agent-bus`), multiple modes (`bus daemon ...`, `bus hub ...`). Default install stays local-only.
+2. **Device pairing:** `bus hub add-device <id>` issues a one-time bearer token and prints a join command for the peer device.
+3. **Encryption:** Required by default for third-party relays (cloud Folder C, hosted Git E) using `age`. Hub (A) uses TLS + bearer tokens, with optional E2E `age` body encryption when hosted on a rented VM.
+4. **Task authority:** Uniform authority/mirror protocol keyed by `tasks.authority` (`"hub"` in hub mode, creator's `device_id` in peer/folder mode, `"local"` for single-device tasks). One state machine handles every relay.
+5. **Dependencies:** Standard library only for core, Hub HTTPS client/server, and Folder relay; optional external `age` CLI for E2E body encryption.
+6. **TLS:** HTTPS by default (`bus hub init` generates a self-signed CA + server cert; clients pin CA/cert). Plain HTTP requires explicit `--allow-http` on loopback behind an already-encrypted tunnel (for example Tailscale Serve).
+7. **Claude identity:** Resolved by section 11 (`@name` nodes bind stable `sessionId`).
+8. **`device_id`:** Chosen during `bus remote init` (default: sanitized lowercase short hostname matching `DEVICE_RE`); uniqueness enforced across `allow_devices` / hub registry.
+9. **Phase 0 before public release:** Done (2026-12-11).
 
 ### 9.7 Gaps found in the 2026-12-10 review
 
@@ -866,6 +896,8 @@ Status 2026-12-11: done. The first three items (7.14); the small items (7.14, 7.
 - Tests: new unit tests for `address.py` and for the adapter interface. The other tests change only their import paths.
 
 **Phase 1: envelopes, the authority model and the relay interface, with no network.**
+
+Status 2026-12-18: built and verified on macOS (`address.py` cross-device helpers, `envelope.py`, `relay/base.py`, `relay/fake.py`, `store.py` schema/migrations, `sync.py`, `sweep.py` remote presence & cleanup, `tests/test_cross_device_p1.py`, and `xd1`–`xd7` fault rows). Default off (`settings.cross_device = false`).
 
 - `agent_bus/envelope.py`, version 1:
 

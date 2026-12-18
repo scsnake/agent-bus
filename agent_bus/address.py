@@ -86,3 +86,64 @@ def routable(address: str | None) -> bool:
 def header(sender: str, task_id=None) -> str:
     """The first line part of every message: who sent it, and for which task."""
     return f"[bus from {sender}, task {task_id}]" if task_id is not None else f"[bus from {sender}]"
+
+
+# ---------- cross-device addresses and global task refs (DESIGN.md 9.1, 9.7, 9.8 Phase 1) ----------
+
+def check_device_id(device: str) -> str:
+    if not isinstance(device, str) or not DEVICE_RE.fullmatch(device):
+        raise BusError(f"bad device id {device!r}: 1 to 32 of a-z, 0-9 and '-', not '-' first")
+    return device
+
+
+def parse_address(address: str, allow_device: bool = False) -> tuple[str | None, str]:
+    """Return (device_or_None, local_address). Refuses `<device>/...` unless allow_device=True."""
+    if not allow_device:
+        return None, check_address(address)
+    raw = address or ""
+    if DEVICE_SEP in raw.partition(":")[0]:
+        dev, local = raw.split(DEVICE_SEP, 1)
+        check_device_id(dev)
+        check_address(local)
+        return dev, local
+    return None, check_address(raw)
+
+
+def format_address(device: str | None, local_addr: str) -> str:
+    """Format a local or cross-device address (`<device>/<local>`)."""
+    check_address(local_addr)
+    if device is None:
+        return local_addr
+    check_device_id(device)
+    return f"{device}{DEVICE_SEP}{local_addr}"
+
+
+def is_remote_address(address: str | None, my_device: str) -> bool:
+    """True when `address` names a device other than `my_device`."""
+    if not address:
+        return False
+    try:
+        dev, _ = parse_address(address, allow_device=True)
+    except BusError:
+        return False
+    return dev is not None and dev != my_device
+
+
+def parse_task_ref(ref: str | int) -> tuple[str | None, int]:
+    """Parse a local task id (`42`, `'42'`) or global task id (`'laptop/42'`) into `(authority_or_None, num)`."""
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        if ref <= 0:
+            raise BusError(f"bad task id {ref!r}")
+        return None, ref
+    if not isinstance(ref, str) or not ref.strip():
+        raise BusError(f"bad task id {ref!r}")
+    s = ref.strip()
+    if DEVICE_SEP in s:
+        dev, num_s = s.split(DEVICE_SEP, 1)
+        check_device_id(dev)
+        if not num_s.isdigit() or int(num_s) <= 0:
+            raise BusError(f"bad global task id {ref!r}")
+        return dev, int(num_s)
+    if not s.isdigit() or int(s) <= 0:
+        raise BusError(f"bad task id {ref!r}")
+    return None, int(s)

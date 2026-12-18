@@ -48,7 +48,10 @@ def test_svc_cli_and_mcp_give_the_same_results(bus, outbox, capsys):
 BOARD_CALLS = {"inbox", "ack", "status", "send", "queue_message", "attempt", "add_message", "create_task",
                "claim_task", "update_task", "cancel_task", "list_tasks", "task", "ack_creator_messages",
                "queued_for", "claim_hook_messages", "ack_messages", "extend_task_leases",
-               "renew_message_expiry"}
+               "renew_message_expiry", "upsert_mirror_task", "enqueue_outbox", "outbox_due",
+               "mark_outbox_sent", "mark_outbox_failed", "seen_envelope", "record_seen_envelope",
+               "upsert_remote_presence", "remote_sessions_list", "remote_session_alive",
+               "relay_cursor_get", "relay_cursor_set"}
 
 
 def test_svc_front_ends_call_only_ops():

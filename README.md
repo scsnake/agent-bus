@@ -148,6 +148,7 @@ bus whoami                      # this session's address and node
 | `bus rm [NAME]`, `bus leave` | Remove a node. Open tasks block it, unless `--reassign TO`, `--cancel` or `--force` |
 | `bus end [NAME]` | An orchestrator ends its group: its workers become unassigned |
 | `bus role NAME orchestrator\|worker` | The user converts another node (from a terminal) |
+| `bus team [LEAD] NAME \| --clear` | Set or clear a custom team display name on an orchestrator (default: leader's `@name`) |
 | `bus prune [--apply]` | Remove gone nodes with no open tasks (dry run unless `--apply`) |
 | `bus recover [--apply] [--no-wake] [--no-rebind]` | Post-reboot recovery: reconnect live nodes, flush queued messages, extend lapsed task leases, wake active tasks, and rebind gone nodes whose `term_slot` (tmux pane or iTerm2 tab) matches a fresh session (dry run unless `--apply`) |
 | `bus adopt [--apply] [--name ADDRESS=NAME]` | Make nodes of the sessions that did not join, from their open tasks: a session that gave tasks leads, the sessions that work on them join its group (dry run unless `--apply`) |
@@ -308,7 +309,7 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 
 ## Limits
 
-- **Local only.** All sessions must run on one computer, as the same user. Cross-device use is a later design (DESIGN.md section 9).
+- **Local only (default).** All sessions run on one computer by default. Cross-device mode is off by default; see [CROSS_DEVICE.md](CROSS_DEVICE.md) and DESIGN.md section 9 for the relay pathways and rollout status.
 - **Internal interfaces.** The Claude socket message format, the agy `agentapi` subcommand and the agy token capture are not public APIs. A CLI update can break them.
 - **Codex identity.** A Codex MCP server runs under the shared `codex app-server`. It cannot tell which thread called it. Codex workers pass their address as `me`.
 - **Do not rename a Claude worker during a task.** The bus stores the address `claude:<name>` in the task. After `/rename`, the session gets a new address, but the task still has the old one. The worker's `task_update` calls then fail, its inbox misses messages to the old name, and the sweep can orphan the task. Rename a session only when it owns no open task.

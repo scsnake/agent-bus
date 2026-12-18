@@ -80,10 +80,16 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
     """
     from .adapters.agy import read_env_file, token_alive
     from .delivery import attempt, liveness as real_liveness, queue_message
-    from .address import routable
+    from .address import is_remote_address, parse_address, routable
     from .ops import deliver_events, start_ready  # late import: they import store
 
-    live = liveness or (lambda a: real_liveness(bus, a))
+    def default_live(address):
+        if is_remote_address(address, bus.settings.device_id):
+            dev, local = parse_address(address, allow_device=True)
+            return bus.remote_session_alive(dev, local)
+        return real_liveness(bus, address)
+
+    live = liveness or default_live
     now, s, db = bus.now(), bus.settings, bus.db
     in_grace = reboot_grace_active(bus, now, boot=boot_id, dry_run=dry_run)
     actions: list[tuple] = []
@@ -97,6 +103,13 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             return None
 
     def notify(recipient, text, task_id):
+        if recipient and not routable(recipient):
+            try:
+                dev, local = parse_address(recipient, allow_device=True)
+                if dev == bus.settings.device_id:
+                    recipient = local
+            except Exception:
+                pass
         if routable(recipient):
             outbox.append(queue_message(bus, "bus", recipient, text, task_id=task_id, cut=True))
 
@@ -133,6 +146,8 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
     # pause orphaning and silent notices while sessions restore (DESIGN.md 13.2).
     for t in ([] if in_grace else db.execute(f"SELECT * FROM tasks WHERE state IN {ACTIVE_TASK_STATES} AND lease_until < ?",
                          (now,)).fetchall()):
+        if t["authority"] not in ("local", bus.settings.device_id):
+            continue  # mirror task: only the authority runs lease/orphan transitions
         alive = alive_of(t["owner"])
         if not (alive is False or (alive is None and now - t["lease_until"] > s.orphan_hard)):
             # Silent worker (DESIGN.md 7.12): alive or unknown, still claimed/running, lease over. Tell the
@@ -159,25 +174,35 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             actions.append(("orphan", t["id"]))
             continue
         with bus.tx():
-            cur = db.execute("UPDATE tasks SET state='orphaned', ended_at=?, updated_at=?, lease_until=NULL"
+            cur = db.execute("UPDATE tasks SET state='orphaned', ended_at=?, updated_at=?, lease_until=NULL,"
+                             " version=version+1"
                              " WHERE id=? AND state=? AND lease_until=?", (now, now, t["id"], t["state"], t["lease_until"]))
             if cur.rowcount != 1:
                 continue  # the worker reported or extended its lease meanwhile
             actions.append(("orphan", t["id"]))
+            if t["global_id"] and bus.settings.cross_device:
+                from . import sync
+                sync.enqueue_authoritative_sync(bus, bus.task(t["id"]))
             notify(t["creator"], f"task {t['id']} orphaned: lease over and worker {t['owner']} "
                                  f"{'ended' if alive is False else 'silent'}", t["id"])
 
-    # Rule 2: a task that nobody claimed in keep_queued ends as cancelled.
+    # Rule 2: a task that nobody claimed in keep_queued ends as cancelled (authoritative tasks only).
     for t in db.execute("SELECT * FROM tasks WHERE state='queued' AND created_at < ?", (now - s.keep_queued,)).fetchall():
+        if t["authority"] not in ("local", bus.settings.device_id):
+            continue  # mirror task: authority decides expiry
         if dry_run:
             actions.append(("expire_task", t["id"]))
             continue
         with bus.tx():
-            cur = db.execute("UPDATE tasks SET state='cancelled', note='expired in queue', ended_at=?, updated_at=?"
+            cur = db.execute("UPDATE tasks SET state='cancelled', note='expired in queue', ended_at=?, updated_at=?,"
+                             " version=version+1"
                              " WHERE id=? AND state='queued'", (now, now, t["id"]))
             if cur.rowcount != 1:
                 continue  # claimed meanwhile
             actions.append(("expire_task", t["id"]))
+            if t["global_id"] and bus.settings.cross_device:
+                from . import sync
+                sync.enqueue_authoritative_sync(bus, bus.task(t["id"]))
             notify(t["creator"], f"task {t['id']} cancelled: nobody claimed it in "
                                  f"{round(s.keep_queued / 86400, 1)} days", t["id"])
 
@@ -248,6 +273,56 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
                 notify(f"@{w['name']}", f"your orchestrator @{n['name']} is gone: you are unassigned now. "
                                         f"Join another with `bus join --lead <name>`.", None)
             bus.delete_node(n["name"], why="gone")
+
+    # Rule 2, cross-device Phase 1 (DESIGN.md 9.8): expire old outbox rows and delete expired outbox,
+    # seen_envelopes and remote_sessions records.
+    for row in db.execute("SELECT id FROM outbox WHERE state='queued' AND expires_at < ?", (now,)).fetchall():
+        actions.append(("expire_outbox", row["id"]))
+        if not dry_run:
+            db.execute("UPDATE outbox SET state='expired', updated_at=? WHERE id=? AND state='queued'", (now, row["id"]))
+    for row in db.execute("SELECT id FROM outbox WHERE state IN ('sent','expired') AND updated_at < ?",
+                          (now - s.keep_expired,)).fetchall():
+        actions.append(("delete_outbox", row["id"]))
+        if not dry_run:
+            db.execute("DELETE FROM outbox WHERE id=? AND state IN ('sent','expired')", (row["id"],))
+    for row in db.execute("SELECT id FROM seen_envelopes WHERE expires_at < ?", (now,)).fetchall():
+        actions.append(("delete_seen", row["id"]))
+        if not dry_run:
+            db.execute("DELETE FROM seen_envelopes WHERE id=?", (row["id"],))
+    for row in db.execute("SELECT device, address FROM remote_sessions WHERE expires_at < ?", (now,)).fetchall():
+        actions.append(("delete_presence", f"{row['device']}/{row['address']}"))
+        if not dry_run:
+            db.execute("DELETE FROM remote_sessions WHERE device=? AND address=?", (row["device"], row["address"]))
+
+    # Rule 3: cross-device report blobs no longer referenced by queued outbox or unexpired seen_envelopes.
+    blobs_dir = bus.root / "blobs"
+    if blobs_dir.is_dir():
+        ref_shas: set[str] = set()
+        for r in db.execute("SELECT envelope FROM outbox WHERE state='queued'").fetchall():
+            try:
+                b = json.loads(r["envelope"]).get("blob")
+                if isinstance(b, dict) and b.get("sha256"):
+                    ref_shas.add(b["sha256"])
+            except ValueError:
+                pass
+        for r in db.execute("SELECT result FROM seen_envelopes WHERE expires_at >= ? AND result IS NOT NULL", (now,)).fetchall():
+            try:
+                b = json.loads(r["result"]).get("blob")
+                if isinstance(b, dict) and b.get("sha256"):
+                    ref_shas.add(b["sha256"])
+            except ValueError:
+                pass
+        for f in sorted(blobs_dir.glob("*.bin")):
+            if f.stem in ref_shas:
+                continue
+            try:
+                if now - f.stat().st_mtime <= s.keep_tmp:
+                    continue
+            except FileNotFoundError:
+                continue
+            actions.append(("delete_blob", f.name))
+            if not dry_run:
+                _unlink(f)
 
     # Rule 6: tmp files older than keep_tmp, anywhere under the bus dir.
     for f in bus.root.rglob(f"*{TMP_MARK}*"):

@@ -148,6 +148,7 @@ bus whoami                      # 此工作階段的位址與節點
 | `bus rm [NAME]`、`bus leave` | 移除節點。有未結束的任務時會被拒絕，除非加 `--reassign TO`、`--cancel` 或 `--force` |
 | `bus end [NAME]` | 協調者結束自己的群組：其執行者變成未分組 |
 | `bus role NAME orchestrator\|worker` | 使用者（從終端機）轉換另一個節點的角色 |
+| `bus team [LEAD] NAME \| --clear` | 設定或清除協調者的自訂團隊顯示名稱（預設使用領隊的 `@名稱`） |
 | `bus prune [--apply]` | 移除已結束、且沒有未結束任務的節點（沒加 `--apply` 時只試跑） |
 | `bus recover [--apply] [--no-wake] [--no-rebind]` | 重開機後還原：重新連結已恢復的節點、送出佇列訊息、延長逾期任務租約、喚醒進行中的任務，並依相同 `term_slot`（tmux 窗格或 iTerm2 分頁）重新綁定新工作階段（沒加 `--apply` 時只試跑） |
 | `bus adopt [--apply] [--name ADDRESS=NAME]` | 依未結束的任務，把沒有加入的工作階段變成節點：分派任務的成為協調者，執行任務的加入它的群組（沒加 `--apply` 時只試跑） |
@@ -308,7 +309,7 @@ bus doctor --apply              # 另外做安全的修正：移除已結束的�
 
 ## 限制
 
-- **只限本機。** 所有工作階段必須在同一台電腦、同一個使用者下執行。跨裝置是之後的設計（DESIGN.md 第 9 節）。
+- **預設只限本機。** 預設所有工作階段都在同一台電腦上執行，跨裝置模式預設關閉；路徑選擇與開發進度見 [CROSS_DEVICE.md](CROSS_DEVICE.md) 與 DESIGN.md 第 9 節。
 - **內部介面。** Claude socket 的訊息格式、agy 的 `agentapi` 子命令與 agy token 的取得方式都不是公開 API，CLI 更新可能讓它們失效。
 - **Codex 身分。** Codex 的 MCP 伺服器在共用的 `codex app-server` 底下執行，無法得知是哪個 thread 呼叫它。Codex 執行者會以 `me` 傳入自己的位址。
 - **任務進行中不要重新命名 Claude 執行者。** 匯流排在任務中存的是位址 `claude:<名稱>`。`/rename` 之後工作階段有了新位址，但任務仍是舊位址，於是執行者的 `task_update` 會失敗、收件匣收不到寄給舊名稱的訊息，清理程序也可能把任務變成孤兒任務。只在工作階段沒有未完成任務時才重新命名。

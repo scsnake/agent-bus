@@ -71,6 +71,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name")
     s.add_argument("role", choices=("orchestrator", "worker"))
     s.add_argument("--lead")
+    s = sub.add_parser("team", help="set or clear a custom team name on an orchestrator (default: leader's @name): "
+                                    "`bus team [LEAD] NAME` or `bus team [LEAD] --clear`")
+    s.add_argument("args", nargs="*", metavar="ARG")
+    s.add_argument("--clear", action="store_true", help="reset team name to default (leader's @name)")
     for cmd, what in (("rm", "remove a node (default: this session)"), ("leave", "this session leaves the bus")):
         s = sub.add_parser(cmd, help=what + "; open tasks need --reassign TO, --cancel or --force")
         if cmd == "rm":
@@ -251,6 +255,8 @@ def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = ()) -> str:
     out = [f"bus: {short_path(str(b.root))}  device: {b.settings.device_id}"]
     for n in nodes:
         if n["role"] == "orchestrator":
+            if n.get("team_name"):
+                out.append(f"team: {n['team_name']}")
             out.append(line(n))
             ws = [w for w in nodes if w["lead"] == n["name"]]
             out += [line(w, "└─ " if i == len(ws) - 1 else "├─ ") for i, w in enumerate(ws)]
@@ -326,6 +332,18 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             out(ops.move(b, who, *([None] + a.names)[-2:], deliver=deliver))
         elif a.cmd == "role":
             out(ops.set_role(b, who, a.name, a.role, a.lead, deliver=deliver))
+        elif a.cmd == "team":
+            if a.clear:
+                if len(a.args) > 1:
+                    raise BusError("usage: bus team [LEAD] --clear")
+                out(ops.set_team_name(b, who, a.args[0] if a.args else None, None))
+            else:
+                if len(a.args) == 1:
+                    out(ops.set_team_name(b, who, None, a.args[0]))
+                elif len(a.args) == 2:
+                    out(ops.set_team_name(b, who, a.args[0], a.args[1]))
+                else:
+                    raise BusError("usage: bus team [LEAD] NAME (or --clear)")
         elif a.cmd in ("rm", "leave"):
             out(ops.remove(b, who, getattr(a, "name", None), a.reassign, a.cancel, a.force, deliver=deliver))
         elif a.cmd == "prune":
