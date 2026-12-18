@@ -12,8 +12,9 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import oslayer, timer
-from .store import ACTIVE_TASK_STATES, Bus, Settings, bus_dir
+from . import daemon, oslayer, remote, timer
+from .relay.base import RelayOffline
+from .store import ACTIVE_TASK_STATES, Bus, BusError, Settings, bus_dir
 
 CLIS = ("claude", "codex", "agy")
 VERSION_TIMEOUT = 15  # seconds; a CLI that starts slowly (agy, the first run after an update)
@@ -223,6 +224,75 @@ def check_setup(root: Path, home: Path, installed: set[str]) -> list[dict]:
     return out
 
 
+def check_remote(root: Path, settings: Settings, runner, now=time.time, platform: str | None = None) -> list[dict]:
+    """Cross-device checks when settings.cross_device is True: config, token mode, daemon, hub & clock skew."""
+    if not settings.cross_device:
+        return []
+    out = []
+    try:
+        cfg = remote.load_config(root)
+    except (OSError, ValueError) as e:
+        return [check("cross-device", False, f"cannot read config.json: {e}"[:300])]
+    rcfg = cfg.get("relay") or {}
+    pathway = rcfg.get("pathway")
+    if pathway not in remote.PATHWAYS:
+        return [check("cross-device", False, "cross_device is true, but relay config is missing: run `bus remote init --apply`")]
+    out.append(check("cross-device", True, f"enabled ({pathway}, device {settings.device_id})"))
+
+    dp = daemon.plan("status", platform=platform)
+    if not dp["commands"]:
+        out.append(check("sync daemon", None, f"{dp['platform']}: no automatic service on this system "
+                                              "(bus daemon install prints Task Scheduler steps)"))
+    else:
+        try:
+            code, _ = runner(dp["commands"][0])
+        except (OSError, subprocess.TimeoutExpired) as e:
+            out.append(check("sync daemon", None, f"{dp['platform']}: status check failed ({e})"[:300]))
+        else:
+            out.append(check("sync daemon", True if code == 0 else None,
+                             f"{dp['platform']}: loaded" if code == 0 else
+                             f"{dp['platform']}: not installed or not loaded (bus daemon install --apply)"))
+
+    if pathway == "hub":
+        tok_path = Path(rcfg.get("token_file") or (root / "relay.token")).expanduser()
+        if not tok_path.is_file():
+            out.append(check("relay token", False, f"missing token file: {tok_path}"))
+        else:
+            priv_ok, how = oslayer.private_state(tok_path, top=False)
+            tok_txt = tok_path.read_text(encoding="utf-8", errors="replace").strip()
+            if not tok_txt:
+                out.append(check("relay token", False, f"empty token file: {tok_path}"))
+            elif priv_ok is False:
+                out.append(check("relay token", False, f"{tok_path}: {how}"))
+            else:
+                out.append(check("relay token", True, f"{tok_path}: {how}"))
+        try:
+            relay, _ = daemon.relay_from_config(root)
+        except BusError as e:
+            out.append(check("hub", False, str(e)[:300]))
+            return out
+        try:
+            h = relay.health(now=now)
+        except (RelayOffline, BusError) as e:
+            out.append(check("hub", False, str(e)[:300]))
+            return out
+        out.append(check("hub", bool(h.get("ok")), f"{h['url']} reachable"))
+        skew = h.get("clock_skew_s")
+        if skew is None:
+            out.append(check("hub clock skew", None, "hub response had no Date header"))
+        elif abs(skew) > 60:
+            out.append(check("hub clock skew", False, f"{skew:+.1f} s (> 60 s): check system clock / NTP"))
+        else:
+            out.append(check("hub clock skew", True, f"{skew:+.1f} s"))
+        try:
+            peers = relay.list_presence()
+        except (RelayOffline, BusError) as e:
+            out.append(check("hub auth", False, str(e)[:300]))
+        else:
+            out.append(check("hub auth", True, f"authenticated ({len(peers)} devices reporting presence)"))
+    return out
+
+
 def run(root: Path | None = None, runner=None, now=time.time, apply: bool = False, home: Path | None = None) -> dict:
     """All checks. runner(cmd) -> (returncode, output) can be replaced in tests. apply: the safe node fixes."""
     root = Path(root or bus_dir())
@@ -248,6 +318,7 @@ def run(root: Path | None = None, runner=None, now=time.time, apply: bool = Fals
                 checks += check_nodes(bus, apply)
             finally:
                 bus.close()
+        checks += check_remote(root, settings, runner, now=now)
     checks.append(check_timer(runner))
     clis = [check_cli(name, runner) for name in CLIS]
     checks += clis

@@ -569,10 +569,21 @@ class Bus:
         self.db.execute("UPDATE tasks SET lease_until=? WHERE id=? AND owner=? AND state IN ('claimed','running','blocked')",
                         (self.now() + self.settings.lease, int(task_id), who))
 
+    def actor_aliases(self, who: str) -> tuple[str, ...]:
+        """Local and device-qualified forms of `who` on this device (for creator/owner checks in cross-device mode)."""
+        if not self.settings.cross_device or not who or who == "bus" or who.startswith("user:"):
+            return (who,)
+        prefix = f"{self.settings.device_id}/"
+        if who.startswith(prefix):
+            return (who, who[len(prefix):])
+        if "/" in who.partition(":")[0]:
+            return (who,)
+        return (who, prefix + who)
+
     def cancel_task(self, task_id: int, who: str, note: str = "", admin: bool = False) -> dict:
         """admin: the bus's own node commands (bus rm --cancel, task reassign), whose caller was checked there."""
         t = self.task(task_id)
-        if t["creator"] != who and not admin:
+        if t["creator"] not in self.actor_aliases(who) and not admin:
             raise BusError(f"only the creator ({t['creator']}) can cancel task {task_id}")
         if t["state"] in FINAL_TASK_STATES:
             raise BusError(f"task {task_id} is already {t['state']}")
@@ -593,8 +604,10 @@ class Bus:
             q += " AND state = ?"
             args.append(state)
         if who:
-            q += " AND (creator = ? OR assignee = ? OR owner = ?)"
-            args += [who, who, who]
+            aliases = self.actor_aliases(who)
+            marks = ",".join("?" * len(aliases))
+            q += f" AND (creator IN ({marks}) OR assignee IN ({marks}) OR owner IN ({marks}))"
+            args += list(aliases) * 3
         rows = [dict(r) for r in self.db.execute(q + " ORDER BY id", args).fetchall()]
         for t in rows:
             t["after"] = json.loads(t.get("after") or "[]")

@@ -219,9 +219,12 @@ class Server:
         if name == "task_cancel":
             return ops.cancel_task(b, me, args["task_id"], args.get("note", ""), deliver=d)
         if name == "bus_list":
-            return {"nodes": [{k: n[k] for k in ("address", "kind", "role", "lead", "label", "state", "model",
-                                                 "cwd", "open_tasks")} for n in ops.list_nodes(b)],
-                    "not_joined": ops.unjoined(b)}
+            out = {"nodes": [{k: n[k] for k in ("address", "kind", "role", "lead", "label", "state", "model",
+                                                "cwd", "open_tasks")} for n in ops.list_nodes(b)],
+                   "not_joined": ops.unjoined(b)}
+            if b.settings.cross_device:
+                out["remote_sessions"] = ops.list_remote_sessions(b)
+            return out
         if name == "bus_join":
             ident = self.ident(me)
             try:

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import adapters, servers
 from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, check_node_name, is_node,
-                      is_remote_address, parse_task_ref, routable, split_address)
+                      is_remote_address, parse_address, parse_task_ref, routable, split_address)
 from .delivery import (CUT_MARK, attempt, native_address_of, native_model, node_cwd, node_model, node_state,
                        queue_message, send)
 from .store import (ACTIVE_TASK_STATES, FINAL_TASK_STATES, INLINE_REPORT_CHARS, MAX_MESSAGE_CHARS,
@@ -57,8 +57,37 @@ def status(bus: Bus) -> dict:
     return bus.status()
 
 
-def send_message(bus: Bus, who: str, to: str, text: str, task_id: int | None = None, deliver=None) -> dict:
-    m = send(bus, caller(bus, who), canonical(bus, check_address(to)), text, task_id=task_id, deliver=deliver)
+def list_remote_sessions(bus: Bus) -> list[dict]:
+    """Live remote sessions reported by peer devices through a cross-device relay."""
+    return bus.remote_sessions_list()
+
+
+def _hub_authority(bus: Bus) -> str | None:
+    """When configured for hub relay, return the hub's authority device_id (default 'hub'), else None."""
+    from . import remote
+    try:
+        rcfg = remote.load_config(bus.root).get("relay") or {}
+    except (OSError, ValueError):
+        return None
+    if rcfg.get("pathway") == "hub":
+        return rcfg.get("hub_device") or "hub"
+    return None
+
+
+def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=None) -> dict:
+    who = caller(bus, who)
+    if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
+        dev, local = parse_address(to, allow_device=True)
+        if dev is not None and dev != bus.settings.device_id:
+            from . import sync
+            gtask = None
+            if task_id is not None:
+                t_dev, t_num = parse_task_ref(task_id)
+                gtask = f"{t_dev}/{t_num}" if t_dev is not None else bus.task_global_id(bus.task(t_num))
+            row = sync.send_remote_message(bus, who, to, text, task=gtask)
+            return {"id": row["id"], "state": row["state"], "error": row["error"]}
+        to = local
+    m = send(bus, who, canonical(bus, check_address(to)), text, task_id=task_id, deliver=deliver)
     return {"id": m["id"], "state": m["state"], "error": m["error"]}
 
 
@@ -176,7 +205,25 @@ def create_task(bus: Bus, creator: str, to: str, title: str, body: str = "", aft
     """The insert and the start (the reserved wake and its queued message, or the stuck mark) are one
     transaction: a crash or an error between them leaves no task that waits for the sweep to wake it.
     The delivery attempt comes after the commit, as for every change (DESIGN.md 7.6)."""
-    creator, to = caller(bus, creator), canonical(bus, check_address(to))
+    creator = caller(bus, creator)
+    if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
+        dev, local = parse_address(to, allow_device=True)
+        if dev is not None and dev != bus.settings.device_id:
+            from . import sync
+            hub_auth = _hub_authority(bus)
+            if hub_auth and hub_auth != bus.settings.device_id:
+                row = sync.create_remote_task(bus, creator, to, title, body, after, authority=hub_auth)
+                return {"task": None, "queued": row, "authority": hub_auth, "message": None}
+            t = sync.create_remote_task(bus, creator, to, title, body, after)
+            state, ids = bus.deps_state(t)
+            if state == "broken":
+                return {"task": t, "message": None, "waiting_for": ids,
+                        "warning": f"task(s) {ids} already ended without done: this task will not start. Cancel it or re-plan."}
+            if state == "waiting":
+                return {"task": t, "message": None, "waiting_for": ids}
+            return {"task": t, "message": None}
+        to = local
+    to = canonical(bus, check_address(to))
     ev = None
     with bus.tx():  # the insert and the start commit together
         t = bus.create_task(creator, to, title, body, after)
@@ -292,7 +339,7 @@ def read_task(bus: Bus, who: str, task_id) -> dict:
         task_id = t_ref["id"]
     with bus.tx():
         t = bus.task(task_id)
-        if t["creator"] == who:
+        if t["creator"] in bus.actor_aliases(who):
             bus.ack_creator_messages([t["id"]], who)
         t["deps"] = bus.deps_state(t)[0]
     t["report"] = None
@@ -327,7 +374,8 @@ def list_tasks(bus: Bus, who: str, state: str | None = None, mine: bool = False,
         return _project_tasks(bus.list_tasks(state), include_body)
     with bus.tx():  # the read and the ack are one transaction (as in read_task)
         rows = bus.list_tasks(state, who)
-        bus.ack_creator_messages([t["id"] for t in rows if t["creator"] == who], who)
+        aliases = bus.actor_aliases(who)
+        bus.ack_creator_messages([t["id"] for t in rows if t["creator"] in aliases], who)
     return _project_tasks(rows, include_body)
 
 
@@ -729,7 +777,7 @@ def reassign_task(bus: Bus, actor: str, task_id: int, to: str, force: bool = Fal
     pending, finals = [], []
     with bus.tx():
         t = bus.task(task_id)
-        if t["creator"] != actor and not actor.startswith("user:"):
+        if t["creator"] not in bus.actor_aliases(actor) and not actor.startswith("user:"):
             raise BusError(f"only the creator ({t['creator']}) or the user can reassign task {task_id}")
         if t["state"] in FINAL_TASK_STATES:
             raise BusError(f"task {task_id} is already {t['state']}")

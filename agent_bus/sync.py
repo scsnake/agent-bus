@@ -63,6 +63,26 @@ def _check_actor_origin(actor: str, env: dict, label: str) -> None:
         raise BusError(f"{label} {actor!r} does not belong to originating device {env['from_device']!r}")
 
 
+def _check_message_origin(env: dict) -> None:
+    """Bind an inbound message's `from` address to its authenticated `from_device`."""
+    sender = env["from"]
+    if sender == f"{env['from_device']}/bus" or sender.startswith("user:"):
+        return
+    dev, _ = parse_address(sender, allow_device=True)
+    if dev != env["from_device"]:
+        raise BusError(f"message sender {sender!r} does not belong to originating device {env['from_device']!r}")
+
+
+def _envelope_sender(addr: str | None, my_dev: str) -> str:
+    """Return `addr` when it belongs to `my_dev` or is `user:*`, else `f'{my_dev}/bus'`."""
+    if not addr or addr == "bus" or addr == f"{my_dev}/bus":
+        return f"{my_dev}/bus"
+    if addr.startswith("user:"):
+        return addr
+    dev, _ = parse_address(addr, allow_device=True)
+    return addr if dev == my_dev else f"{my_dev}/bus"
+
+
 def _task_snapshot(bus: Bus, t: dict) -> dict:
     return {
         "global_id": bus.task_global_id(t),
@@ -118,16 +138,20 @@ def enqueue_remote_start(bus: Bus, t: dict) -> bool:
     to_dev, _ = parse_address(assignee, allow_device=True)
     gid = bus.task_global_id(t)
     t_fresh = bus.task(t["id"])
+    env_sender = _envelope_sender(t_fresh["creator"], my_dev)
+    wake_txt = _remote_wake_text(gid, t_fresh["title"])
+    if env_sender != t_fresh["creator"]:
+        wake_txt = f"(requested by {t_fresh['creator']}) {wake_txt}"
     bus.enqueue_outbox(make_envelope(
         kind="task_sync", from_device=my_dev, to_device=to_dev,
-        sender=t_fresh["creator"], recipient=assignee,
+        sender=env_sender, recipient=assignee,
         payload=_task_snapshot(bus, t_fresh), task=gid,
         ttl_sec=bus.settings.message_ttl,
     ))
     bus.enqueue_outbox(make_envelope(
         kind="message", from_device=my_dev, to_device=to_dev,
-        sender=t_fresh["creator"], recipient=assignee,
-        payload={"text": _remote_wake_text(gid, t_fresh["title"])}, task=gid,
+        sender=env_sender, recipient=assignee,
+        payload={"text": wake_txt}, task=gid,
         ttl_sec=bus.settings.message_ttl,
     ))
     return True
@@ -296,11 +320,14 @@ def cancel_remote_task(bus: Bus, actor: str, global_id: str, note: str = "", op_
 
 # ---------- relay pump: flush outbox, pull & apply inbound, presence ----------
 
-def flush_outbox(bus: Bus, relay: Relay, limit: int = 50) -> dict:
+def flush_outbox(bus: Bus, relay: Relay, limit: int = 50, renew=None) -> dict:
     """Push due outbox envelopes (uploading referenced report blobs first). Never crashes on offline relay."""
     _require_enabled(bus)
     sent = failed = 0
     for row in bus.outbox_due(limit=limit):
+        if renew is not None and not renew():
+            bus.log("flush_outbox_stopped", why="lock lost")
+            break
         env = row["envelope"]
         try:
             if env.get("blob"):
@@ -351,9 +378,11 @@ def _replay_seen(bus: Bus, my_dev: str, env: dict, seen: dict) -> str:
     return "replayed"
 
 
-def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "default") -> dict:
+def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "default",
+                   allow_devices: set[str] | list[str] | None = None, renew=None) -> dict:
     """Pull inbound envelopes from `relay`, deduplicate atomically inside each tx, apply, and ack."""
     my_dev = _require_enabled(bus)
+    allowed = set(allow_devices) if allow_devices else None
     cursor = bus.relay_cursor_get(relay_name)
     try:
         envs, new_cursor = relay.pull(cursor)
@@ -366,6 +395,10 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
     local_deliveries: list[dict] = []
 
     for raw in envs:
+        if renew is not None and not renew():
+            had_retryable = True
+            bus.log("pull_stopped", why="lock lost")
+            break
         try:
             env = validate_envelope(raw)
         except (BusError, KeyError, TypeError, ValueError) as e:
@@ -376,6 +409,11 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
             continue
         if env["to_device"] != my_dev:
             skipped += 1
+            continue
+        if allowed is not None and env["from_device"] not in allowed:
+            bus.log("envelope_untrusted_device", id=env["id"], from_device=env["from_device"], kind=env["kind"])
+            acked.append(env["id"])
+            rejected += 1
             continue
 
         kind = env["kind"]
@@ -396,6 +434,7 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
 
         try:
             if kind == "message":
+                _check_message_origin(env)
                 _, local_to = parse_address(env["to"], allow_device=True)
                 head = f"{header(env['from'], env['task'])} "
                 text = env["payload"]["text"]
@@ -499,10 +538,14 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                                                 limit=MAX_MESSAGE_CHARS + len(head),
                                             )
                                         elif c_dev and c_dev != my_dev:
+                                            nsender = _envelope_sender(t["owner"], my_dev)
+                                            ntext_r = _short_notice(gid, t["state"], t.get("note") or "")
+                                            if nsender != t["owner"]:
+                                                ntext_r = f"(by {t['owner']}) {ntext_r}"
                                             bus.enqueue_outbox(make_envelope(
                                                 kind="message", from_device=my_dev, to_device=c_dev,
-                                                sender=t["owner"], recipient=t["creator"],
-                                                payload={"text": _short_notice(gid, t["state"], t.get("note") or "")},
+                                                sender=nsender, recipient=t["creator"],
+                                                payload={"text": ntext_r},
                                                 task=gid, ttl_sec=bus.settings.message_ttl,
                                             ))
                                 else:  # task_cancel_req
@@ -603,13 +646,16 @@ def publish_local_presence(bus: Bus, relay: Relay, state_fn=None) -> dict:
     return rec
 
 
-def sync_remote_presence(bus: Bus, relay: Relay) -> int:
+def sync_remote_presence(bus: Bus, relay: Relay, allow_devices: set[str] | list[str] | None = None) -> int:
     """Pull peer presence snapshots from `relay`. Only refreshes `expires_at` when `pub_id` is new."""
     my_dev = _require_enabled(bus)
+    allowed = set(allow_devices) if allow_devices else None
     peers = relay.list_presence()
     count = 0
     for dev, rec in peers.items():
         if dev == my_dev or not isinstance(rec, dict):
+            continue
+        if allowed is not None and dev not in allowed:
             continue
         pub_id = rec.get("pub_id")
         meta_key = f"presence_pub:{dev}"

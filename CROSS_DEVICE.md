@@ -8,7 +8,7 @@ A fresh install runs locally only (`cross_device: false`, `device_id: "local"`).
 
 ## Choose a pathway
 
-When you enable cross-device mode (`bus remote init`, planned for Phase 2), the wizard asks five questions and recommends one relay:
+When you enable cross-device mode (`bus remote init`), the wizard asks five questions and recommends one relay:
 
 | Pathway | Tier | Use when | Latency | Offline catch-up | Report blobs (512 KB) | Third-party sees text |
 |---|---|---|---|---|---|---|
@@ -50,8 +50,8 @@ When you enable cross-device mode (`bus remote init`, planned for Phase 2), the 
 
 - **Phase 0 (Done):** Single service layer, `device_id`, `bus doctor`, and local node/reboot recovery.
 - **Phase 1 (Built):** Cross-device address helpers (`parse_address`, `parse_task_ref`), `envelope.py` v1, `relay/base.py` interface, in-memory `FakeRelay`, authority/mirror schema (`global_id`, `authority`, `version`, `outbox`, `seen_envelopes`, `remote_sessions`, `relay_cursors`), `sync.py`, and sweep integration.
-- **Phase 2 (Next):** `bus remote init`, `bus daemon`, and **Pathway A** self-hosted HTTPS hub.
-- **Phase 3 (Planned):** **Pathway C** encrypted sync folder relay and `age` body encryption.
+- **Phase 2 (Built):** `bus remote init|status|disable`, `bus daemon run|install|uninstall|status`, **Pathway A** self-hosted HTTPS hub (`bus hub init|add-device|revoke-device|serve`) with hub task authority, `allow_devices`, `bus ls`/`bus_list` remote sessions, and `bus doctor` hub/token/clock-skew checks. Live multi-host test pending.
+- **Phase 3 (Next):** **Pathway C** encrypted sync folder relay and `age` body encryption.
 - **Phase 4 (Planned):** Windows logon daemon hardening, **Pathway E** Git relay, and **Pathway F** experimental vendor relays.
 
 See [DESIGN.md](DESIGN.md) section 9 for the full protocol specification.

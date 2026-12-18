@@ -33,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("send", help="send a short message")
     s.add_argument("to")
     s.add_argument("text")
-    s.add_argument("--task", type=int)
+    s.add_argument("--task")
     s = sub.add_parser("inbox", help="unacknowledged messages to --as")
     s.add_argument("--ack", action="store_true", help="mark the returned messages as read")
     s = sub.add_parser("ack", help="acknowledge a message to --as (after you acted on it)")
@@ -102,20 +102,20 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--body-file", type=Path)
     c.add_argument("--after", type=int, nargs="+", default=[], help="task ids that must be done first")
     g = t.add_parser("get")
-    g.add_argument("id", type=int)
+    g.add_argument("id")
     ls = t.add_parser("list")
     ls.add_argument("--state")
     ls.add_argument("--mine", action="store_true", help="only tasks of --as (acks their reports)")
     ls.add_argument("--full", dest="include_body", action="store_true", help="include full task body")
     cl = t.add_parser("claim")
-    cl.add_argument("id", type=int)
+    cl.add_argument("id")
     u = t.add_parser("update")
-    u.add_argument("id", type=int)
+    u.add_argument("id")
     u.add_argument("state", choices=("running", "blocked", "done", "failed"))
     u.add_argument("--note", default="")
     u.add_argument("--report-file", type=Path)
     x = t.add_parser("cancel")
-    x.add_argument("id", type=int)
+    x.add_argument("id")
     x.add_argument("--note", default="")
     x = t.add_parser("reassign", help="give a task to another session; a started task needs --force")
     x.add_argument("id", type=int)
@@ -136,6 +136,64 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--apply", action="store_true", help="do the safe fixes: prune gone nodes, unassign headless workers")
     k = sub.add_parser("gc", help="manual cleanup: report folders with no task. Dry run unless --apply")
     k.add_argument("--apply", action="store_true")
+
+    # Cross-device (DESIGN.md 9.6, 9.8 Phase 2): default off.
+    rm = sub.add_parser("remote", help="cross-device relay setup (default off): init, status, disable").add_subparsers(
+        dest="rcmd", required=True)
+    ri = rm.add_parser("init", help="guided cross-device setup (dry run unless --apply)")
+    ri.add_argument("--pathway", choices=("hub", "folder", "git", "claude-rc"))
+    ri.add_argument("--device", help="unique device id (a-z, 0-9, '-', not 'local')")
+    ri.add_argument("--hub-url", help="HTTPS hub URL (https://<host>:<port>)")
+    ri.add_argument("--token", help="device bearer token from `bus hub add-device`")
+    ri.add_argument("--token-file", type=Path, help="read bearer token from file instead of argv")
+    ri.add_argument("--cafile", help="hub TLS certificate or CA bundle path")
+    ri.add_argument("--folder", help="shared synced folder path (folder pathway)")
+    ri.add_argument("--encrypt", dest="encrypt", action="store_true", default=None)
+    ri.add_argument("--no-encrypt", dest="encrypt", action="store_false")
+    ri.add_argument("--allow-device", action="append", default=[], dest="allow_devices",
+                    help="restrict inbound envelopes to listed device IDs (repeatable)")
+    ri.add_argument("--allow-http", action="store_true", help="allow plain http:// on loopback only (testing)")
+    ri.add_argument("--always-on-host", action="store_true", help="Q1: always-on host on private network")
+    ri.add_argument("--shared-folder", action="store_true", help="Q2: shared synced folder available")
+    ri.add_argument("--third-party-cloud", action="store_true", help="Q3: synced by third-party cloud")
+    ri.add_argument("--private-git", action="store_true", help="Q4: private Git repo available")
+    ri.add_argument("--claude-account", action="store_true", help="Q5: Claude Remote Control available")
+    ri.add_argument("--apply", action="store_true")
+    rm.add_parser("status", help="show current cross-device mode and relay config")
+    rd = rm.add_parser("disable", help="turn cross-device mode off cleanly (dry run unless --apply)")
+    rd.add_argument("--apply", action="store_true")
+
+    hb = sub.add_parser("hub", help="self-hosted HTTPS hub server (Pathway A)").add_subparsers(dest="hcmd", required=True)
+    hi = hb.add_parser("init", help="initialize hub.db, TLS cert/key, and hub.json (dry run unless --apply)")
+    hi.add_argument("--dir", type=Path, dest="hub_dir")
+    hi.add_argument("--host", default="127.0.0.1")
+    hi.add_argument("--port", type=int, default=8765)
+    hi.add_argument("--allow-public", action="store_true")
+    hi.add_argument("--apply", action="store_true")
+    ha = hb.add_parser("add-device", help="register or rotate a device bearer token (printed once)")
+    ha.add_argument("device_id")
+    ha.add_argument("--dir", type=Path, dest="hub_dir")
+    hr = hb.add_parser("revoke-device", help="revoke a device bearer token")
+    hr.add_argument("device_id")
+    hr.add_argument("--dir", type=Path, dest="hub_dir")
+    hl = hb.add_parser("list-devices", help="list registered hub devices")
+    hl.add_argument("--dir", type=Path, dest="hub_dir")
+    hs = hb.add_parser("serve", help="run the HTTPS hub server")
+    hs.add_argument("--dir", type=Path, dest="hub_dir")
+    hs.add_argument("--host")
+    hs.add_argument("--port", type=int)
+    hs.add_argument("--allow-public", action="store_true")
+    hs.add_argument("--allow-http", action="store_true")
+
+    dm = sub.add_parser("daemon", help="cross-device sync daemon: run, install, uninstall, status").add_subparsers(
+        dest="dcmd", required=True)
+    dr = dm.add_parser("run", help="run the sync daemon in the foreground")
+    dr.add_argument("--interval", type=float, default=2.0)
+    dr.add_argument("--presence-every", type=float, default=30.0)
+    dr.add_argument("--once", action="store_true", help="run one sync cycle and exit")
+    for act in ("install", "uninstall", "status"):
+        da = dm.add_parser(act, help=f"{act} OS service for the sync daemon (dry run unless --apply)")
+        da.add_argument("--apply", action="store_true")
     return p
 
 
@@ -240,7 +298,8 @@ def recover_text(r: dict) -> str:
     return "\n".join(out)
 
 
-def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = ()) -> str:
+def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = (),
+              remote_sessions: list[dict] = ()) -> str:
     """The groups: each orchestrator with its workers, then the unassigned workers."""
     by = {n["name"]: n for n in nodes}
 
@@ -267,7 +326,100 @@ def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = ()) -> str:
     if not nodes:
         out.append("no nodes: run `bus lead` or `bus join` in an agent session")
     out += unjoined_text(list(not_joined))
+    if remote_sessions:
+        out.append("remote sessions:")
+        for r in remote_sessions:
+            addr = f"{r['device']}/{r['address']}"
+            out.append(f"   {addr:<24} {r.get('kind') or '-':<6} {r.get('role') or '-':<12} "
+                       f"{r.get('state') or '-':<8} {short_path(r.get('cwd'))}")
     return "\n".join(out)
+
+
+def _task_ref(val: str | int | None):
+    if val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    return int(val) if val.isdigit() else val
+
+
+def _ask_yes_no(prompt: str) -> bool:
+    ans = input(f"{prompt} [y/N]: ").strip().lower()
+    return ans in ("y", "yes")
+
+
+def _run_remote(a, root: Path) -> int:
+    from . import remote
+    if a.rcmd == "status":
+        out(remote.remote_status(root))
+        return 0
+    if a.rcmd == "disable":
+        out(remote.disable_remote(root, apply=a.apply))
+        return 0
+    # init
+    if not a.pathway:
+        if sys.stdin.isatty() and not any((a.always_on_host, a.shared_folder, a.third_party_cloud,
+                                           a.private_git, a.claude_account)):
+            q1 = _ask_yes_no("Q1. Do you have an always-on host on a private network (Tailscale/WireGuard/LAN)?")
+            q2 = False if q1 else _ask_yes_no("Q2. Do your devices share a synced folder (Syncthing/Dropbox/Drive/OneDrive/iCloud)?")
+            q3 = _ask_yes_no("Q3. Is that folder synced by a third-party cloud service?") if q2 else False
+            q4 = False if (q1 or q2) else _ask_yes_no("Q4. Can all devices push/pull a private Git repo?")
+            q5 = False if (q1 or q2 or q4) else _ask_yes_no("Q5. Do all devices run Claude Code on the same account with Remote Control?")
+            rec = remote.recommend_pathway(q1, q2, q3, q4, q5)
+        else:
+            rec = remote.recommend_pathway(a.always_on_host, a.shared_folder, a.third_party_cloud,
+                                           a.private_git, a.claude_account)
+        out({"recommendation": rec, "next": "run `bus remote init --pathway <choice> ... --apply`"})
+        return 0
+    if a.token and a.token_file:
+        raise BusError("pass either --token or --token-file, not both")
+    tok = a.token
+    if a.token_file:
+        tok = a.token_file.expanduser().read_text(encoding="utf-8").strip()
+    plan = remote.plan_init(
+        root, pathway=a.pathway, device_id=a.device, hub_url=a.hub_url, token=tok,
+        cafile=a.cafile, folder_path=a.folder, encrypt=a.encrypt,
+        allow_devices=a.allow_devices, allow_http=a.allow_http,
+    )
+    if a.apply:
+        out(remote.apply_init(plan))
+    else:
+        shown = {k: v for k, v in plan.items() if k != "_token"}
+        shown["dry_run"] = "nothing changed: add --apply to write config.json"
+        out(shown)
+    return 0
+
+
+def _run_hub(a, root: Path) -> int:
+    from . import hub
+    hdir = Path(a.hub_dir).expanduser() if a.hub_dir else (root / "hub")
+    if a.hcmd == "init":
+        out(hub.init_hub(hdir, host=a.host, port=a.port, allow_public=a.allow_public, apply=a.apply))
+        return 0
+    if a.hcmd in ("add-device", "revoke-device", "list-devices"):
+        store = hub.HubStore(hdir)
+        try:
+            if a.hcmd == "add-device":
+                res = store.auth.add_device(a.device_id)
+                res["note"] = "save this token once; the hub stores only its SHA-256 hash"
+                out(res)
+            elif a.hcmd == "revoke-device":
+                out({"device_id": a.device_id, "revoked": store.auth.revoke_device(a.device_id)})
+            else:
+                out({"devices": store.auth.list_devices()})
+        finally:
+            store.close()
+        return 0
+    # serve
+    srv = hub.make_hub_server(hdir, host=a.host, port=a.port, allow_public=a.allow_public, allow_http=a.allow_http)
+    try:
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+    finally:
+        srv.server_close()
+    return 0
 
 
 def auto_sender(b: Bus) -> str:
@@ -288,6 +440,25 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         r = doctor.run(bus.root if bus else None, apply=a.apply)
         out(r)
         return 0 if r["ok"] else 1
+    if a.cmd in ("remote", "hub") or (a.cmd == "daemon" and a.dcmd != "run"):
+        from .store import bus_dir
+        root = bus.root if bus else bus_dir()
+        try:
+            if a.cmd == "remote":
+                return _run_remote(a, root)
+            if a.cmd == "hub":
+                return _run_hub(a, root)
+            from . import daemon
+            p = daemon.plan(a.dcmd)
+            if a.apply or a.dcmd == "status":
+                p["results"] = daemon.apply({**p, "write": {}, "delete": []} if a.dcmd == "status" else p)
+            else:
+                p["dry_run"] = "nothing changed: add --apply to do this"
+            out(p)
+            return 0
+        except (BusError, OSError) as e:
+            print(f"bus: {e}", file=sys.stderr)
+            return 1
     b = bus or Bus()  # a Bus that run() opened, run() closes (the caller closes its own)
     try:
         if a.cmd not in ("sweep", "gc", "agy-capture", "whoami") and not (a.cmd == "recover" and not a.apply):
@@ -310,7 +481,14 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             out(ops.whoami(b, shell_identity(b)))
         elif a.cmd == "ls":
             nodes, other = ops.list_nodes(b), ops.unjoined(b)
-            out({"nodes": nodes, "not_joined": other}) if a.json else print(tree_text(b, nodes, other))
+            rem = ops.list_remote_sessions(b) if b.settings.cross_device else []
+            if a.json:
+                res = {"nodes": nodes, "not_joined": other}
+                if b.settings.cross_device:
+                    res["remote_sessions"] = rem
+                out(res)
+            else:
+                print(tree_text(b, nodes, other, rem))
         elif a.cmd == "adopt":
             names = {}
             for x in a.name:
@@ -356,7 +534,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         elif a.cmd == "status":
             out(ops.status(b))
         elif a.cmd == "send":
-            out(ops.send_message(b, who, a.to, a.text, task_id=a.task, deliver=deliver))
+            out(ops.send_message(b, who, a.to, a.text, task_id=_task_ref(a.task), deliver=deliver))
         elif a.cmd == "inbox":
             out(ops.inbox(b, who, ack=a.ack))
         elif a.cmd == "ack":
@@ -366,18 +544,27 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
                 body = a.body_file.read_text(encoding="utf-8") if a.body_file else a.body
                 out(ops.create_task(b, who, a.to, a.title, body, a.after, deliver=deliver))
             elif a.tcmd == "get":
-                out(ops.read_task(b, who, a.id))
+                out(ops.read_task(b, who, _task_ref(a.id)))
             elif a.tcmd == "list":
                 out(ops.list_tasks(b, who, a.state, a.mine, include_body=a.include_body))
             elif a.tcmd == "claim":
-                out(ops.claim_task(b, who, a.id))
+                out(ops.claim_task(b, who, _task_ref(a.id)))
             elif a.tcmd == "update":
                 report = a.report_file.read_text(encoding="utf-8") if a.report_file else None
-                out(ops.update_task(b, who, a.id, a.state, a.note, report, deliver=deliver))
+                out(ops.update_task(b, who, _task_ref(a.id), a.state, a.note, report, deliver=deliver))
             elif a.tcmd == "cancel":
-                out(ops.cancel_task(b, who, a.id, a.note, deliver=deliver))
+                out(ops.cancel_task(b, who, _task_ref(a.id), a.note, deliver=deliver))
             elif a.tcmd == "reassign":
                 out(ops.reassign_task(b, who, a.id, a.to, a.force, deliver=deliver))
+        elif a.cmd == "daemon":
+            from . import daemon
+            relay, rcfg = daemon.relay_from_config(b.root)
+            allow = rcfg.get("allow_devices")
+            if a.once:
+                out(daemon.run_once(b, relay, deliver=deliver, allow_devices=allow))
+            else:
+                out(daemon.run_loop(b, relay, interval=a.interval, presence_every=a.presence_every,
+                                    deliver=deliver, allow_devices=None, install_signals=True))
         elif a.cmd == "sweep":
             acts = run_sweep(b, deliver=deliver, dry_run=a.dry_run)
             if not a.quiet:

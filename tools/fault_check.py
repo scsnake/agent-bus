@@ -20,7 +20,7 @@ F = [
  ("2 bounce conditional", "agent_bus/sweep.py", "cur.rowcount != 1:\n                continue  # acked or", "False:\n                continue  # acked or", "test_2_bounce"),
  ("3 hard limit any liveness", "agent_bus/sweep.py", "(alive is None and now - t[\"lease_until\"] > s.orphan_hard)", "(now - t[\"lease_until\"] > s.orphan_hard)", "test_3_"),
  ("4 no start recovery", "agent_bus/sweep.py", "        events = start_ready(bus)", "        events = []", "test_4_"),
- ("5 read/ack not in tx", "agent_bus/ops.py", "    with bus.tx():\n        t = bus.task(task_id)\n        if t[\"creator\"] == who:", f"    with {NULL}:\n        t = bus.task(task_id)\n        if t[\"creator\"] == who:", "test_5_"),
+ ("5 read/ack not in tx", "agent_bus/ops.py", "    with bus.tx():\n        t = bus.task(task_id)\n        if t[\"creator\"] in bus.actor_aliases(who):", f"    with {NULL}:\n        t = bus.task(task_id)\n        if t[\"creator\"] in bus.actor_aliases(who):", "test_5_"),
  ("6 wake not reserved", "agent_bus/store.py", "WHERE id=? AND state='queued' AND woken_at IS NULL", "WHERE id=? AND state='queued'", "test_6_"),
  ("7 notice not cut", "agent_bus/delivery.py", "        text = text[:MAX_MESSAGE_CHARS - len(CUT_MARK)] + CUT_MARK", "        pass", "test_7_full_length_cancel"),
  ("7 ops note not cut", "agent_bus/ops.py", "                short = note if len(note) <= room else note[:room] + CUT_MARK", "                short = note", "test_7_full_length_note"),
@@ -224,7 +224,7 @@ F = [
  ("b reassigned task not woken", "agent_bus/ops.py", "        ev = _start(bus, bus.reassign_queued(t[\"id\"], to))", "        ev = None; bus.reassign_queued(t[\"id\"], to)", "test_b_rm_reassign"),
  ("b started task not cancelled", "agent_bus/ops.py", "    _cancel_tx(bus, actor, t[\"id\"], f\"reassigned to {to} by {actor}\", pending)\n", "", "test_b_task_reassign"),
  ("b started task without force", "agent_bus/ops.py", "    if t[\"state\"] != \"queued\" and not force:", "    if False:", "test_b_task_reassign"),
- ("b reassign by anyone", "agent_bus/ops.py", "    if t[\"creator\"] != actor and not actor.startswith(\"user:\"):", "    if False:", "test_b_task_reassign"),
+ ("b reassign by anyone", "agent_bus/ops.py", "    if t[\"creator\"] not in bus.actor_aliases(actor) and not actor.startswith(\"user:\"):", "    if False:", "test_b_task_reassign"),
  ("b removed lead keeps workers", "agent_bus/store.py", "            self.db.execute(\"UPDATE nodes SET lead = NULL WHERE lead = ?\", (name,))\n", "", "test_b_rm_orchestrator"),
  ("b removed node not archived", "agent_bus/store.py", "            self.after_tx(commit=lambda: self._archive_line(rec))", "            pass", "test_b_rm_reassign"),
  ("b removed node liveness unknown", "agent_bus/delivery.py", "removed (bus rm --force): its tasks are orphaned at lease end\n                return False", "removed (bus rm --force): its tasks are orphaned at lease end\n                return None", "test_b_removed_node_is_gone"),
@@ -320,6 +320,18 @@ F = [
  ("tm3 allows outsider team name", "agent_bus/ops.py", "    if not (actor.startswith(\"user:\") or actor == _addr(node)\n            or (actor_node is not None and actor_node.get(\"lead\") == node[\"name\"])):", "    if False:", "test_tm3_validation_and_permissions"),
  ("tm3 allows worker as team lead", "agent_bus/ops.py", "    if node[\"role\"] != \"orchestrator\":\n        raise BusError(f\"@{node['name']} is a {node['role']}, not an orchestrator\")", "    if False:\n        raise BusError(f\"@{node['name']} is a {node['role']}, not an orchestrator\")", "test_tm3_validation_and_permissions"),
  ("tm4 demote keeps team_name", "agent_bus/ops.py", "        cols = {\"role\": role, \"lead\": new_lead}\n        if role == \"worker\":\n            cols[\"team_name\"] = None", "        cols = {\"role\": role, \"lead\": new_lead}\n        if False:\n            cols[\"team_name\"] = None", "test_tm4_demoting_orchestrator"),
+ # Cross-device Phase 2 (hub, remote init, daemon, allow_devices, doctor).
+ ("p2 hub accepts public IP", "agent_bus/hub/server.py", "        if not _is_private_ip(ip):", "        if False:", "test_p2_hub_security_and_cleanup"),
+ ("p2 hub accepts spoofed sender", "agent_bus/hub/board.py", "    if env[\"from_device\"] != auth_device:", "    if False:", "test_p2_hub_security_and_cleanup"),
+ ("p2 hub accepts spoofed from", "agent_bus/hub/board.py", "    if dev != auth_device:", "    if False:", "test_p2_hub_security_and_cleanup"),
+ ("p2 hub accepts revoked token", "agent_bus/hub/auth.py", "SELECT device_id, token_hash FROM hub_devices WHERE revoked_at IS NULL", "SELECT device_id, token_hash FROM hub_devices WHERE 1=1", "test_p2_hub_security_and_cleanup"),
+ ("p2 hub skips presence expiry", "agent_bus/hub/board.py", "                \" WHERE d.revoked_at IS NULL AND p.updated_at >= ?\"", "                \" WHERE 1=1 AND (? IS NOT NULL)\"", "test_p2_hub_security_and_cleanup"),
+ ("p2 remote allows plain http", "agent_bus/remote.py", "        if parsed.scheme == \"http\":\n            if not allow_http or parsed.hostname not in LOOPBACK_HOSTS:", "        if False:\n            if not allow_http or parsed.hostname not in LOOPBACK_HOSTS:", "test_p2_remote_init_dry_run_apply_and_disable"),
+ ("p2 allow_devices bypassed", "agent_bus/sync.py", "        if allowed is not None and env[\"from_device\"] not in allowed:", "        if False:", "test_p2_allow_devices_rejects_unlisted_peer"),
+ ("p2 doctor ignores clock skew", "agent_bus/doctor.py", "        elif abs(skew) > 60:", "        elif False:", "test_p2_doctor_checks_hub_skew_token_mode_and_auth"),
+ ("p2 daemon ignores lock", "agent_bus/daemon.py", "    if not bus.lock_acquire(\"daemon\", owner):", "    if False:", "test_p2_daemon_lock_disable_and_service_plans"),
+ ("p2 daemon ignores disable", "agent_bus/daemon.py", "                    if not fresh.cross_device:", "                    if False:", "test_p2_daemon_lock_disable_and_service_plans"),
+ ("p2 hub relay skips TLS check", "agent_bus/relay/hub.py", "            ctx = ssl.create_default_context(cafile=ca)", "            ctx = ssl._create_unverified_context()", "test_p2_loopback_https_hub_authority_sleeping_creator_and_512kb_blob"),
 ]
 import os
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")

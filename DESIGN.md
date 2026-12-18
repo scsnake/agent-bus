@@ -918,6 +918,8 @@ Status 2026-12-18: built and verified on macOS (`address.py` cross-device helper
 
 **Phase 2: the device daemon and relay A (hub).**
 
+Status 2026-12-18: built and verified on macOS (`remote.py`, `hub/{auth,board,server}.py`, `relay/hub.py`, `daemon.py`, CLI `bus remote|hub|daemon`, `bus ls`/`bus_list` remote sessions, `doctor.py` cross-device health checks, `tests/test_cross_device_p2.py`, and `p2*` fault rows; live multi-host test pending).
+
 - `agent_bus/daemon.py`: one process per bus folder (a lock row with PID and start time). It runs the outbox sender, the relay reader with local delivery, the presence publisher and the sweep. Commands: `bus daemon run`, `bus daemon install|uninstall|status`, built on `timer.py` (launchd, a systemd user service, a Windows logon task).
 - `agent_bus/relay/hub.py`: an HTTPS client with `Authorization: Bearer <device token>`. TLS checks the system CAs, or a CA or certificate pin from the config. Backoff with jitter while offline; the outbox is sent on reconnect.
 - `agent_bus/hub/` (`server.py`, `auth.py`, `board.py`): HTTPS only. It listens only on the address in its config, and refuses `0.0.0.0` unless the user adds a flag, with a warning. It holds the true rows of cross-device tasks, one queue per device, the report blobs (deleted with their task) and presence. Device tokens are stored as SHA-256 hashes. Commands: `bus hub init`, `bus hub add-device <id>`, `bus hub revoke-device <id>`, `bus hub serve`.
