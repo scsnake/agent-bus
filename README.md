@@ -6,7 +6,7 @@ A local task bus between AI coding agent sessions: **Claude Code**, **Codex CLI*
 
 One session gives a task to another session. The worker claims the task, does the work and reports the result. The bus wakes each session when it has something to do. You do not type into the other terminal.
 
-> **Status: early proof of concept (0.1.0).** Tested on macOS, with Claude Code 2.1.337, Codex CLI 0.174.0 and agy 1.5.25. On Linux (Ubuntu, kernel 6.8), the tests, the build, the systemd timer, and live tasks to all three CLIs pass (DESIGN.md section 7.11). On Windows 10 (22H2), the tests and a live test with all three CLIs pass (DESIGN.md section 10). Windows 11 is not tested yet. The send methods use features that are new, hidden or internal in each CLI (see [Limits](#limits)). They can change in any CLI update.
+> **Status: v0.1.0 (ready for real use on macOS, Linux, and Windows 10).** Tested on macOS, Ubuntu Linux (kernel 6.8), and Windows 10 (22H2) with Claude Code, Codex CLI, and agy (DESIGN.md sections 7.11 and 10). Optional cross-device mode is off by default; Tailscale/private-network HTTPS hub (Pathway A) is verified live between macOS and Linux, and encrypted sync folder (Pathway C) is built and tested. Windows 11 is not tested yet. The local send methods use CLI features that are new, hidden, or internal (see [Limits](#limits)), so CLI updates can affect them.
 
 ## Quick start
 
@@ -182,10 +182,10 @@ Each worker gets a wake message. It calls `task_claim`, does the work, and calls
 | `task_claim` | Claim a queued task that was given to you, return its `title` and `body`, and acknowledge the wake in one call |
 | `task_update` | Report: `running`, `blocked`, `done` or `failed`, with a note and an optional long report |
 | `task_cancel` | Cancel a task that you created. The worker is told to stop |
-| `bus_list` | List the nodes as groups: role, lead, state now, open tasks |
+| `bus_list` | List the nodes as groups (`role`, `lead`, `state`, `open_tasks`), plus `remote_sessions` when cross-device mode is on |
 | `bus_join` | Join the bus as `@name` (role worker or orchestrator). For a shell that cannot run `bus join` |
 | `bus_leave` | This session leaves the bus (`reassign`, `cancel` or `force` for its open tasks) |
-| `bus_node` | Show, rename, move, end or remove a node |
+| `bus_node` | Show, rename, move, name team (`team`), end or remove a node |
 
 Each tool accepts `me`, used only when the server cannot detect the session's address (Codex, or an ambiguous multi-conversation agy process). To save context tokens, MCP `tools/list` returns compact per-agent schemas (Claude omits `me` and the shell-fallback tools `bus_join`, `bus_leave` and `bus_node`, since Claude detects its own address and runs `bus` in its shell) and MCP `initialize` returns concise workflow `instructions`.
 
@@ -204,6 +204,19 @@ bus sweep --dry-run             # show what the sweep would do
 bus gc                          # report folders with no task (dry run)
 bus doctor                      # check settings, folder access, bus.db, nodes, the timer, the CLIs and their bus setup
 bus doctor --apply              # also the safe fixes: remove gone nodes, unassign workers whose lead is gone
+```
+
+### Cross-device (optional, off by default)
+
+A fresh install runs locally only (`cross_device: false`, `device_id: "local"`). When you want sessions on two machines (for example a laptop and an always-on server on Tailscale) to share tasks and 512 KB reports, see [CROSS_DEVICE.md](CROSS_DEVICE.md) for the step-by-step Tailscale Hub and encrypted Sync Folder guides.
+
+```sh
+bus remote init                 # 5-question wizard (dry run unless --apply)
+bus remote status               # show current cross-device mode and relay
+bus remote disable --apply      # return to local-only mode cleanly
+bus hub init --host <private-ip> --port 8795 --apply
+bus hub install --apply         # background hub service (systemd / launchd)
+bus daemon install --apply      # background sync daemon (systemd / launchd)
 ```
 
 ### Agent hooks (optional)
@@ -294,7 +307,8 @@ Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are i
 | `argv_text` | `"pointer"` | Codex and agy sends: `"pointer"` puts only the sender, ids, recipient address and action (`task_claim`, `task_get` or `bus_inbox(ack=true)`) in the command arguments, with no message text. `"full"` puts the whole text there (see [Security](#security)) |
 | `keep_gone_nodes` | 172800 | Remove a node this long after its session ended (Codex: after its last bus call), when no open task names it |
 | `reboot_grace` | 900 | After a host reboot (detected from OS boot ID), pause task orphaning and queued-message bounces for this many seconds so sessions have time to restore |
-| `device_id` | `"local"` | This device's name for cross-device delivery (not used yet). 1 to 32 of `a`–`z`, `0`–`9` and `-`, not `-` first |
+| `device_id` | `"local"` | This device's name for cross-device delivery (`1` to `32` of `a`–`z`, `0`–`9` and `-`, not `-` first). Pick a unique name other than `"local"` when enabling cross-device mode |
+| `cross_device` | `false` | Enable cross-device relays and `<device>/@name` addressing (default off; manage via `bus remote init` / `bus remote disable`) |
 
 Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AGENT_BUS_TIMER=0` (no sweep timer in the MCP server).
 
@@ -315,7 +329,7 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 - **Do not rename a Claude worker during a task.** The bus stores the address `claude:<name>` in the task. After `/rename`, the session gets a new address, but the task still has the old one. The worker's `task_update` calls then fail, its inbox misses messages to the old name, and the sweep can orphan the task. Rename a session only when it owns no open task.
 - **Codex liveness is unknown.** A Codex task is orphaned only `orphan_hard` (1 h) after its lease ends.
 - **Approvals.** In default permission modes, each bus tool call can ask for approval. Unattended teams need an allow-list for the `agent-bus` tools.
-- **Not built yet:** an install and uninstall script, the version checks of `bus doctor` (DESIGN.md section 1.1, rule 5), a sender allow list (rule 6), starting new sessions from the bus (`bus spawn`, section 8.2), cross-device delivery (section 9), worktrees for parallel edits, and loop limits.
+- **Not built yet:** an install and uninstall script, the version checks of `bus doctor` (DESIGN.md section 1.1, rule 5), a sender allow list for local messages (rule 6; cross-device relays already support `allow_devices`), starting new sessions from the bus (`bus spawn`, section 8.2), cross-device Phase 4 relays (Git outbox, experimental vendor relays, and Windows logon daemon automation), worktrees for parallel edits, and loop limits.
 
 ## Uninstall
 
@@ -328,10 +342,12 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 
    For agy, delete the `agent-bus` entry from `~/.gemini/config/mcp_config.json` (and from `~/.gemini/config/hooks.json` if you added the `agy-pre` hook). If you added Claude worker hooks, remove them from `~/.claude/settings.json`.
 
-2. If you installed the OS timer, remove it:
+2. If you installed any OS services (timer, sync daemon, or hub), remove them:
 
    ```sh
    bus timer uninstall --apply
+   bus daemon uninstall --apply
+   bus hub uninstall --apply
    ```
 
 3. Remove the commands: `uv tool uninstall agent-bus`.

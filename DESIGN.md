@@ -918,7 +918,7 @@ Status 2026-12-18: built and verified on macOS (`address.py` cross-device helper
 
 **Phase 2: the device daemon and relay A (hub).**
 
-Status 2026-12-18: built and verified on macOS (`remote.py`, `hub/{auth,board,server}.py`, `relay/hub.py`, `daemon.py`, CLI `bus remote|hub|daemon`, `bus ls`/`bus_list` remote sessions, `doctor.py` cross-device health checks, `tests/test_cross_device_p2.py`, and `p2*` fault rows; live multi-host test pending).
+Status 2026-12-18: built and verified on macOS and live over Tailscale between macOS and Ubuntu Linux (`remote.py`, `hub/{auth,board,server,service}.py`, `relay/hub.py`, `daemon.py`, CLI `bus remote|hub|daemon`, `bus ls`/`bus_list` remote sessions, `doctor.py` cross-device health checks, `tests/test_cross_device_p2.py`, and `p2*` fault rows). Live Tailscale test passed: hub bound strictly to tailnet IP (loopback and LAN refused), `bus doctor` green on both hosts (+0.5–0.9 s skew), bidirectional presence synced, sleeping-laptop task claimed and completed with a 512 KB report blob verified by SHA-256 (~340–420 ms round-trip). Windows live test pending (Phase 4).
 
 - `agent_bus/daemon.py`: one process per bus folder (a lock row with PID and start time). It runs the outbox sender, the relay reader with local delivery, the presence publisher and the sweep. Commands: `bus daemon run`, `bus daemon install|uninstall|status`, built on `timer.py` (launchd, a systemd user service, a Windows logon task).
 - `agent_bus/relay/hub.py`: an HTTPS client with `Authorization: Bearer <device token>`. TLS checks the system CAs, or a CA or certificate pin from the config. Backoff with jitter while offline; the outbox is sent on reconnect.

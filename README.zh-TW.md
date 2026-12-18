@@ -6,7 +6,7 @@
 
 一個工作階段把任務交給另一個工作階段。接手的一方認領任務、完成工作，再回報結果。有事要做時，匯流排會喚醒該工作階段。你不必切到另一個終端機打字。
 
-> **狀態：早期概念驗證（0.1.0）。** 在 macOS 上測試過，版本為 Claude Code 2.1.337、Codex CLI 0.174.0、agy 1.5.25。在 Linux（Ubuntu，kernel 6.8）上，測試、建置、systemd 計時器，以及對三個 CLI 的實機任務都通過（見 DESIGN.md 第 7.11 節）。在 Windows 10（22H2）上，測試與三個 CLI 的實機測試都通過（見 DESIGN.md 第 10 節）。尚未在 Windows 11 上測試。傳送方式用到各 CLI 中新加入、隱藏或內部的功能（見[限制](#限制)），任何一次 CLI 更新都可能讓它失效。
+> **狀態：v0.1.0（已在 macOS、Linux 與 Windows 10 上實測可用）。** 已在 macOS、Ubuntu Linux（kernel 6.8）與 Windows 10（22H2）上測試 Claude Code、Codex CLI 與 agy（見 DESIGN.md 第 7.11 與第 10 節）。跨裝置模式預設關閉；Tailscale／私有網路 HTTPS Hub（路徑 A）已通過 macOS 與 Linux 實機測試，加密同步資料夾（路徑 C）已完成實作與測試。尚未在 Windows 11 上測試。本機傳送方式用到各 CLI 較新、隱藏或內部的功能（見[限制](#限制)），CLI 更新可能會造成變動。
 
 ## 快速開始
 
@@ -182,10 +182,10 @@ agy：在新的對話中，`bus join` 會請代理先執行 `bus agy-capture`。
 | `task_claim` | 認領指派給你、尚在佇列中的任務，同時回傳 `title` 與 `body` 並確認喚醒訊息 |
 | `task_update` | 回報 `running`、`blocked`、`done` 或 `failed`，附註記與可選的長報告 |
 | `task_cancel` | 取消你建立的任務，並通知執行者停止 |
-| `bus_list` | 以群組列出節點：角色、協調者、目前狀態、未結束的任務 |
+| `bus_list` | 以群組列出節點（角色、協調者、目前狀態、未結束的任務），開啟跨裝置模式時一併列出 `remote_sessions` |
 | `bus_join` | 以 `@name` 加入匯流排（執行者或協調者）。給無法執行 `bus join` 的 shell 用 |
 | `bus_leave` | 此工作階段離開匯流排（未結束的任務用 `reassign`、`cancel` 或 `force` 處理） |
-| `bus_node` | 顯示、改名、移動、結束或移除節點 |
+| `bus_node` | 顯示、改名、移動、設定團隊名稱（`team`）、結束或移除節點 |
 
 每個工具也接受 `me`，只在伺服器無法偵測工作階段位址時使用（Codex，或無法消歧的多對話 agy 程序）。為了節省 context token，MCP `tools/list` 會依代理回傳精簡後的 schema（Claude 會省略 `me` 與 shell 備用工具 `bus_join`、`bus_leave`、`bus_node`，因為 Claude 能自行偵測位址並在 shell 執行 `bus`），MCP `initialize` 也會回傳精簡的工作流程 `instructions`。
 
@@ -204,6 +204,19 @@ bus sweep --dry-run             # 顯示清理程序會做什麼
 bus gc                          # 沒有對應任務的報告資料夾（試跑）
 bus doctor                      # 檢查設定、資料夾權限、bus.db、節點、計時器、各 CLI 與其匯流排設定
 bus doctor --apply              # 另外做安全的修正：移除已結束的節點、把協調者已結束的執行者設為未分組
+```
+
+### 跨裝置模式（選用，預設關閉）
+
+全新安裝一律只在單機運作（`cross_device: false`、`device_id: "local"`）。需要讓兩台電腦（例如筆電與 Tailscale 上的常駐伺服器）互相分派任務並傳送 512 KB 報告時，請見 [CROSS_DEVICE.md](CROSS_DEVICE.md) 的 Tailscale Hub 與加密同步資料夾指南。
+
+```sh
+bus remote init                 # 五題引導精靈（未加 --apply 只預覽）
+bus remote status               # 檢視目前跨裝置狀態與中繼設定
+bus remote disable --apply      # 關閉跨裝置並安全回到單機模式
+bus hub init --host <私有IP> --port 8795 --apply
+bus hub install --apply         # 安裝背景 Hub 服務（systemd / launchd）
+bus daemon install --apply      # 安裝背景同步常駐程式（systemd / launchd）
 ```
 
 ### 代理 hooks（選用）
@@ -294,7 +307,8 @@ bus doctor --apply              # 另外做安全的修正：移除已結束的�
 | `argv_text` | `"pointer"` | 傳給 Codex 與 agy 的內容：`"pointer"` 只在命令參數中放寄件者、編號、收件者位址與對應動作（`task_claim`、`task_get` 或 `bus_inbox(ack=true)`），不含訊息本文；`"full"` 放入全文（見[安全](#安全)） |
 | `keep_gone_nodes` | 172800 | 節點的工作階段結束後（Codex：最後一次呼叫匯流排後）經過這段時間，且沒有未結束任務提到它，就移除 |
 | `reboot_grace` | 900 | 主機重開機後（依作業系統開機識別碼偵測），暫停任務孤立與佇列訊息退回這段時間，讓工作階段有時間恢復 |
-| `device_id` | `"local"` | 跨裝置傳送時本裝置的名稱（尚未使用）。1 到 32 個 `a`–`z`、`0`–`9` 與 `-`，第一個字元不可為 `-` |
+| `device_id` | `"local"` | 跨裝置傳送時本裝置的名稱（1 到 32 個 `a`–`z`、`0`–`9` 與 `-`，首字不可為 `-`）；開啟跨裝置時請選用 `"local"` 以外的唯一名稱 |
+| `cross_device` | `false` | 開啟跨裝置中繼與 `<裝置>/@名稱` 定址（預設關閉；建議以 `bus remote init`／`bus remote disable` 管理） |
 
 環境變數：`AGENT_BUS_DIR`（匯流排資料夾，預設 `~/.agent-bus`）、`AGENT_BUS_TIMER=0`（MCP 伺服器不啟動清理計時器）。
 
@@ -315,7 +329,7 @@ bus doctor --apply              # 另外做安全的修正：移除已結束的�
 - **任務進行中不要重新命名 Claude 執行者。** 匯流排在任務中存的是位址 `claude:<名稱>`。`/rename` 之後工作階段有了新位址，但任務仍是舊位址，於是執行者的 `task_update` 會失敗、收件匣收不到寄給舊名稱的訊息，清理程序也可能把任務變成孤兒任務。只在工作階段沒有未完成任務時才重新命名。
 - **無法得知 Codex 是否存活。** Codex 的任務要在租期結束後再過 `orphan_hard`（1 小時）才會變成孤兒任務。
 - **核准。** 在預設權限模式下，每次呼叫匯流排工具都可能要求核准。無人看管的團隊需要為 `agent-bus` 工具設定允許清單。
-- **尚未實作：** 安裝與解除安裝指令稿、`bus doctor` 的版本檢查（DESIGN.md 第 1.1 節規則 5）、寄件者允許清單（規則 6）、由匯流排啟動新工作階段（`bus spawn`，第 8.2 節）、跨裝置傳送（第 9 節）、平行編輯用的 worktree，以及迴圈上限。
+- **尚未實作：** 安裝與解除安裝指令稿、`bus doctor` 的版本檢查（DESIGN.md 第 1.1 節規則 5）、本機訊息寄件者允許清單（規則 6；跨裝置中繼已支援 `allow_devices`）、由匯流排啟動新工作階段（`bus spawn`，第 8.2 節）、跨裝置第 4 階段中繼（Git outbox、實驗性廠商中繼、Windows 登入常駐程式自動化）、平行編輯用的 worktree，以及迴圈上限。
 
 ## 解除安裝
 
@@ -328,10 +342,12 @@ bus doctor --apply              # 另外做安全的修正：移除已結束的�
 
    agy 則從 `~/.gemini/config/mcp_config.json` 刪除 `agent-bus` 項目（若裝了 `agy-pre` hook，也從 `~/.gemini/config/hooks.json` 刪除）。若有裝 Claude 執行者 hooks，也從 `~/.claude/settings.json` 移除。
 
-2. 如果裝了作業系統計時器，將它移除：
+2. 如果裝了任何作業系統服務（計時器、同步常駐程式或 Hub），將它們移除：
 
    ```sh
    bus timer uninstall --apply
+   bus daemon uninstall --apply
+   bus hub uninstall --apply
    ```
 
 3. 移除命令：`uv tool uninstall agent-bus`。
