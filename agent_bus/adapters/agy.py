@@ -266,8 +266,12 @@ AGY_MODEL_RE = rb"gemini-[0-9.]+-[a-z]+-(?:low|medium|high|xhigh)\b"
 def model_native(bus: Bus, native_id: str) -> str | None:
     import re
     import sqlite3
-    f = Path.home() / ".gemini" / "antigravity-cli" / "conversations" / f"{native_id}.db"
-    if not TARGET_RE["agy"].fullmatch(native_id or "") or not f.exists():
+    if not TARGET_RE["agy"].fullmatch(native_id or ""):
+        return None
+    # Active profile home first (agy-profile stores conversations per profile), then real user home.
+    rel = Path(".gemini") / "antigravity-cli" / "conversations" / f"{native_id}.db"
+    f = next((h / rel for h in dict.fromkeys((Path.home(), oslayer.user_home())) if (h / rel).exists()), None)
+    if f is None:
         return None
     try:
         con = sqlite3.connect(f"{f.as_uri()}?mode=ro", uri=True, timeout=1)

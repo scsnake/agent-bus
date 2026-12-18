@@ -24,6 +24,9 @@ from .sweep import maybe_sweep
 ME = {"me": {"type": "string", "description": "Own address when undetected (Codex / multi-conv agy)."}}
 TASK_ID = {"task_id": {"type": ["integer", "string"]}}
 CLAUDE_OMIT_TOOLS = frozenset(("bus_join", "bus_leave", "bus_node"))
+# Strictly read-only tools (zero DB writes or acks under any arguments) for agy 1.6.0+ auto-mode approval.
+# bus_inbox (ack=true), task_get (acks creator reports), and task_list (mine=true acks reports) mutate state.
+READ_ONLY_TOOLS = frozenset(("bus_whoami", "bus_list"))
 
 INSTRUCTIONS = (
     "agent-bus local task board:\n"
@@ -68,8 +71,11 @@ _TOOL_SPECS = [
 
 def tool(name, description, props=None, required=(), include_me: bool = True):
     p = {**(props or {}), **(ME if include_me else {})}
-    return {"name": name, "description": description,
+    spec = {"name": name, "description": description,
             "inputSchema": {"type": "object", "properties": p, "required": list(required)}}
+    if name in READ_ONLY_TOOLS:
+        spec["annotations"] = {"readOnlyHint": True, "destructiveHint": False}
+    return spec
 
 
 def tools_for(agent: str) -> list[dict]:

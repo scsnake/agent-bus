@@ -452,4 +452,71 @@ def test_v4_initialize_returns_instructions(bus):
         assert word in ins
 
 
+def test_agy160_mcp_readonly_hints_only_on_pure_reads(bus, outbox):
+    """agy 1.6.0 auto mode auto-approves readOnlyHint:true tools; only strictly write-free tools get it."""
+    for kind in ("agy", "claude", "codex"):
+        tools = {t["name"]: t for t in Server(bus=bus, agent=kind, deliver=outbox).handle({"method": "tools/list"})["tools"]}
+        for ro in ("bus_whoami", "bus_list"):
+            ann = tools[ro].get("annotations") or {}
+            assert ann.get("readOnlyHint") is True and ann.get("destructiveHint") is False
+        # Conditionally mutating / write tools MUST NOT advertise readOnlyHint=True
+        for mut in ("bus_inbox", "task_get", "task_list", "task_claim", "task_update",
+                    "task_create", "task_cancel", "bus_send", "bus_ack"):
+            ann = tools[mut].get("annotations") or {}
+            assert not ann.get("readOnlyHint"), f"{mut} mutates DB and must not advertise readOnlyHint"
+
+
+def test_agy160_profile_real_home_resolution(tmp_path, monkeypatch):
+    """Inside agy-profile (HOME=profile, AGY_PROFILE_REAL_HOME=real), bus uses real home for shared state
+    and active profile first (with real-home fallback) for agy conversation model DBs."""
+    import sqlite3
+    from agent_bus import daemon, hub, oslayer, store, timer
+    from agent_bus.adapters import agy as ad_agy, claude as ad_claude
+
+    prof = tmp_path / "profile-home"
+    real = tmp_path / "real-home"
+    prof.mkdir()
+    real.mkdir()
+    monkeypatch.setenv("HOME", str(prof))
+    monkeypatch.setenv("USERPROFILE", str(prof))
+    monkeypatch.setenv("AGY_PROFILE_REAL_HOME", str(real))
+    monkeypatch.delenv("AGENT_BUS_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+    assert oslayer.user_home() == real
+    assert store.bus_dir() == real / ".agent-bus"
+    assert ad_claude.claude_sessions_dir() == real / ".claude" / "sessions"
+    assert str(real / ".local" / "bin") in oslayer.extra_path()
+
+    # Service installers target real home, never the profile sandbox
+    p_timer = timer.plan("install", platform="darwin", uid=501)
+    assert all(str(real) in k for k in p_timer["write"])
+    p_daemon = daemon.plan("install", platform="linux", uid=1000)
+    assert all(str(real) in k for k in p_daemon["write"])
+    hdir = real / ".agent-bus" / "hub"
+    hub.init_hub(hdir, host="127.0.0.1", port=8795, apply=True)
+    p_hub = hub.plan_service("install", hdir, platform="linux", uid=1000)
+    assert all(str(real) in k for k in p_hub["write"])
+
+    # agy model_native checks active profile home first, then falls back to real home
+    cid = "11111111-2222-3333-4444-555555555555"
+    for base, model_bytes in ((real, b"gemini-4-neon-low"), (prof, b"gemini-4-neon-high")):
+        db = base / ".gemini" / "antigravity-cli" / "conversations" / f"{cid}.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE executor_metadata (idx INTEGER, data BLOB)")
+        con.execute("INSERT INTO executor_metadata VALUES (1, ?)", (model_bytes,))
+        con.commit()
+        con.close()
+        if base == real:
+            assert ad_agy.model_native(None, cid) == "~gemini-4-neon-low"
+        else:
+            assert ad_agy.model_native(None, cid) == "~gemini-4-neon-high"
+
+    # Non-existent AGY_PROFILE_REAL_HOME falls back safely to Path.home()
+    monkeypatch.setenv("AGY_PROFILE_REAL_HOME", str(tmp_path / "does-not-exist"))
+    assert oslayer.user_home() == prof
+
+
+
 

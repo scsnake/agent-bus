@@ -12,7 +12,7 @@ queued tasks whose start was never handled.
 import re
 from pathlib import Path
 
-from . import adapters, servers
+from . import adapters, oslayer, servers
 from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, check_node_name, is_node,
                       is_remote_address, parse_address, parse_task_ref, routable, split_address)
 from .delivery import (CUT_MARK, attempt, native_address_of, native_model, node_cwd, node_model, node_state,
@@ -1058,7 +1058,7 @@ def _tmux_pane_map(procs=None, run_tmux=None) -> dict[int, str]:
 def _hover_slot_map(hover_dir: Path | None = None) -> dict[tuple[str, str], dict]:
     """Optional read-only hint from ~/.agent-hover/state/*.json: {(kind, native_id): {'term_slot', 'cwd'}}."""
     import json
-    state_dir = (hover_dir or (Path.home() / ".agent-hover")) / "state"
+    state_dir = (hover_dir or (oslayer.user_home() / ".agent-hover")) / "state"
     if not state_dir.is_dir():
         return {}
     out: dict[tuple[str, str], dict] = {}

@@ -359,7 +359,7 @@ def run(root: Path | None = None, runner=None, now=time.time, apply: bool = Fals
     checks.append(check_timer(runner))
     clis = [check_cli(name, runner) for name in CLIS]
     checks += clis
-    checks += check_setup(root, Path(home or Path.home()),
+    checks += check_setup(root, Path(home or oslayer.user_home()),
                           {n for n, c in zip(CLIS, clis) if c["ok"] is not None})
     return {"device": device, "bus_dir": str(root), "ok": all(c["ok"] is not False for c in checks),
             "checks": checks}

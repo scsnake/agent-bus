@@ -342,6 +342,9 @@ F = [
  ("p3 age key inside sync folder", "agent_bus/remote.py", "            if _paths_overlap(kp, fdir):", "            if False:", "test_p3_remote_init_overlap"),
  ("p3 folder default encrypt off", "agent_bus/remote.py", "        enc = True if encrypt is None else bool(encrypt)", "        enc = False if encrypt is None else bool(encrypt)", "test_p3_remote_init_overlap"),
  ("p3 cleanup deletes unreadable blobs", "agent_bus/relay/folder.py", "        if refs_complete and own_blobs.is_dir():", "        if own_blobs.is_dir():", "test_p3_conflict_copies"),
+ # agy 1.6.0 MCP readOnlyHint and agy-profile real-home resolution.
+ ("agy160 readOnlyHint missing", "agent_bus/mcp_server.py", "    if name in READ_ONLY_TOOLS:\n        spec[\"annotations\"] = {\"readOnlyHint\": True, \"destructiveHint\": False}", "    if False:\n        spec[\"annotations\"] = {\"readOnlyHint\": True, \"destructiveHint\": False}", "test_agy160_mcp_readonly_hints"),
+ ("agy160 profile ignores real home", "agent_bus/oslayer/__init__.py", "    real = (os.environ.get(\"AGY_PROFILE_REAL_HOME\") or \"\").strip()", "    real = \"\"", "test_agy160_profile_real_home"),
 ]
 import os
 ALLOW_SKIPPED = "--allow-skipped" in sys.argv[1:]

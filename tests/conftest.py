@@ -49,6 +49,7 @@ def bus(tmp_path, clock):
 
 @pytest.fixture(autouse=True)
 def no_real_claude_sessions(tmp_path_factory, monkeypatch):
-    """The tests often run inside a real Claude session: never read its registry (~/.claude/sessions).
-    A test that needs a registry sets CLAUDE_CONFIG_DIR itself."""
+    """The tests often run inside a real Claude or agy-profile session: never read real home registries.
+    A test that needs a registry or AGY_PROFILE_REAL_HOME sets it itself."""
+    monkeypatch.delenv("AGY_PROFILE_REAL_HOME", raising=False)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path_factory.mktemp("no-claude")))

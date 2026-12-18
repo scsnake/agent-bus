@@ -103,7 +103,7 @@ def platform_kind(platform: str | None = None) -> str:
 
 def plan(action: str, home: Path | None = None, platform: str | None = None, uid: int | None = None) -> dict:
     """Files to write or delete and commands to run, for install, uninstall or status."""
-    home = Path(home or Path.home())
+    home = Path(home or oslayer.user_home())
     kind = platform_kind(platform)
     uid = os.getuid() if uid is None and hasattr(os, "getuid") else (uid or 0)
     out = {"platform": kind, "action": action, "write": {}, "delete": [], "commands": [], "notes": []}

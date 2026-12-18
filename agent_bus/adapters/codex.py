@@ -69,7 +69,7 @@ def thread_row(native_id: str) -> dict | None:
     import glob
     import sqlite3
     from pathlib import Path
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    home = Path(os.environ.get("CODEX_HOME") or oslayer.user_home() / ".codex")
     dbs = sorted(glob.glob(str(home / "state_*.sqlite")), key=lambda p: int("".join(filter(str.isdigit, Path(p).stem)) or 0))
     if not dbs:
         return None

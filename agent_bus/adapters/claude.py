@@ -17,7 +17,7 @@ ARGV_TEXT = False  # a socket or named pipe: the text is never in a process argu
 
 
 def claude_sessions_dir() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or oslayer.user_home() / ".claude") / "sessions"
 
 
 def entry_alive(e: dict) -> bool:

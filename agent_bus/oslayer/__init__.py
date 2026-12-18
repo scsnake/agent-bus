@@ -21,6 +21,7 @@ so the tests run the Windows code on macOS and Linux with a fake kernel32 (tests
 import os
 import shutil
 import sys
+from pathlib import Path
 
 from . import posix, windows
 
@@ -76,8 +77,22 @@ def command(name: str, which) -> list[str]:
     return impl.command(name, which)
 
 
+def user_home() -> Path:
+    """Real user home directory (respects AGY_PROFILE_REAL_HOME when running inside an agy-profile sandbox)."""
+    real = (os.environ.get("AGY_PROFILE_REAL_HOME") or "").strip()
+    if real:
+        p = Path(real)
+        if p.is_dir():
+            return p
+    return Path.home()
+
+
 def extra_path() -> list[str]:
-    return impl.extra_path()
+    dirs = list(impl.extra_path())
+    real_bin = str(user_home() / ".local" / "bin")
+    if real_bin not in dirs:
+        dirs.append(real_bin)
+    return dirs
 
 
 def boot_id() -> str | None:

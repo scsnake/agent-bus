@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .. import timer
+from .. import oslayer, timer
 from ..store import BusError
 from .server import LOOPBACK_HOSTS
 
@@ -95,7 +95,7 @@ def plan_service(action: str, hub_dir: Path, allow_http: bool = False,
         if allow_http and host not in LOOPBACK_HOSTS:
             raise BusError(f"--allow-http is only allowed on loopback (hub.json host is {host!r})")
 
-    home = Path(home or Path.home())
+    home = Path(home or oslayer.user_home())
     kind = timer.platform_kind(platform)
     uid = os.getuid() if uid is None and hasattr(os, "getuid") else (uid or 0)
     out = {"platform": kind, "action": action, "hub_dir": str(hdir),

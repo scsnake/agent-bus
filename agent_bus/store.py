@@ -128,7 +128,7 @@ def tmp_name(name: str) -> str:
 
 
 def bus_dir() -> Path:
-    return Path(os.environ.get("AGENT_BUS_DIR") or Path.home() / ".agent-bus")
+    return Path(os.environ.get("AGENT_BUS_DIR") or oslayer.user_home() / ".agent-bus")
 
 
 class BusError(Exception):

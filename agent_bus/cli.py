@@ -209,7 +209,8 @@ NEED_LEAD = 3  # bus join: several orchestrators or none; stdout lists them (arg
 
 
 def short_path(p: str | None) -> str:
-    home = str(Path.home())
+    from . import oslayer
+    home = str(oslayer.user_home())
     return "?" if not p else "~" + p[len(home):] if p == home or p.startswith(home + os.sep) else p
 
 
