@@ -11,14 +11,14 @@ import socket
 import urllib.parse
 from pathlib import Path
 
-from . import oslayer
+from . import crypto, oslayer
 from .address import check_device_id
 from .store import BusError, Settings, bus_dir, tmp_name
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 PATHWAYS = ("hub", "folder", "git", "claude-rc")
-SUPPORTED_PATHWAYS = ("hub",)
+SUPPORTED_PATHWAYS = ("hub", "folder")
 SUPPORT_TIERS = {
     "hub": "primary",
     "folder": "primary",
@@ -91,10 +91,15 @@ def save_config(root: Path, data: dict) -> None:
     oslayer.replace(tmp, f)
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra, rb = a.resolve(), b.resolve()
+    return ra == rb or ra.is_relative_to(rb) or rb.is_relative_to(ra)
+
+
 def plan_init(root: Path | None, pathway: str, device_id: str | None = None, hub_url: str | None = None,
               token: str | None = None, cafile: str | None = None, folder_path: str | None = None,
               encrypt: bool | None = None, allow_devices: list[str] | None = None,
-              allow_http: bool = False, hub_device: str = "hub") -> dict:
+              allow_http: bool = False, hub_device: str = "hub", age_key: str | None = None) -> dict:
     """Build a validated dry-run plan for `bus remote init` without writing any files."""
     if pathway not in PATHWAYS:
         raise BusError(f"unknown pathway {pathway!r}: pick one of {', '.join(PATHWAYS)}")
@@ -108,6 +113,8 @@ def plan_init(root: Path | None, pathway: str, device_id: str | None = None, hub
     root_p = Path(root or bus_dir()).expanduser().resolve()
     relay_cfg: dict = {"pathway": pathway, "tier": SUPPORT_TIERS[pathway]}
     token_write = None
+    age_key_path = None
+    generate_age = False
     warnings = []
     if pathway == "hub":
         hdev = check_device_id(hub_device)
@@ -128,6 +135,27 @@ def plan_init(root: Path | None, pathway: str, device_id: str | None = None, hub
         if token:
             token_write = token.strip()
             relay_cfg["token_file"] = str(root_p / "relay.token")
+    elif pathway == "folder":
+        if not folder_path:
+            raise BusError("folder pathway requires --folder PATH")
+        fdir = Path(folder_path).expanduser().resolve()
+        if _paths_overlap(root_p, fdir):
+            raise BusError("sync folder must not overlap bus_dir: never put bus.db inside a synced folder")
+        enc = True if encrypt is None else bool(encrypt)
+        relay_cfg["folder"] = str(fdir)
+        relay_cfg["encrypt"] = enc
+        if enc:
+            kp = Path(age_key).expanduser().resolve() if age_key else (root_p / "relay.age.key")
+            if _paths_overlap(kp, fdir):
+                raise BusError("age key file must not be inside the synced folder")
+            relay_cfg["age_key"] = str(kp)
+            age_key_path = str(kp)
+            generate_age = not kp.exists()
+            ok_age, msg_age = crypto.age_available()
+            if not ok_age:
+                warnings.append(msg_age)
+        else:
+            warnings.append("Encryption is disabled: only use --no-encrypt on a private sync (Syncthing or local SMB).")
     if allow:
         relay_cfg["allow_devices"] = allow
 
@@ -146,6 +174,8 @@ def plan_init(root: Path | None, pathway: str, device_id: str | None = None, hub
         "device_id": dev,
         "config": new_cfg,
         "write_token_file": str(root_p / "relay.token") if token_write else None,
+        "age_key": age_key_path,
+        "generate_age_key": generate_age,
         "_token": token_write,
         "warnings": warnings,
     }
@@ -161,6 +191,11 @@ def apply_init(plan: dict) -> dict:
         tmp = tok_path.with_name(tmp_name(tok_path.name))
         oslayer.write_private(tmp, plan["_token"] + "\n")
         oslayer.replace(tmp, tok_path)
+    if plan.get("pathway") == "folder":
+        fdir = Path(plan["config"]["relay"]["folder"])
+        fdir.mkdir(parents=True, exist_ok=True)
+        if plan.get("generate_age_key") and plan.get("age_key"):
+            crypto.generate_key(Path(plan["age_key"]))
     save_config(root, plan["config"])
     # Validate via Settings.load to guarantee config.json parses cleanly.
     Settings.load(root)

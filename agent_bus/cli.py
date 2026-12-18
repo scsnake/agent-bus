@@ -148,6 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     ri.add_argument("--token-file", type=Path, help="read bearer token from file instead of argv")
     ri.add_argument("--cafile", help="hub TLS certificate or CA bundle path")
     ri.add_argument("--folder", help="shared synced folder path (folder pathway)")
+    ri.add_argument("--age-key", help="path to shared age identity key file (default: <bus_dir>/relay.age.key)")
     ri.add_argument("--encrypt", dest="encrypt", action="store_true", default=None)
     ri.add_argument("--no-encrypt", dest="encrypt", action="store_false")
     ri.add_argument("--allow-device", action="append", default=[], dest="allow_devices",
@@ -379,7 +380,7 @@ def _run_remote(a, root: Path) -> int:
     plan = remote.plan_init(
         root, pathway=a.pathway, device_id=a.device, hub_url=a.hub_url, token=tok,
         cafile=a.cafile, folder_path=a.folder, encrypt=a.encrypt,
-        allow_devices=a.allow_devices, allow_http=a.allow_http,
+        allow_devices=a.allow_devices, allow_http=a.allow_http, age_key=a.age_key,
     )
     if a.apply:
         out(remote.apply_init(plan))
@@ -560,11 +561,12 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             from . import daemon
             relay, rcfg = daemon.relay_from_config(b.root)
             allow = rcfg.get("allow_devices")
+            rname = rcfg.get("pathway") or "hub"
             if a.once:
-                out(daemon.run_once(b, relay, deliver=deliver, allow_devices=allow))
+                out(daemon.run_once(b, relay, deliver=deliver, relay_name=rname, allow_devices=allow))
             else:
                 out(daemon.run_loop(b, relay, interval=a.interval, presence_every=a.presence_every,
-                                    deliver=deliver, allow_devices=None, install_signals=True))
+                                    deliver=deliver, relay_name=rname, allow_devices=None, install_signals=True))
         elif a.cmd == "sweep":
             acts = run_sweep(b, deliver=deliver, dry_run=a.dry_run)
             if not a.quiet:

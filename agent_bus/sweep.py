@@ -405,7 +405,9 @@ def maybe_sweep(bus: Bus, **kw) -> list[tuple]:
 
 
 def gc(bus: Bus, apply: bool = False) -> list[tuple]:
-    """Manual cleanup of what the sweep leaves: report folders whose task row is gone. Dry run by default."""
+    """Manual cleanup of what the sweep leaves: report folders whose task row is gone, and sync-folder
+    conflict copies (Phase 3: lists all conflict copies; with --apply deletes only this device's own copies).
+    Dry run by default."""
     actions = []
     ids = {r["id"] for r in bus.db.execute("SELECT id FROM tasks")}
     for d in sorted((bus.root / "tasks").iterdir()) if (bus.root / "tasks").is_dir() else []:
@@ -413,4 +415,19 @@ def gc(bus: Bus, apply: bool = False) -> list[tuple]:
             actions.append(("delete_folder", f"tasks/{d.name}"))
             if apply:
                 shutil.rmtree(d, ignore_errors=True)
+    if bus.settings.cross_device:
+        from . import remote
+        from .relay.folder import find_conflict_copies
+        try:
+            rcfg = remote.load_config(bus.root).get("relay") or {}
+        except (OSError, ValueError):
+            rcfg = {}
+        if rcfg.get("pathway") == "folder" and rcfg.get("folder"):
+            for c in find_conflict_copies(Path(rcfg["folder"]), my_device=bus.settings.device_id):
+                if c["mine"]:
+                    actions.append(("delete_conflict_copy", c["rel"]))
+                    if apply:
+                        _unlink(Path(c["path"]))
+                else:
+                    actions.append(("conflict_copy_peer", c["rel"]))
     return actions

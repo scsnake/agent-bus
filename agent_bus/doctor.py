@@ -12,8 +12,9 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import daemon, oslayer, remote, timer
+from . import crypto, daemon, oslayer, remote, timer
 from .relay.base import RelayOffline
+from .relay.folder import find_conflict_copies
 from .store import ACTIVE_TASK_STATES, Bus, BusError, Settings, bus_dir
 
 CLIS = ("claude", "codex", "agy")
@@ -290,6 +291,42 @@ def check_remote(root: Path, settings: Settings, runner, now=time.time, platform
             out.append(check("hub auth", False, str(e)[:300]))
         else:
             out.append(check("hub auth", True, f"authenticated ({len(peers)} devices reporting presence)"))
+    elif pathway == "folder":
+        folder = rcfg.get("folder")
+        if not folder:
+            out.append(check("sync folder", False, "relay.folder is not set in config.json"))
+            return out
+        fdir = Path(folder).expanduser()
+        if remote._paths_overlap(root, fdir):
+            out.append(check("sync folder", False, f"{fdir} overlaps bus_dir ({root}): never put bus.db in a synced folder"))
+        elif not fdir.is_dir():
+            out.append(check("sync folder", False, f"folder missing or not mounted: {fdir}"))
+        else:
+            out.append(check("sync folder", True, f"{fdir} available"))
+            conflicts = find_conflict_copies(fdir, my_device=settings.device_id)
+            if conflicts:
+                out.append(check("sync conflicts", None, f"{len(conflicts)} conflict copy(s) found: run `bus gc`"))
+            else:
+                out.append(check("sync conflicts", True, "none"))
+        if rcfg.get("encrypt", True):
+            ok_age, msg_age = crypto.age_available()
+            out.append(check("age cli", ok_age, msg_age))
+            kp = Path(rcfg.get("age_key") or (root / "relay.age.key")).expanduser().resolve()
+            if remote._paths_overlap(kp, fdir):
+                out.append(check("age key", False, f"{kp} is inside the synced folder ({fdir}): move it outside"))
+            elif not kp.is_file():
+                out.append(check("age key", False, f"missing age key file: {kp}"))
+            else:
+                priv_ok, how = oslayer.private_state(kp, top=False)
+                try:
+                    pub, _ = crypto.parse_key_file(kp)
+                except BusError as e:
+                    out.append(check("age key", False, str(e)[:300]))
+                else:
+                    if priv_ok is False:
+                        out.append(check("age key", False, f"{kp}: {how}"))
+                    else:
+                        out.append(check("age key", True, f"{kp}: {how} ({pub[:16]}...)"))
     return out
 
 

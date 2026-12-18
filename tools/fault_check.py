@@ -332,6 +332,15 @@ F = [
  ("p2 daemon ignores lock", "agent_bus/daemon.py", "    if not bus.lock_acquire(\"daemon\", owner):", "    if False:", "test_p2_daemon_lock_disable_and_service_plans"),
  ("p2 daemon ignores disable", "agent_bus/daemon.py", "                    if not fresh.cross_device:", "                    if False:", "test_p2_daemon_lock_disable_and_service_plans"),
  ("p2 hub relay skips TLS check", "agent_bus/relay/hub.py", "            ctx = ssl.create_default_context(cafile=ca)", "            ctx = ssl._create_unverified_context()", "test_p2_loopback_https_hub_authority_sleeping_creator_and_512kb_blob"),
+ # Cross-device Phase 3 (sync folder relay & age encryption).
+ ("p3 crypto allows plaintext", "agent_bus/crypto.py", "        if not isinstance(payload, dict) or payload.get(\"_enc\") != self.scheme:", "        if False:", "test_p3_crypto_age_keygen"),
+ ("p3 folder reads partial line", "agent_bus/relay/folder.py", "                last_nl = chunk.rfind(b\"\\n\")\n                if last_nl < 0:\n                    continue", "                last_nl = len(chunk) - 1\n                if False:\n                    continue", "test_p3_folder_partial_lines"),
+ ("p3 folder ignores from_device", "agent_bus/relay/folder.py", "                    if raw.get(\"from_device\") != peer:", "                    if False:", "test_p3_folder_partial_lines"),
+ ("p3 gc deletes peer conflicts", "agent_bus/sweep.py", "                if c[\"mine\"]:\n                    actions.append((\"delete_conflict_copy\", c[\"rel\"]))\n                    if apply:\n                        _unlink(Path(c[\"path\"]))", "                if True:\n                    actions.append((\"delete_conflict_copy\", c[\"rel\"]))\n                    if apply:\n                        _unlink(Path(c[\"path\"]))", "test_p3_conflict_copies"),
+ ("p3 folder overlap allowed", "agent_bus/remote.py", "        if _paths_overlap(root_p, fdir):", "        if False:", "test_p3_remote_init_overlap"),
+ ("p3 age key inside sync folder", "agent_bus/remote.py", "            if _paths_overlap(kp, fdir):", "            if False:", "test_p3_remote_init_overlap"),
+ ("p3 folder default encrypt off", "agent_bus/remote.py", "        enc = True if encrypt is None else bool(encrypt)", "        enc = False if encrypt is None else bool(encrypt)", "test_p3_remote_init_overlap"),
+ ("p3 cleanup deletes unreadable blobs", "agent_bus/relay/folder.py", "        if refs_complete and own_blobs.is_dir():", "        if own_blobs.is_dir():", "test_p3_conflict_copies"),
 ]
 import os
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")

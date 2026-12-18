@@ -9,10 +9,12 @@ import random
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
-from . import oslayer, remote, sweep, sync, timer
+from . import crypto, oslayer, remote, sweep, sync, timer
 from .relay.base import Relay, RelayOffline
+from .relay.folder import FolderRelay
 from .relay.hub import HubRelay
 from .store import Bus, BusError, Settings, bus_dir
 
@@ -26,8 +28,8 @@ def daemon_owner() -> str:
     return f"pid:{pid}:{start}" if start is not None else f"pid:{pid}"
 
 
-def relay_from_config(root: Path | None = None) -> tuple[Relay, dict]:
-    """Build the configured `Relay` client from `<bus_dir>/config.json` and mode-600 `relay.token`."""
+def relay_from_config(root: Path | None = None, now=None, cipher=None) -> tuple[Relay, dict]:
+    """Build the configured `Relay` client from `<bus_dir>/config.json` (hub or folder pathway)."""
     root_p = Path(root or bus_dir())
     settings = Settings.load(root_p)
     if not settings.cross_device:
@@ -35,21 +37,43 @@ def relay_from_config(root: Path | None = None) -> tuple[Relay, dict]:
     cfg = remote.load_config(root_p)
     rcfg = cfg.get("relay") or {}
     pathway = rcfg.get("pathway")
-    if pathway != "hub":
-        raise BusError(f"relay pathway {pathway!r} is not supported by `bus daemon` yet (Phase 2 supports 'hub')")
-    tok_path = Path(rcfg.get("token_file") or (root_p / "relay.token")).expanduser()
-    if not tok_path.is_file():
-        raise BusError(f"relay token file not found: {tok_path}")
-    token = tok_path.read_text(encoding="utf-8").strip()
-    if not token:
-        raise BusError(f"relay token file is empty: {tok_path}")
-    relay = HubRelay(
-        url=rcfg.get("url", ""),
-        token=token,
-        cafile=rcfg.get("cafile"),
-        allow_http=bool(rcfg.get("allow_http")),
-    )
-    return relay, rcfg
+    if pathway == "hub":
+        tok_path = Path(rcfg.get("token_file") or (root_p / "relay.token")).expanduser()
+        if not tok_path.is_file():
+            raise BusError(f"relay token file not found: {tok_path}")
+        token = tok_path.read_text(encoding="utf-8").strip()
+        if not token:
+            raise BusError(f"relay token file is empty: {tok_path}")
+        relay = HubRelay(
+            url=rcfg.get("url", ""),
+            token=token,
+            cafile=rcfg.get("cafile"),
+            allow_http=bool(rcfg.get("allow_http")),
+        )
+        return relay, rcfg
+    if pathway == "folder":
+        folder = rcfg.get("folder")
+        if not folder:
+            raise BusError("folder relay config is missing 'folder' path")
+        fdir = Path(folder).expanduser().resolve()
+        if remote._paths_overlap(root_p, fdir):
+            raise BusError("sync folder must not overlap bus_dir: never put bus.db inside a synced folder")
+        enc = bool(rcfg.get("encrypt", True))
+        use_cipher = cipher
+        if enc and use_cipher is None:
+            key_path = Path(rcfg.get("age_key") or (root_p / "relay.age.key")).expanduser().resolve()
+            if remote._paths_overlap(key_path, fdir):
+                raise BusError("age key file must not be inside the synced folder")
+            use_cipher = crypto.AgeCrypto.from_key_file(key_path)
+        relay = FolderRelay(
+            folder=fdir,
+            device_id=settings.device_id,
+            cipher=use_cipher if enc else None,
+            now=now or time.time,
+        )
+        return relay, rcfg
+    raise BusError(f"relay pathway {pathway!r} is not supported by `bus daemon` yet "
+                   f"(supported: {', '.join(remote.SUPPORTED_PATHWAYS)})")
 
 
 def run_once(bus: Bus, relay: Relay, deliver=None, relay_name: str = "hub",

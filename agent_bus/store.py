@@ -750,6 +750,24 @@ class Bus:
             rows = self.db.execute(f"SELECT state, COUNT(*) n, MIN({col}) oldest FROM {table} GROUP BY state").fetchall()
             out[table] = {r["state"]: {"count": r["n"], "oldest_age_s": round(self.now() - r["oldest"])} for r in rows}
         out["nodes"] = {r["role"]: r["n"] for r in self.db.execute("SELECT role, COUNT(*) n FROM nodes GROUP BY role")}
+        if self.settings.cross_device:
+            now = self.now()
+            peers: dict[str, dict] = {}
+            for r in self.db.execute(
+                "SELECT to_device, SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) queued,"
+                " MIN(CASE WHEN state='queued' THEN created_at END) oldest_queued,"
+                " MAX(CASE WHEN state='sent' THEN updated_at END) last_sent"
+                " FROM outbox GROUP BY to_device"
+            ).fetchall():
+                peers[r["to_device"]] = {
+                    "queued": r["queued"],
+                    "oldest_queued_age_s": round(now - r["oldest_queued"]) if r["oldest_queued"] is not None else None,
+                    "last_sent_age_s": round(now - r["last_sent"]) if r["last_sent"] is not None else None,
+                }
+            for r in self.db.execute("SELECT device, MAX(updated_at) last_pres FROM remote_sessions GROUP BY device").fetchall():
+                entry = peers.setdefault(r["device"], {"queued": 0, "oldest_queued_age_s": None, "last_sent_age_s": None})
+                entry["last_presence_age_s"] = round(now - r["last_pres"])
+            out["peers"] = peers
         return out
 
     # ---------- meta ----------

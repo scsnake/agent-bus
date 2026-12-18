@@ -51,7 +51,7 @@ When you enable cross-device mode (`bus remote init`), the wizard asks five ques
 - **Phase 0 (Done):** Single service layer, `device_id`, `bus doctor`, and local node/reboot recovery.
 - **Phase 1 (Built):** Cross-device address helpers (`parse_address`, `parse_task_ref`), `envelope.py` v1, `relay/base.py` interface, in-memory `FakeRelay`, authority/mirror schema (`global_id`, `authority`, `version`, `outbox`, `seen_envelopes`, `remote_sessions`, `relay_cursors`), `sync.py`, and sweep integration.
 - **Phase 2 (Built):** `bus remote init|status|disable`, `bus daemon run|install|uninstall|status`, **Pathway A** self-hosted HTTPS hub (`bus hub init|add-device|revoke-device|serve`) with hub task authority, `allow_devices`, `bus ls`/`bus_list` remote sessions, and `bus doctor` hub/token/clock-skew checks. Live multi-host test pending.
-- **Phase 3 (Next):** **Pathway C** encrypted sync folder relay and `age` body encryption.
-- **Phase 4 (Planned):** Windows logon daemon hardening, **Pathway E** Git relay, and **Pathway F** experimental vendor relays.
+- **Phase 3 (Built):** **Pathway C** encrypted sync folder relay (`agent_bus/relay/folder.py`, `agent_bus/crypto.py` `age` encryption, `bus remote init --pathway folder`, `bus gc` conflict copies, `bus status` peer metrics, and `bus doctor` folder/`age` checks). Live synced-folder test pending.
+- **Phase 4 (Next):** Windows logon daemon hardening, **Pathway E** Git relay, and **Pathway F** experimental vendor relays.
 
 See [DESIGN.md](DESIGN.md) section 9 for the full protocol specification.

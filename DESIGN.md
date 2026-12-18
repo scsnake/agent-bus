@@ -930,6 +930,8 @@ Status 2026-12-18: built and verified on macOS (`remote.py`, `hub/{auth,board,se
 
 **Phase 3: relay C (sync folder) and body encryption.**
 
+Status 2026-12-18: built and verified on macOS (`crypto.py`, `relay/folder.py`, `sweep.gc` conflict copies, `remote init --pathway folder`, `daemon` & `doctor` folder/`age` checks, `bus status` peer metrics, `tests/test_cross_device_p3.py`, and `p3*` fault rows; live multi-host synced-folder test pending).
+
 - `agent_bus/relay/folder.py`, with the rules of 9.4: `outbox/<device>/<yyyymmdd>.jsonl`, `acks/<device>/<yyyymmdd>.jsonl`, `presence/<device>.json`, `blobs/<device>/<sha256>.bin`. Byte-offset cursors in the local `relay_cursors`. A last line with no newline is skipped. A device deletes only its own day files: when all peers acked every line, or after 7 days. `bus gc` lists conflict copies.
 - `agent_bus/crypto.py`: encrypts `payload` and blobs with `age` when `encrypt` is on (default on for relay C). The routing fields (`id`, devices, `kind`) stay plain text.
 - Tests: two daemons on one local folder, with partial lines, conflict copies, day files out of order, and updates while the creator is offline. Live test: a real synced folder between two computers.
