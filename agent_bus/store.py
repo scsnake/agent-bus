@@ -166,7 +166,8 @@ class Bus:
                   ("tasks", "stuck_at", "REAL"), ("tasks", "silent_at", "REAL"),
                   ("tasks", "global_id", "TEXT"), ("tasks", "authority", "TEXT NOT NULL DEFAULT 'local'"),
                   ("tasks", "version", "INTEGER NOT NULL DEFAULT 1"),
-                  ("nodes", "term_slot", "TEXT"), ("nodes", "team_name", "TEXT"), ("nodes", "gone_at", "REAL"))
+                  ("nodes", "term_slot", "TEXT"), ("nodes", "team_name", "TEXT"), ("nodes", "gone_at", "REAL"),
+                  ("remote_sessions", "lead", "TEXT"))
 
     def migrate(self):
         """Add columns that databases made by older versions lack.
@@ -949,10 +950,11 @@ class Bus:
         with self.tx():
             self.db.execute("DELETE FROM remote_sessions WHERE device = ?", (device,))
             for s in sessions:
+                lead = s.get("lead") if isinstance(s.get("lead"), str) and s.get("lead") else None
                 self.db.execute(
-                    "INSERT INTO remote_sessions (device, address, kind, role, cwd, state, updated_at, expires_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (device, s["address"], s.get("kind", ""), s.get("role", ""),
+                    "INSERT INTO remote_sessions (device, address, kind, role, lead, cwd, state, updated_at, expires_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (device, s["address"], s.get("kind", ""), s.get("role", ""), lead,
                      s.get("cwd"), s.get("state"), now, exp),
                 )
 
@@ -962,13 +964,30 @@ class Bus:
             "SELECT * FROM remote_sessions WHERE expires_at >= ? ORDER BY device, address", (now,)
         ).fetchall()]
 
-    def remote_session_alive(self, device: str, address: str) -> bool:
+    def remote_session(self, device: str, address: str) -> dict | None:
         now = self.now()
         row = self.db.execute(
-            "SELECT 1 FROM remote_sessions WHERE device=? AND address=? AND expires_at >= ? LIMIT 1",
+            "SELECT * FROM remote_sessions WHERE device=? AND address=? AND expires_at >= ? LIMIT 1",
             (device, address, now),
         ).fetchone()
-        return row is not None
+        return dict(row) if row else None
+
+    def remote_workers_of(self, lead_addr: str) -> list[dict]:
+        now = self.now()
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM remote_sessions WHERE lead=? AND role='worker' AND expires_at >= ? ORDER BY device, address",
+            (lead_addr, now),
+        ).fetchall()]
+
+    def rewrite_remote_lead(self, old_lead: str, new_lead: str | None) -> int:
+        """Keep cached remote_sessions.lead in sync across rapid local rename/end/remove before next presence push."""
+        return self.db.execute(
+            "UPDATE remote_sessions SET lead = ? WHERE lead = ? AND role = 'worker'",
+            (new_lead, old_lead),
+        ).rowcount
+
+    def remote_session_alive(self, device: str, address: str) -> bool:
+        return self.remote_session(device, address) is not None
 
     def relay_cursor_get(self, relay: str) -> str | None:
         row = self.db.execute("SELECT cursor FROM relay_cursors WHERE relay = ?", (relay,)).fetchone()
@@ -1071,6 +1090,7 @@ CREATE TABLE IF NOT EXISTS remote_sessions (
     address TEXT NOT NULL,
     kind TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT '',
+    lead TEXT,
     cwd TEXT,
     state TEXT,
     updated_at REAL NOT NULL,

@@ -138,6 +138,12 @@ def _validate_payload(kind: str, task: str | None, op_id: str | None, payload: d
             raise BusError(f"message payload text too long ({len(text)} > {MAX_MESSAGE_CHARS})")
         if "wake" in payload and not isinstance(payload["wake"], bool):
             raise BusError("message payload 'wake' must be a boolean")
+        if "lead_update" in payload:
+            lu = payload["lead_update"]
+            if not isinstance(lu, dict) or not isinstance(lu.get("expected"), str) or not lu["expected"]:
+                raise BusError("message payload 'lead_update' requires non-empty string 'expected'")
+            if "new" not in lu or (lu["new"] is not None and (not isinstance(lu["new"], str) or not lu["new"])):
+                raise BusError("message payload 'lead_update' requires 'new' as string or null")
     elif kind == "task_create_req":
         if not op_id:
             raise BusError("task_create_req requires op_id")

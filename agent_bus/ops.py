@@ -438,6 +438,35 @@ def _addr(node: dict | str) -> str:
     return NODE_PREFIX + (node["name"] if isinstance(node, dict) else node)
 
 
+def _is_remote_lead(lead: str | None) -> bool:
+    return bool(lead) and "/" in lead
+
+
+def _lead_addr(lead: str | None) -> str | None:
+    if not lead:
+        return None
+    return lead if _is_remote_lead(lead) else _addr(lead)
+
+
+def _worker_ref(bus: Bus, name: str, target_lead: str | None) -> str:
+    return f"{bus.settings.device_id}/@{name}" if _is_remote_lead(target_lead) else _addr(name)
+
+
+def _remote_workers(bus: Bus, name: str) -> list[str]:
+    if not bus.settings.cross_device:
+        return []
+    out = []
+    for r in bus.remote_workers_of(f"{bus.settings.device_id}/@{name}"):
+        addr = f"{r['device']}/{r['address']}"
+        try:
+            dev, local = parse_address(addr, allow_device=True)
+        except BusError:
+            continue
+        if dev and dev != bus.settings.device_id and is_node(local):
+            out.append(f"{dev}/{local}")
+    return out
+
+
 def _alive(bus: Bus, node: dict) -> bool | None:
     from .delivery import liveness
     return liveness(bus, _addr(node))
@@ -445,7 +474,8 @@ def _alive(bus: Bus, node: dict) -> bool | None:
 
 def worker_guide(node: dict) -> str:
     me = _addr(node)
-    lead = f"your orchestrator is @{node['lead']}" if node["lead"] else "no orchestrator yet (unassigned)"
+    lead_a = _lead_addr(node.get("lead"))
+    lead = f"your orchestrator is {lead_a}" if lead_a else "no orchestrator yet (unassigned)"
     return "\n".join([
         f"You are {me}, a worker on agent-bus; {lead}.",
         "- A message that starts with [bus from <address>, task N] gives you task N: call task_claim(N) (returns title",
@@ -458,9 +488,9 @@ def worker_guide(node: dict) -> str:
     ])
 
 
-def orchestrator_guide(node: dict, workers: list[dict]) -> str:
+def orchestrator_guide(node: dict, workers: list) -> str:
     me = _addr(node)
-    names = ", ".join(_addr(w) for w in workers) or "none yet (they run `bus join` in their own sessions)"
+    names = ", ".join(w if isinstance(w, str) else _addr(w) for w in workers) or "none yet (they run `bus join` in their own sessions)"
     return "\n".join([
         f"You are {me}, an orchestrator on agent-bus. Workers: {names}.",
         "- Give a task: task_create(to=\"@<worker>\", title, body); after=[ids] makes it wait for other tasks.",
@@ -476,6 +506,19 @@ def _pick_lead(bus: Bus, name: str, lead: str | None, me: dict | None) -> str | 
     if lead == "none":
         return None
     if lead:
+        if "/" in lead:
+            if not bus.settings.cross_device:
+                raise BusError("remote lead requires cross-device mode (see `bus remote init`)")
+            dev, local = parse_address(lead, allow_device=True)
+            if dev is None or not is_node(local):
+                raise BusError(f"remote lead must be <device>/@<name>, got {lead!r}")
+            if dev == bus.settings.device_id:
+                lead = local[1:]
+            else:
+                rs = bus.remote_session(dev, local)
+                if rs is None or rs.get("role") != "orchestrator":
+                    raise BusError(f"{dev}/{local} is not a live remote orchestrator: see `bus ls`")
+                return f"{dev}/{local}"
         lead = lead[1:] if lead.startswith(NODE_PREFIX) else lead
         n = bus.node(lead)
         if n is None or n["role"] != "orchestrator":
@@ -489,7 +532,9 @@ def _pick_lead(bus: Bus, name: str, lead: str | None, me: dict | None) -> str | 
              and _alive(bus, n) is not False]
     if len(leads) == 1:
         return leads[0]
-    raise NeedLead([_addr(x) for x in leads])
+    remote_leads = ([f"{r['device']}/{r['address']}" for r in bus.remote_sessions_list()
+                     if r.get("role") == "orchestrator"] if bus.settings.cross_device else [])
+    raise NeedLead([_addr(x) for x in leads] + remote_leads)
 
 
 def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", lead: str | None = None,
@@ -541,15 +586,15 @@ def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", l
         bus.set_gone(name, None)
         moved = bus.readdress(list(ident.get("raw") or []) + [f"{kind}:{native}"], _addr(name))
         notices += _convert(bus, old, node, renewed=bool(taken) and taken["kind"] != kind)
-    sent = [attempt(bus, m, deliver) for m in notices]
+    sent = _send_all(bus, notices, deliver)
     flushed = flush_inbox(bus, [_addr(name)], deliver)
     node = bus.node(name)
-    workers = bus.workers_of(name)
+    workers = [_addr(w) for w in bus.workers_of(name)] + _remote_workers(bus, name)
     guide = orchestrator_guide(node, workers) if role == "orchestrator" else worker_guide(node)
     return {"node": node, "address": _addr(name), "took_over": bool(taken), "readdressed": moved,
-            "notices": [{"to": m["recipient"], "state": m["state"], "error": m["error"]} for m in sent],
+            "notices": sent,
             "flushed": sum(m["state"] == "delivered" for m in flushed),
-            "workers": [_addr(w) for w in workers], "guide": guide}
+            "workers": workers, "guide": guide}
 
 
 def _convert(bus: Bus, old: dict | None, node: dict, renewed: bool = False) -> list[dict]:
@@ -558,18 +603,30 @@ def _convert(bus: Bus, old: dict | None, node: dict, renewed: bool = False) -> l
     became a worker (they become unassigned)."""
     name, out = node["name"], []
     where = f"{node['kind']}, {node['cwd'] or '?'}"
-    if old and old["role"] == "worker" and old["lead"] and old["lead"] != node["lead"] and bus.node(old["lead"]):
-        out.append(queue_message(bus, _addr(name), _addr(old["lead"]), f"worker @{name} left your group" +
-                                 (" and now leads its own." if node["role"] == "orchestrator" else "."), cut=True))
+    if old and old["role"] == "worker" and old["lead"] and old["lead"] != node["lead"]:
+        old_lead = old["lead"]
+        if _is_remote_lead(old_lead) or bus.node(old_lead):
+            wref = _worker_ref(bus, name, old_lead)
+            _notify(bus, _addr(name), _lead_addr(old_lead), f"worker {wref} left your group" +
+                    (" and now leads its own." if node["role"] == "orchestrator" else "."), out)
     if node["lead"] and (not old or old.get("lead") != node["lead"] or renewed):
-        out.append(queue_message(bus, _addr(name), _addr(node["lead"]),
-                                 f"worker @{name} ({where}) joined your group. Give it tasks with "
-                                 f"task_create(to=\"@{name}\", ...).", cut=True))
+        new_lead = node["lead"]
+        wref = _worker_ref(bus, name, new_lead)
+        _notify(bus, _addr(name), _lead_addr(new_lead),
+                f"worker {wref} ({where}) joined your group. Give it tasks with "
+                f"task_create(to=\"{wref}\", ...).", out)
     if old and old["role"] == "orchestrator" and node["role"] == "worker":
         for w in bus.workers_of(name):
             bus.set_node(w["name"], lead=None)
-            out.append(queue_message(bus, "bus", _addr(w), f"your orchestrator @{name} became a worker: you are "
-                                     f"unassigned now. Join another with `bus join --lead <name>`.", cut=True))
+            _notify(bus, "bus", _addr(w), f"your orchestrator @{name} became a worker: you are "
+                    f"unassigned now. Join another with `bus join --lead <name>`.", out)
+        q_lead = f"{bus.settings.device_id}/@{name}"
+        for rw in _remote_workers(bus, name):
+            _notify(bus, _addr(name), rw, f"your orchestrator {q_lead} became a worker: "
+                    f"you are unassigned now. Join another with `bus join --lead <name>`.", out,
+                    lead_update={"expected": q_lead, "new": None})
+        if bus.settings.cross_device:
+            bus.rewrite_remote_lead(q_lead, None)
     return out
 
 
@@ -608,7 +665,7 @@ def show_node(bus: Bus, name: str) -> dict:
     v = _node_view(bus, node)
     v["unread"] = bus.unread_count(v["address"])
     v["last_delivery_error"] = bus.last_delivery_error(v["address"])
-    v["workers"] = [_addr(w) for w in bus.workers_of(name)]
+    v["workers"] = [_addr(w) for w in bus.workers_of(name)] + _remote_workers(bus, name)
     v["active_tasks"] = [t for t in v["open_tasks"] if t["state"] in ACTIVE_TASK_STATES]
     return v
 
@@ -633,20 +690,35 @@ def _target(bus: Bus, actor: str, name: str | None) -> dict:
 
 def _may_manage(actor: str, node: dict, lead_may: bool = True):
     """The node itself, its orchestrator (lead_may) or the user (user:*, a terminal) may change a node."""
-    if actor.startswith("user:") or actor == _addr(node) or (lead_may and node["lead"] and actor == _addr(node["lead"])):
+    lead_a = _lead_addr(node.get("lead"))
+    if actor.startswith("user:") or actor == _addr(node) or (lead_may and lead_a and actor == lead_a):
         return
     who = "the node itself, its orchestrator" if lead_may else "the node itself"
     raise BusError(f"{actor} may not change @{node['name']}: only {who} or the user (from a terminal)")
 
 
-def _notify(bus: Bus, sender: str, to: str, text: str, out: list):
-    if to and to != sender:
-        out.append(queue_message(bus, sender, to, text, cut=True))
+def _notify(bus: Bus, sender: str, to: str, text: str, out: list, lead_update: dict | None = None):
+    if not to or to == sender:
+        return
+    if _is_remote_lead(to):
+        if not bus.settings.cross_device:
+            return
+        from . import sync
+        row = sync.send_remote_message(bus, sender, to, text, cut=True, lead_update=lead_update)
+        out.append({"_remote": True, "recipient": to, "state": row["state"], "error": row["error"]})
+        return
+    out.append(queue_message(bus, sender, to, text, cut=True))
 
 
 def _send_all(bus: Bus, notices: list, deliver) -> list[dict]:
-    sent = [attempt(bus, m, deliver) for m in notices]
-    return [{"to": m["recipient"], "state": m["state"], "error": m["error"]} for m in sent]
+    out = []
+    for m in notices:
+        if m.get("_remote"):
+            out.append({"to": m["recipient"], "state": m["state"], "error": m["error"]})
+        else:
+            r = attempt(bus, m, deliver)
+            out.append({"to": r["recipient"], "state": r["state"], "error": r["error"]})
+    return out
 
 
 def rename(bus: Bus, actor: str, name: str | None, new: str, deliver=None) -> dict:
@@ -662,9 +734,17 @@ def rename(bus: Bus, actor: str, name: str | None, new: str, deliver=None) -> di
         r = bus.rename_node(old, new)
         me = actor if actor != _addr(old) else _addr(new)
         if node["lead"]:
-            _notify(bus, me, _addr(node["lead"]), f"worker @{old} is now @{new}.", notices)
+            old_ref = _worker_ref(bus, old, node["lead"])
+            new_ref = _worker_ref(bus, new, node["lead"])
+            _notify(bus, me, _lead_addr(node["lead"]), f"worker {old_ref} is now {new_ref}.", notices)
         for w in bus.workers_of(new):
             _notify(bus, me, _addr(w), f"your orchestrator @{old} is now @{new}.", notices)
+        q_old, q_new = f"{bus.settings.device_id}/@{old}", f"{bus.settings.device_id}/@{new}"
+        for rw in _remote_workers(bus, old):
+            _notify(bus, me, rw, f"your orchestrator {q_old} is now {q_new}.", notices,
+                    lead_update={"expected": q_old, "new": q_new})
+        if bus.settings.cross_device:
+            bus.rewrite_remote_lead(q_old, q_new)
         if actor != _addr(old):
             _notify(bus, actor, _addr(new), f"you are now @{new} on agent-bus (was @{old}): pass me=\"@{new}\" "
                                             f"if a tool shows you as unknown.", notices)
@@ -686,7 +766,7 @@ def move(bus: Bus, actor: str, worker: str | None, lead: str, deliver=None) -> d
         new = bus.set_node(node["name"], lead=new_lead)
         notices += _convert(bus, node, new)
         if actor != _addr(node):
-            _notify(bus, actor, _addr(node), f"you now work for @{new_lead}." if new_lead else
+            _notify(bus, actor, _addr(node), f"you now work for {_lead_addr(new_lead)}." if new_lead else
                     "you are unassigned now: join a group with `bus join --lead <name>`.", notices)
     return {"node": bus.node(node["name"]), "notices": _send_all(bus, notices, deliver)}
 
@@ -708,7 +788,7 @@ def set_role(bus: Bus, actor: str, name: str, role: str, lead: str | None = None
         new = bus.set_node(node["name"], **cols)
         notices += _convert(bus, node, new)
         _notify(bus, actor, _addr(node), f"you are now {'an orchestrator' if role == 'orchestrator' else 'a worker'}"
-                + (f" of @{new_lead}" if new_lead else "") + " on agent-bus.", notices)
+                + (f" of {_lead_addr(new_lead)}" if new_lead else "") + " on agent-bus.", notices)
     return {"node": bus.node(node["name"]), "notices": _send_all(bus, notices, deliver)}
 
 
@@ -747,6 +827,8 @@ def set_team_name(bus: Bus, actor: str, lead: str | None = None, team_name: str 
         if me_node["role"] == "orchestrator":
             node = me_node
         elif me_node.get("lead"):
+            if _is_remote_lead(me_node["lead"]):
+                raise BusError(f"your orchestrator {me_node['lead']} is on a remote device: run `bus team` there")
             node = bus.node(me_node["lead"])
             if node is None:
                 raise BusError(f"no orchestrator @{me_node['lead']}: see `bus ls`")
@@ -849,11 +931,18 @@ def remove(bus: Bus, actor: str, name: str | None = None, reassign_to: str | Non
                 _cancel_tx(bus, actor, t["id"], f"its worker {a} was removed by {actor}", pending)
                 finals.append(t["id"])
                 done.append({"task": t["id"], "how": "cancelled"})
-        if node["lead"] and actor != _addr(node["lead"]):
-            _notify(bus, actor, _addr(node["lead"]), f"worker {a} left the bus" +
+        if node["lead"] and actor != _lead_addr(node["lead"]):
+            wref = _worker_ref(bus, node["name"], node["lead"])
+            _notify(bus, actor, _lead_addr(node["lead"]), f"worker {wref} left the bus" +
                     ("." if actor == a else f" (removed by {actor})."), pending)
         for w in bus.workers_of(node["name"]):
             _notify(bus, actor, _addr(w), f"your orchestrator {a} left the bus: you are unassigned now.", pending)
+        q_lead = f"{bus.settings.device_id}/{a}"
+        for rw in _remote_workers(bus, node["name"]):
+            _notify(bus, actor, rw, f"your orchestrator {q_lead} left the bus: "
+                    f"you are unassigned now.", pending, lead_update={"expected": q_lead, "new": None})
+        if bus.settings.cross_device:
+            bus.rewrite_remote_lead(q_lead, None)
         bus.delete_node(node["name"], why=f"removed by {actor}")
     return {"removed": a, "tasks": done, "notices": _after_commit(bus, pending, finals, deliver)}
 
@@ -878,7 +967,14 @@ def end_group(bus: Bus, actor: str, name: str | None = None, cancel_open: bool =
         for w in workers:
             bus.set_node(w["name"], lead=None)
             _notify(bus, a, _addr(w), f"the group of {a} ended: you are unassigned now.", pending)
-    return {"ended": a, "workers": [_addr(w) for w in workers], "cancelled": finals,
+        remote_ws = _remote_workers(bus, node["name"])
+        q_lead = f"{bus.settings.device_id}/{a}"
+        for rw in remote_ws:
+            _notify(bus, a, rw, f"the group of {q_lead} ended: you are unassigned now.", pending,
+                    lead_update={"expected": q_lead, "new": None})
+        if bus.settings.cross_device:
+            bus.rewrite_remote_lead(q_lead, None)
+    return {"ended": a, "workers": [_addr(w) for w in workers] + remote_ws, "cancelled": finals,
             "notices": _after_commit(bus, pending, finals, deliver)}
 
 
@@ -1325,7 +1421,7 @@ def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True,
                     node = bus.set_node(r["name"], **cols)
                     bus.set_gone(r["name"], None)
                     role_info = "orchestrator" if node["role"] == "orchestrator" else (
-                        f"worker of @{node['lead']}" if node["lead"] else "unassigned worker"
+                        f"worker of {_lead_addr(node['lead'])}" if node["lead"] else "unassigned worker"
                     )
                     notice = queue_message(
                         bus, "bus", r["address"],

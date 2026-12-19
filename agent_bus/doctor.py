@@ -115,7 +115,16 @@ def check_nodes(bus: Bus, apply: bool = False) -> list[dict]:
                          (f"removed {', '.join(done)}" if apply else "remove with `bus prune --apply` or doctor --apply")))
         if apply:
             nodes = bus.nodes()  # the prune removed nodes and unassigned their workers
-    headless = [n for n in nodes if n["role"] == "worker" and n["lead"] and alive.get(n["lead"], False) is False]
+    def _lead_alive(lead: str):
+        if "/" in lead:
+            if not bus.settings.cross_device:
+                return False
+            dev, _, local = lead.partition("/")
+            rs = bus.remote_session(dev, local)
+            return bool(rs and rs.get("role") == "orchestrator")
+        return alive.get(lead, False)
+
+    headless = [n for n in nodes if n["role"] == "worker" and n["lead"] and _lead_alive(n["lead"]) is False]
     if headless:
         if apply:
             for n in headless:

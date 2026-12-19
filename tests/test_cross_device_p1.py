@@ -518,3 +518,232 @@ def test_xd8_missing_blob_preserves_cursor_and_sweep_deletes_unreferenced_blobs(
     finally:
         server.close()
 
+
+# --- xd9: cross-device remote --lead <device>/@<name> ---
+
+def test_xd9_remote_lead_join_notices_presence_and_ls_grouping(tmp_path):
+    from agent_bus import cli, doctor, ops
+
+    clk = Clock()
+    mac = make_device(tmp_path, "macbook", clk)
+    gpu = make_device(tmp_path, "cthgpu", clk)
+    off = make_device(tmp_path, "localonly", clk, cross_device=False)
+    hub = FakeHub()
+    r_mac, r_gpu = hub.relay("macbook"), hub.relay("cthgpu")
+    rec_mac, rec_gpu = Recorder(), Recorder()
+    try:
+        gpu.add_node("hibike-lead", "agy", "11111111-1111-4111-8111-111111111111", "orchestrator", None,
+                     cwd="/data/asuka")
+        gpu.add_node("local-w", "claude", "22222222-2222-4222-8222-222222222222", "worker", "hibike-lead",
+                     cwd="/data/asuka")
+        sync.publish_local_presence(gpu, r_gpu, state_fn=lambda _: "idle")
+        assert sync.sync_remote_presence(mac, r_mac) == 2
+
+        mac_ident = {"kind": "agy", "native_id": "33333333-3333-4333-8333-333333333333",
+                     "cwd": "/work/scripts", "raw": ["agy:33333333-3333-4333-8333-333333333333"]}
+
+        # Validation guards.
+        with pytest.raises(BusError, match="cross-device"):
+            ops.join(off, mac_ident, "hibike-mac", lead="cthgpu/@hibike-lead", deliver=rec_mac)
+        with pytest.raises(BusError, match="<device>/@<name>"):
+            ops.join(mac, mac_ident, "hibike-mac", lead="cthgpu/claude:boss", deliver=rec_mac)
+        with pytest.raises(BusError, match="not a live remote orchestrator"):
+            ops.join(mac, mac_ident, "hibike-mac", lead="cthgpu/@local-w", deliver=rec_mac)
+        with pytest.raises(BusError, match="not a live remote orchestrator"):
+            ops.join(mac, mac_ident, "hibike-mac", lead="cthgpu/@nobody", deliver=rec_mac)
+        with pytest.raises(ops.NeedLead) as exc:
+            ops.join(mac, mac_ident, "hibike-mac", deliver=rec_mac)
+        assert "cthgpu/@hibike-lead" in exc.value.options
+
+        # Own-device qualified lead normalizes to bare local lead name.
+        mac.add_node("mac-lead", "codex", "44444444-4444-4444-8444-444444444444", "orchestrator", None, cwd="/work")
+        own_ident = {"kind": "codex", "native_id": "55555555-5555-4555-8555-555555555555",
+                     "cwd": "/work", "raw": ["codex:55555555-5555-4555-8555-555555555555"]}
+        own_r = ops.join(mac, own_ident, "own-w", lead="macbook/@mac-lead", deliver=rec_mac)
+        assert own_r["node"]["lead"] == "mac-lead"
+
+        # Join remote lead: stores qualified lead, formats guide/CLI cleanly, queues cross-host join notice.
+        r = ops.join(mac, mac_ident, "hibike-mac", lead="cthgpu/@hibike-lead", deliver=rec_mac)
+        assert r["node"]["lead"] == "cthgpu/@hibike-lead"
+        assert "your orchestrator is cthgpu/@hibike-lead" in r["guide"]
+        assert "@cthgpu/" not in r["guide"]
+        jtxt = cli.join_text(r)
+        assert "lead cthgpu/@hibike-lead" in jtxt and "@cthgpu/" not in jtxt
+        assert r["notices"] == [{"to": "cthgpu/@hibike-lead", "state": "queued", "error": None}]
+
+        # Re-joining without --lead keeps the remote lead.
+        r_again = ops.join(mac, mac_ident, deliver=rec_mac)
+        assert r_again["node"]["lead"] == "cthgpu/@hibike-lead" and r_again["notices"] == []
+
+        # Cross-host join notice reaches cthgpu/@hibike-lead with exact task_create address.
+        assert sync.flush_outbox(mac, r_mac)["sent"] == 1
+        assert sync.pull_and_apply(gpu, r_gpu, deliver=rec_gpu)["applied"] == 1
+        assert len(rec_gpu.sent) == 1
+        assert rec_gpu.sent[0][0] == "@hibike-lead"
+        assert 'task_create(to="macbook/@hibike-mac"' in rec_gpu.sent[0][1]
+
+        # Presence carries `lead`, so both hosts group the cross-device team in `bus ls` and `show_node`.
+        sync.publish_local_presence(mac, r_mac, state_fn=lambda _: "busy")
+        assert sync.sync_remote_presence(gpu, r_gpu) == 3
+        assert "macbook/@hibike-mac" in ops.show_node(gpu, "hibike-lead")["workers"]
+
+        gpu_ls = cli.tree_text(gpu, ops.list_nodes(gpu), remote_sessions=ops.list_remote_sessions(gpu))
+        assert "└─ macbook/@hibike-mac" in gpu_ls
+        gpu_tail = gpu_ls.split("remote sessions:", 1)[1] if "remote sessions:" in gpu_ls else ""
+        assert "macbook/@hibike-mac" not in gpu_tail  # grouped under @hibike-lead, not duplicated below
+
+        mac_ls = cli.tree_text(mac, ops.list_nodes(mac), remote_sessions=ops.list_remote_sessions(mac))
+        assert "cthgpu/@hibike-lead" in mac_ls and "└─ @hibike-mac" in mac_ls
+        assert "unassigned:" not in mac_ls
+        mac_tail = mac_ls.split("remote sessions:", 1)[1] if "remote sessions:" in mac_ls else ""
+        assert "   cthgpu/@hibike-lead" not in mac_tail  # grouped header, not repeated as a flat session row
+        assert "[lead: cthgpu/@hibike-lead]" in mac_tail  # remote sibling worker still shows its lead
+
+        # Doctor: live remote lead is NOT headless; expired remote lead IS headless and ls marks offline.
+        checks_live = {c["check"]: c for c in doctor.check_nodes(mac)}
+        assert "headless workers" not in checks_live
+        clk.advance(mac.settings.presence_ttl + 10)
+        checks_exp = {c["check"]: c for c in doctor.check_nodes(mac)}
+        assert "headless workers" in checks_exp and "@hibike-mac" in checks_exp["headless workers"]["detail"]
+        mac_ls_off = cli.tree_text(mac, ops.list_nodes(mac), remote_sessions=ops.list_remote_sessions(mac))
+        assert "cthgpu/@hibike-lead" in mac_ls_off and "(remote lead offline)" in mac_ls_off
+    finally:
+        mac.close()
+        gpu.close()
+        off.close()
+
+
+def test_xd9_remote_lead_move_rename_leave_end_group_and_migration(tmp_path):
+    import sqlite3
+    from agent_bus import ops
+
+    # Old DB without remote_sessions.lead migrates cleanly.
+    mig_root = tmp_path / "mig"
+    mig_root.mkdir()
+    con = sqlite3.connect(mig_root / "bus.db")
+    con.execute("CREATE TABLE remote_sessions (device TEXT NOT NULL, address TEXT NOT NULL, kind TEXT NOT NULL,"
+                " role TEXT NOT NULL DEFAULT '', cwd TEXT, state TEXT, updated_at REAL NOT NULL,"
+                " expires_at REAL NOT NULL, PRIMARY KEY (device, address))")
+    con.commit()
+    con.close()
+    mb = Bus(root=mig_root)
+    try:
+        assert "lead" in mb._columns("remote_sessions")
+    finally:
+        mb.close()
+
+    clk = Clock()
+    mac = make_device(tmp_path, "macbook", clk)
+    gpu = make_device(tmp_path, "cthgpu", clk)
+    hub = FakeHub()
+    r_mac, r_gpu = hub.relay("macbook"), hub.relay("cthgpu")
+    rec_mac, rec_gpu = Recorder(), Recorder()
+    try:
+        gpu.add_node("hibike-lead", "agy", "11111111-1111-4111-8111-111111111111", "orchestrator", None, cwd="/data")
+        sync.publish_local_presence(gpu, r_gpu, state_fn=lambda _: "idle")
+        sync.sync_remote_presence(mac, r_mac)
+
+        w_ident = {"kind": "agy", "native_id": "22222222-2222-4222-8222-222222222222",
+                   "cwd": "/work", "raw": ["agy:22222222-2222-4222-8222-222222222222"]}
+        ops.join(mac, w_ident, "hibike-mac", lead="none", deliver=rec_mac)
+
+        # Move onto remote lead -> notifies remote lead and worker (with clean address).
+        mv = ops.move(mac, "user:me", "hibike-mac", "cthgpu/@hibike-lead", deliver=rec_mac)
+        assert mv["node"]["lead"] == "cthgpu/@hibike-lead"
+        assert any("you now work for cthgpu/@hibike-lead." in body for _, body, _ in rec_mac.sent)
+        assert sync.flush_outbox(mac, r_mac)["sent"] == 1
+        assert sync.pull_and_apply(gpu, r_gpu, deliver=rec_gpu)["applied"] == 1
+        assert "macbook/@hibike-mac" in rec_gpu.sent[-1][1] and "joined your group" in rec_gpu.sent[-1][1]
+
+        # Worker with remote lead cannot run local `bus team`.
+        with pytest.raises(BusError, match="remote device"):
+            ops.set_team_name(mac, "@hibike-mac", None, "Team X")
+
+        # Rename worker -> notifies remote lead with qualified old/new addresses.
+        ops.rename(mac, "@hibike-mac", None, "hibike-mbp", deliver=rec_mac)
+        assert sync.flush_outbox(mac, r_mac)["sent"] == 1
+        assert sync.pull_and_apply(gpu, r_gpu, deliver=rec_gpu)["applied"] == 1
+        assert "macbook/@hibike-mac is now macbook/@hibike-mbp." in rec_gpu.sent[-1][1]
+
+        # Move off remote lead -> notifies remote lead that worker left group.
+        ops.move(mac, "@hibike-mbp", None, "none", deliver=rec_mac)
+        assert sync.flush_outbox(mac, r_mac)["sent"] == 1
+        assert sync.pull_and_apply(gpu, r_gpu, deliver=rec_gpu)["applied"] == 1
+        assert "macbook/@hibike-mbp left your group" in rec_gpu.sent[-1][1]
+
+        # Re-attach and publish presence so cthgpu sees macbook/@hibike-mbp as its remote worker.
+        ops.move(mac, "@hibike-mbp", None, "cthgpu/@hibike-lead", deliver=rec_mac)
+        sync.flush_outbox(mac, r_mac)
+        sync.pull_and_apply(gpu, r_gpu, deliver=rec_gpu)
+        sync.publish_local_presence(mac, r_mac, state_fn=lambda _: "idle")
+        sync.sync_remote_presence(gpu, r_gpu)
+
+        # End group on cthgpu -> notifies remote worker AND clears its stored lead on macbook.
+        eg = ops.end_group(gpu, "@hibike-lead", deliver=rec_gpu)
+        assert "macbook/@hibike-mbp" in eg["workers"]
+        assert sync.flush_outbox(gpu, r_gpu)["sent"] == 1
+        assert sync.pull_and_apply(mac, r_mac, deliver=rec_mac)["applied"] == 1
+        assert "the group of cthgpu/@hibike-lead ended" in rec_mac.sent[-1][1]
+        assert mac.node("hibike-mbp")["lead"] is None
+
+        # Re-attach -> back-to-back double rename BEFORE fresh presence -> both lead_updates chain cleanly.
+        ops.move(mac, "@hibike-mbp", None, "cthgpu/@hibike-lead", deliver=rec_mac)
+        sync.flush_outbox(mac, r_mac)
+        sync.pull_and_apply(gpu, r_gpu, deliver=rec_gpu)
+        sync.publish_local_presence(mac, r_mac, state_fn=lambda _: "idle")
+        sync.sync_remote_presence(gpu, r_gpu)
+        # Inject a malformed remote presence row with matching lead: must be ignored, never roll back local ops.
+        gpu.upsert_remote_presence("weird", [
+            {"address": "not valid addr", "kind": "agy", "role": "worker", "lead": "cthgpu/@hibike-lead"},
+            {"address": "@fake-orch", "kind": "agy", "role": "orchestrator", "lead": "cthgpu/@hibike-lead"},
+        ])
+
+        ops.rename(gpu, "@hibike-lead", None, "hibike-boss", deliver=rec_gpu)
+        ops.rename(gpu, "@hibike-boss", None, "hibike-final", deliver=rec_gpu)
+        assert sync.flush_outbox(gpu, r_gpu)["sent"] == 2
+        assert sync.pull_and_apply(mac, r_mac, deliver=rec_mac)["applied"] == 2
+        assert mac.node("hibike-mbp")["lead"] == "cthgpu/@hibike-final"
+
+        # Stale lead_update (mismatched expected) is a no-op AND suppresses the obsolete notice;
+        # spoofed device lead_update is rejected.
+        sent_before = len(rec_mac.sent)
+        stale = envelope.make_envelope(
+            "message", "cthgpu", "macbook", "cthgpu/@hibike-final", "macbook/@hibike-mbp",
+            {"text": "stale", "lead_update": {"expected": "cthgpu/@old-lead", "new": None}},
+        )
+        hub.push(stale)
+        assert sync.pull_and_apply(mac, r_mac, deliver=rec_mac)["applied"] == 1
+        assert mac.node("hibike-mbp")["lead"] == "cthgpu/@hibike-final"
+        assert len(rec_mac.sent) == sent_before  # obsolete notice suppressed
+
+        spoof = envelope.make_envelope(
+            "message", "evil", "macbook", "evil/@attacker", "macbook/@hibike-mbp",
+            {"text": "hijack", "lead_update": {"expected": "cthgpu/@hibike-final", "new": None}},
+        )
+        hub.push(spoof)
+        assert sync.pull_and_apply(mac, r_mac, deliver=rec_mac)["rejected"] == 1
+        assert mac.node("hibike-mbp")["lead"] == "cthgpu/@hibike-final"
+
+        # Remove orchestrator on cthgpu immediately (even before fresh presence) -> clears worker's stored lead.
+        ops.remove(gpu, "@hibike-final", deliver=rec_gpu)
+        assert sync.flush_outbox(gpu, r_gpu)["sent"] == 1
+        assert sync.pull_and_apply(mac, r_mac, deliver=rec_mac)["applied"] == 1
+        assert mac.node("hibike-mbp")["lead"] is None
+
+        # Remove worker on macbook when re-attached to a new remote lead -> notifies remote lead.
+        gpu.add_node("hibike-v2", "agy", "99999999-9999-4999-8999-999999999999", "orchestrator", None, cwd="/data")
+        sync.publish_local_presence(gpu, r_gpu, state_fn=lambda _: "idle")
+        sync.sync_remote_presence(mac, r_mac)
+        ops.move(mac, "@hibike-mbp", None, "cthgpu/@hibike-v2", deliver=rec_mac)
+        sync.flush_outbox(mac, r_mac)
+        sync.pull_and_apply(gpu, r_gpu, deliver=rec_gpu)
+
+        ops.remove(mac, "@hibike-mbp", deliver=rec_mac)
+        assert sync.flush_outbox(mac, r_mac)["sent"] == 1
+        assert sync.pull_and_apply(gpu, r_gpu, deliver=rec_gpu)["applied"] == 1
+        assert "macbook/@hibike-mbp left the bus." in rec_gpu.sent[-1][1]
+    finally:
+        mac.close()
+        gpu.close()
+
+

@@ -58,7 +58,7 @@ _TOOL_SPECS = [
     ("task_cancel", "Cancel a task you created and notify its worker.", {**TASK_ID, "note": {"type": "string"}},
      ("task_id",)),
     ("bus_list", "List joined nodes and unjoined sessions with open tasks.", None, ()),
-    ("bus_join", "Join as @name (role: worker|orchestrator, lead: @name|none).",
+    ("bus_join", "Join as @name (role: worker|orchestrator, lead: @name|dev/@name|none).",
      {"name": {"type": "string"}, "role": {"type": "string", "enum": ["worker", "orchestrator"]},
       "lead": {"type": "string"}, "label": {"type": "string"}, "take_over": {"type": "boolean"}}, ()),
     ("bus_leave", "Leave the bus (open tasks need reassign, cancel or force).",

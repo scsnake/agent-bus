@@ -206,7 +206,7 @@ F = [
  ("n final rows moved too", "agent_bus/store.py", "WHERE {col} IN ({marks}) AND state NOT IN\"\n                                           f\" ({final})\", (new, *old, *FINAL_TASK_STATES))", "WHERE {col} IN ({marks})\", (new, *old))", "test_n_join_moves"),
  ("n raw address not canonical", "agent_bus/ops.py", "    return NODE_PREFIX + node[\"name\"] if node else address\n", "    return address\n", "test_n_raw_addresses"),
  ("n seen_at every call", "agent_bus/store.py", " WHERE name = ? AND (seen_at IS NULL OR seen_at < ?)\",\n                        (now, name, now - self.SEEN_EVERY))", " WHERE name = ? AND ? > 0\",\n                        (now, name, now - self.SEEN_EVERY))", "test_n_seen_at"),
- ("n workers kept under a worker", "agent_bus/ops.py", "            bus.set_node(w[\"name\"], lead=None)\n            out.append(", "            out.append(", "test_n_lead_becomes_worker"),
+ ("n workers kept under a worker", "agent_bus/ops.py", "            bus.set_node(w[\"name\"], lead=None)\n            _notify(bus, \"bus\", _addr(w),", "            _notify(bus, \"bus\", _addr(w),", "test_n_lead_becomes_worker"),
  ("n claude node sent by name", "agent_bus/adapters/claude.py", "    e = entry_by_session(native_id)\n    if e is None:\n        raise BusError(f\"no live Claude session with session id", "    e = claude_entry(native_id)\n    if e is None:\n        raise BusError(f\"no live Claude session with session id", "test_n_claude_node_is_sent"),
  ("n farthest process wins", "agent_bus/adapters/__init__.py", "    for pid, comm in chain:\n        name = comm", "    for pid, comm in reversed(chain):\n        name = comm", "test_n_nearest"),
  ("n agy subagent allowed", "agent_bus/adapters/agy.py", "    if root_conv and conv and root_conv != conv and not allow_subagent:", "    if False:", "test_n_agy_subagent"),
@@ -236,7 +236,7 @@ F = [
  ("b doctor stuck work passes", "agent_bus/doctor.py", "        out.append(check(\"stuck work\", False,", "        out.append(check(\"stuck work\", True,", "test_b_doctor_node"),
  ("b doctor other bus passes", "agent_bus/doctor.py", "            out.append(check(f\"mcp {kind}\", False, f\"AGENT_BUS_DIR", "            out.append(check(f\"mcp {kind}\", True, f\"AGENT_BUS_DIR", "test_b_doctor_setup"),
  ("b doctor sandbox not checked", "agent_bus/doctor.py", "        if cfg.get(\"sandbox_mode\") == \"workspace-write\" and not any(", "        if False and not any(", "test_b_doctor_setup"),
- ("b gone_at not migrated", "agent_bus/store.py", ", (\"nodes\", \"gone_at\", \"REAL\"))", ")", "test_b_old_nodes_table"),
+ ("b gone_at not migrated", "agent_bus/store.py", ", (\"nodes\", \"gone_at\", \"REAL\"),", ",", "test_b_old_nodes_table"),
  ("c cli sender always user:cli", "agent_bus/cli.py", "        who = a.who or auto_sender(b)", "        who = a.who or \"user:cli\"", "test_c_cli_sender"),
  ("c mcp join hides the choices", "agent_bus/mcp_server.py", "                raise BusError(f\"{e}. Choices: {', '.join(e.options) or 'none'}\") from None", "                raise BusError(str(e)) from None", "test_c_mcp_join_lead"),
  ("r reassign cancel without copy", "agent_bus/ops.py", "    pending, finals = [], []\n    with bus.tx():\n        t = bus.task(task_id)", "    pending, finals = [], []\n    with __import__(\"contextlib\").nullcontext():\n        t = bus.task(task_id)", "test_r_reassign_of_a_started"),
@@ -355,6 +355,15 @@ F = [
  ("v5 derive_name ignores rename", "agent_bus/ops.py", "    titled = _session_name_base(bus, ident)", "    titled = None", "test_v5_derive_name_uses_agy_and_claude_rename_titles"),
  ("v5 agy title skips profiles", "agent_bus/adapters/agy.py", "    profiles = oslayer.user_home() / \".local\" / \"share\" / \"agy-profiles\"", "    profiles = oslayer.user_home() / \".local\" / \"share\" / \"no-such-profiles\"", "test_v5_derive_name_uses_agy_and_claude_rename_titles"),
  ("v5 rename allows reserved word", "agent_bus/ops.py", "    if not cand or cand in RESERVED_NODE_NAMES or cand == (ident.get(\"native_id\") or \"\").strip().lower():", "    if not cand or cand == (ident.get(\"native_id\") or \"\").strip().lower():", "test_v5_derive_name_uses_agy_and_claude_rename_titles"),
+ # Cross-device remote --lead <device>/@<name>.
+ ("xd9 remote lead accepts worker", "agent_bus/ops.py", "                if rs is None or rs.get(\"role\") != \"orchestrator\":", "                if rs is None:", "test_xd9_remote_lead_join"),
+ ("xd9 remote lead off gate bypass", "agent_bus/ops.py", "            if not bus.settings.cross_device:\n                raise BusError(\"remote lead requires cross-device mode (see `bus remote init`)\")", "            if False:\n                raise BusError(\"remote lead requires cross-device mode (see `bus remote init`)\")", "test_xd9_remote_lead_join"),
+ ("xd9 presence drops lead", "agent_bus/sync.py", "            \"lead\": lead_val,", "            \"lead\": None,", "test_xd9_remote_lead_join"),
+ ("xd9 doctor flags live remote lead", "agent_bus/doctor.py", "        if \"/\" in lead:\n            if not bus.settings.cross_device:\n                return False\n            dev, _, local = lead.partition(\"/\")\n            rs = bus.remote_session(dev, local)\n            return bool(rs and rs.get(\"role\") == \"orchestrator\")", "        if False:\n            pass", "test_xd9_remote_lead_join"),
+ ("xd9 end_group skips remote worker", "agent_bus/ops.py", "        remote_ws = _remote_workers(bus, node[\"name\"])", "        remote_ws = []", "test_xd9_remote_lead_move"),
+ ("xd9 lead_update not applied", "agent_bus/sync.py", "                        if lead_update is not None:\n                            deliver_msg = _apply_lead_update(bus, env[\"from_device\"], local_to, lead_update)", "                        if False:\n                            deliver_msg = _apply_lead_update(bus, env[\"from_device\"], local_to, lead_update)", "test_xd9_remote_lead_move"),
+ ("xd9 stale lead notice delivered", "agent_bus/sync.py", "                        if deliver_msg:\n                            m = bus.add_message(", "                        if True:\n                            m = bus.add_message(", "test_xd9_remote_lead_move"),
+ ("xd9 lead_update spoof accepted", "agent_bus/sync.py", "    if exp_dev != from_device or not is_node(exp_local):", "    if False:", "test_xd9_remote_lead_move"),
 ]
 import os
 ALLOW_SKIPPED = "--allow-skipped" in sys.argv[1:]

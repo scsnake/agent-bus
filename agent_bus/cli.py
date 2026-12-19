@@ -218,10 +218,14 @@ def short_path(p: str | None) -> str:
     return "?" if not p else "~" + p[len(home):] if p == home or p.startswith(home + os.sep) else p
 
 
+def _fmt_lead(lead: str) -> str:
+    return lead if "/" in lead else f"@{lead}"
+
+
 def join_text(r: dict) -> str:
     n = r["node"]
     lines = [f"{r['address']}: {n['role']} ({n['kind']}, {short_path(n['cwd'])})"
-             + (f", lead @{n['lead']}" if n["lead"] else "") + (" [took over the name]" if r["took_over"] else "")]
+             + (f", lead {_fmt_lead(n['lead'])}" if n["lead"] else "") + (" [took over the name]" if r["took_over"] else "")]
     moved = r["readdressed"]
     if moved["tasks"] or moved["messages"]:
         lines.append(f"open rows moved to {r['address']}: {moved['tasks']} task fields, {moved['messages']} messages")
@@ -313,8 +317,11 @@ def recover_text(r: dict) -> str:
 
 def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = (),
               remote_sessions: list[dict] = ()) -> str:
-    """The groups: each orchestrator with its workers, then the unassigned workers."""
+    """The groups: each orchestrator with its local and remote workers, remote-led local workers, then unassigned."""
     by = {n["name"]: n for n in nodes}
+    rem_list = list(remote_sessions)
+    rem_by_addr = {f"{r['device']}/{r['address']}": r for r in rem_list}
+    used_remote: set[str] = set()
 
     def line(n, prefix=""):
         tasks = ", ".join(f"task {t['id']} {t['state']}" for t in n["open_tasks"] if t["as"] == "worker")
@@ -324,27 +331,53 @@ def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = (),
                 f"{n.get('model') or '-':<24} {short_path(n['cwd'])}" + (f"  [{n['label']}]" if n["label"] else "")
                 + (f"  {extra}" if extra else ""))
 
+    def rline(r, prefix="", show_lead: bool = False):
+        addr = f"{r['device']}/{r['address']}"
+        tail = f"  [lead: {r['lead']}]" if show_lead and r.get("lead") else ""
+        return (f"{prefix}{addr:<24} {r.get('kind') or '-':<6} {r.get('role') or '-':<12} "
+                f"{r.get('state') or '-':<8} {short_path(r.get('cwd'))}{tail}")
+
     out = [f"bus: {short_path(str(b.root))}  device: {b.settings.device_id}"]
     for n in nodes:
         if n["role"] == "orchestrator":
             if n.get("team_name"):
                 out.append(f"team: {n['team_name']}")
             out.append(line(n))
-            ws = [w for w in nodes if w["lead"] == n["name"]]
-            out += [line(w, "└─ " if i == len(ws) - 1 else "├─ ") for i, w in enumerate(ws)]
-    loose = [n for n in nodes if n["role"] == "worker" and n["lead"] not in by]
+            local_ws = [w for w in nodes if w["lead"] == n["name"]]
+            lead_key = f"{b.settings.device_id}/@{n['name']}"
+            remote_ws = [r for r in rem_list if r.get("lead") == lead_key]
+            children = [("local", w) for w in local_ws] + [("remote", r) for r in remote_ws]
+            for i, (ckind, item) in enumerate(children):
+                pfx = "└─ " if i == len(children) - 1 else "├─ "
+                if ckind == "local":
+                    out.append(line(item, pfx))
+                else:
+                    out.append(rline(item, pfx))
+                    used_remote.add(f"{item['device']}/{item['address']}")
+    remote_groups: dict[str, list[dict]] = {}
+    for n in nodes:
+        if n["role"] == "worker" and n.get("lead") and "/" in n["lead"]:
+            remote_groups.setdefault(n["lead"], []).append(n)
+    for rlead, ws in remote_groups.items():
+        if rlead in rem_by_addr:
+            out.append(rline(rem_by_addr[rlead]))
+            used_remote.add(rlead)
+        else:
+            out.append(f"{rlead:<24} (remote lead offline)")
+        out += [line(w, "└─ " if i == len(ws) - 1 else "├─ ") for i, w in enumerate(ws)]
+    loose = [n for n in nodes if n["role"] == "worker"
+             and (not n["lead"] or ("/" not in n["lead"] and n["lead"] not in by))]
     if loose:
         out.append("unassigned:")
         out += [line(n, "   ") for n in loose]
     if not nodes:
         out.append("no nodes: run `bus lead` or `bus join` in an agent session")
     out += unjoined_text(list(not_joined))
-    if remote_sessions:
+    rem_left = [r for r in rem_list if f"{r['device']}/{r['address']}" not in used_remote]
+    if rem_left:
         out.append("remote sessions:")
-        for r in remote_sessions:
-            addr = f"{r['device']}/{r['address']}"
-            out.append(f"   {addr:<24} {r.get('kind') or '-':<6} {r.get('role') or '-':<12} "
-                       f"{r.get('state') or '-':<8} {short_path(r.get('cwd'))}")
+        for r in rem_left:
+            out.append(rline(r, "   ", show_lead=True))
     return "\n".join(out)
 
 

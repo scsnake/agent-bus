@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from . import delivery, oslayer
-from .address import format_address, header, is_remote_address, parse_address, parse_task_ref, routable
+from .address import format_address, header, is_node, is_remote_address, parse_address, parse_task_ref, routable
 from .delivery import CUT_MARK
 from .envelope import blob_meta, make_envelope, validate_envelope, verify_blob
 from .relay.base import Relay, RelayOffline
@@ -61,6 +61,27 @@ def _check_actor_origin(actor: str, env: dict, label: str) -> None:
     dev, _ = parse_address(actor, allow_device=True)
     if dev != env["from_device"]:
         raise BusError(f"{label} {actor!r} does not belong to originating device {env['from_device']!r}")
+
+
+def _apply_lead_update(bus: Bus, from_device: str, local_to: str, lu: dict) -> bool:
+    """Conditionally update/clear a local worker's remote `lead` when authoritative `from_device` owns both.
+    Returns True if the local worker matched `expected` and was updated; False when stale/no-op."""
+    exp_dev, exp_local = parse_address(lu["expected"], allow_device=True)
+    if exp_dev != from_device or not is_node(exp_local):
+        raise BusError(f"lead_update expected {lu['expected']!r} does not belong to {from_device!r}")
+    new_val = lu["new"]
+    if new_val is not None:
+        new_dev, new_local = parse_address(new_val, allow_device=True)
+        if new_dev != from_device or not is_node(new_local):
+            raise BusError(f"lead_update new {new_val!r} does not belong to {from_device!r}")
+        new_val = f"{new_dev}/{new_local}"
+    if not is_node(local_to):
+        return False
+    cur = bus.db.execute(
+        "UPDATE nodes SET lead = ?, updated_at = ? WHERE name = ? AND role = 'worker' AND lead = ?",
+        (new_val, bus.now(), local_to[1:], f"{exp_dev}/{exp_local}"),
+    )
+    return cur.rowcount == 1
 
 
 def _check_message_origin(env: dict) -> None:
@@ -188,15 +209,22 @@ def enqueue_authoritative_sync(bus: Bus, t: dict, blob: dict | None = None, extr
 # ---------- outbound cross-device operations ----------
 
 def send_remote_message(bus: Bus, sender: str, to: str, text: str, task: str | None = None,
-                        ttl_sec: float | None = None, wake: bool = True) -> dict:
+                        ttl_sec: float | None = None, wake: bool = True, cut: bool = False,
+                        lead_update: dict | None = None) -> dict:
     """Queue a cross-device message envelope in `outbox`."""
     my_dev = _require_enabled(bus)
     to_dev, _ = parse_address(to, allow_device=True)
     if to_dev is None or to_dev == my_dev:
         raise BusError(f"address {to!r} is not on a remote device (this device is {my_dev!r})")
     if len(text) > MAX_MESSAGE_CHARS:
-        raise BusError(f"message too long ({len(text)} > {MAX_MESSAGE_CHARS} chars): put it in a task report")
-    payload = {"text": text} if wake else {"text": text, "wake": False}
+        if not cut:
+            raise BusError(f"message too long ({len(text)} > {MAX_MESSAGE_CHARS} chars): put it in a task report")
+        text = text[:MAX_MESSAGE_CHARS - len(delivery.CUT_MARK)] + delivery.CUT_MARK
+    payload: dict = {"text": text}
+    if not wake:
+        payload["wake"] = False
+    if lead_update is not None:
+        payload["lead_update"] = dict(lead_update)
     env = make_envelope(
         kind="message",
         from_device=my_dev,
@@ -440,6 +468,7 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                 head = f"{header(env['from'], env['task'])} "
                 text = env["payload"]["text"]
                 want_wake = env["payload"].get("wake", True)
+                lead_update = env["payload"].get("lead_update")
                 body = head + text
                 m = None
                 with bus.tx():
@@ -447,9 +476,13 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                     if seen is not None:
                         status = _replay_seen(bus, my_dev, env, seen)
                     else:
-                        m = bus.add_message(env["from"], local_to, body, task_id=None,
-                                            limit=MAX_MESSAGE_CHARS + len(head), ttl_sec=env["ttl_sec"],
-                                            state="queued" if want_wake else "passive")
+                        deliver_msg = True
+                        if lead_update is not None:
+                            deliver_msg = _apply_lead_update(bus, env["from_device"], local_to, lead_update)
+                        if deliver_msg:
+                            m = bus.add_message(env["from"], local_to, body, task_id=None,
+                                                limit=MAX_MESSAGE_CHARS + len(head), ttl_sec=env["ttl_sec"],
+                                                state="queued" if want_wake else "passive")
                         bus.record_seen_envelope(env["id"], None, None, ttl_sec=env["ttl_sec"])
                         status = "applied"
                 if status == "duplicate":
@@ -457,7 +490,7 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                 elif status == "replayed":
                     replayed += 1
                 else:
-                    if want_wake:
+                    if m is not None and want_wake:
                         local_deliveries.append(m)
                     applied += 1
                 acked.append(env["id"])
@@ -638,10 +671,13 @@ def publish_local_presence(bus: Bus, relay: Relay, state_fn=None) -> dict:
         st = state_fn(n) if state_fn is not None else delivery.node_state(bus, n)
         if st is None:
             continue
+        raw_lead = n.get("lead")
+        lead_val = (raw_lead if "/" in raw_lead else f"{my_dev}/@{raw_lead}") if raw_lead else None
         sessions.append({
             "address": f"@{n['name']}",
             "kind": n["kind"],
             "role": n["role"],
+            "lead": lead_val,
             "cwd": n.get("cwd"),
             "state": st,
         })
