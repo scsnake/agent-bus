@@ -105,7 +105,7 @@ def test_p2_remote_init_dry_run_apply_and_disable(tmp_path, monkeypatch, capsys)
     # Refuses device_id 'local', unimplemented pathways, and non-HTTPS URLs
     with pytest.raises(BusError, match="local"):
         remote.plan_init(root, pathway="hub", device_id="local", hub_url="https://127.0.0.1:8765")
-    for unimpl in ("git", "claude-rc"):
+    for unimpl in ("claude-rc",):
         with pytest.raises(BusError, match="not implemented"):
             remote.plan_init(root, pathway=unimpl, device_id="laptop", folder_path="/tmp/x")
     with pytest.raises(BusError, match="http://"):

@@ -13,12 +13,13 @@ from pathlib import Path
 
 from . import crypto, oslayer
 from .address import check_device_id
+from .relay import git as git_relay
 from .store import BusError, Settings, bus_dir, tmp_name
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 PATHWAYS = ("hub", "folder", "git", "claude-rc")
-SUPPORTED_PATHWAYS = ("hub", "folder")
+SUPPORTED_PATHWAYS = ("hub", "folder", "git")
 SUPPORT_TIERS = {
     "hub": "primary",
     "folder": "primary",
@@ -54,7 +55,7 @@ def recommend_pathway(always_on_host: bool, shared_folder: bool = False, third_p
         return {
             "pathway": "git", "tier": "secondary", "encrypt": True,
             "reason": "A private Git outbox works through outbound-only firewalls and keeps audit history (10-30 s polling).",
-            "warnings": ["Git relay is planned for Phase 4; enable `age` encryption for hosted repos."],
+            "warnings": ["Enable `age` encryption for hosted repos."],
         }
     if claude_account:
         return {
@@ -99,7 +100,8 @@ def _paths_overlap(a: Path, b: Path) -> bool:
 def plan_init(root: Path | None, pathway: str, device_id: str | None = None, hub_url: str | None = None,
               token: str | None = None, cafile: str | None = None, folder_path: str | None = None,
               encrypt: bool | None = None, allow_devices: list[str] | None = None,
-              allow_http: bool = False, hub_device: str = "hub", age_key: str | None = None) -> dict:
+              allow_http: bool = False, hub_device: str = "hub", age_key: str | None = None,
+              git_repo: str | None = None, git_branch: str = "main", git_workdir: str | None = None) -> dict:
     """Build a validated dry-run plan for `bus remote init` without writing any files."""
     if pathway not in PATHWAYS:
         raise BusError(f"unknown pathway {pathway!r}: pick one of {', '.join(PATHWAYS)}")
@@ -156,6 +158,32 @@ def plan_init(root: Path | None, pathway: str, device_id: str | None = None, hub
                 warnings.append(msg_age)
         else:
             warnings.append("Encryption is disabled: only use --no-encrypt on a private sync (Syncthing or local SMB).")
+    elif pathway == "git":
+        repo = git_relay.normalize_repo_url(git_repo or "")
+        branch = git_relay.check_branch(git_branch or "main")
+        wdir = Path(git_workdir).expanduser().resolve() if git_workdir else (root_p / "git-relay")
+        if root_p == wdir or root_p.is_relative_to(wdir):
+            raise BusError("git workdir must not contain bus_dir: use a dedicated subfolder or external directory")
+        enc = True if encrypt is None else bool(encrypt)
+        relay_cfg["repo"] = repo
+        relay_cfg["branch"] = branch
+        relay_cfg["workdir"] = str(wdir)
+        relay_cfg["encrypt"] = enc
+        ok_git, msg_git = git_relay.git_available()
+        if not ok_git:
+            warnings.append(msg_git)
+        if enc:
+            kp = Path(age_key).expanduser().resolve() if age_key else (root_p / "relay.age.key")
+            if kp == wdir or kp.is_relative_to(wdir):
+                raise BusError("age key file must not be inside the git workdir")
+            relay_cfg["age_key"] = str(kp)
+            age_key_path = str(kp)
+            generate_age = not kp.exists()
+            ok_age, msg_age = crypto.age_available()
+            if not ok_age:
+                warnings.append(msg_age)
+        else:
+            warnings.append("Encryption is disabled: only use --no-encrypt on a self-hosted private Git server.")
     if allow:
         relay_cfg["allow_devices"] = allow
 
@@ -194,6 +222,9 @@ def apply_init(plan: dict) -> dict:
     if plan.get("pathway") == "folder":
         fdir = Path(plan["config"]["relay"]["folder"])
         fdir.mkdir(parents=True, exist_ok=True)
+        if plan.get("generate_age_key") and plan.get("age_key"):
+            crypto.generate_key(Path(plan["age_key"]))
+    elif plan.get("pathway") == "git":
         if plan.get("generate_age_key") and plan.get("age_key"):
             crypto.generate_key(Path(plan["age_key"]))
     save_config(root, plan["config"])

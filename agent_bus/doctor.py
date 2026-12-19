@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from . import crypto, daemon, oslayer, remote, timer
+from .relay import git as git_relay
 from .relay.base import RelayOffline
 from .relay.folder import find_conflict_copies
 from .store import ACTIVE_TASK_STATES, Bus, BusError, Settings, bus_dir
@@ -24,7 +25,7 @@ VERSION_TIMEOUT = 15  # seconds; a CLI that starts slowly (agy, the first run af
 
 def run_cmd(cmd: list[str], timeout: float = VERSION_TIMEOUT) -> tuple[int, str]:
     r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
-                       stdin=subprocess.DEVNULL)
+                       stdin=subprocess.DEVNULL, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
@@ -434,6 +435,51 @@ def check_remote(root: Path, settings: Settings, runner, now=time.time, platform
             kp = Path(rcfg.get("age_key") or (root / "relay.age.key")).expanduser().resolve()
             if remote._paths_overlap(kp, fdir):
                 out.append(check("age key", False, f"{kp} is inside the synced folder ({fdir}): move it outside"))
+            elif not kp.is_file():
+                out.append(check("age key", False, f"missing age key file: {kp}"))
+            else:
+                priv_ok, how = oslayer.private_state(kp, top=False)
+                try:
+                    pub, _ = crypto.parse_key_file(kp)
+                except BusError as e:
+                    out.append(check("age key", False, str(e)[:300]))
+                else:
+                    if priv_ok is False:
+                        out.append(check("age key", False, f"{kp}: {how}"))
+                    else:
+                        out.append(check("age key", True, f"{kp}: {how} ({pub[:16]}...)"))
+    elif pathway == "git":
+        ok_git, msg_git = git_relay.git_available()
+        out.append(check("git cli", ok_git, msg_git))
+        repo = rcfg.get("repo")
+        branch = rcfg.get("branch") or "main"
+        wdir = Path(rcfg.get("workdir") or (root / "git-relay")).expanduser().resolve()
+        root_res = root.expanduser().resolve()
+        try:
+            repo = git_relay.normalize_repo_url(repo or "")
+            branch = git_relay.check_branch(branch)
+        except BusError as e:
+            out.append(check("git repo", False, str(e)[:300]))
+            return out
+        if root_res == wdir or root_res.is_relative_to(wdir):
+            out.append(check("git workdir", False, f"{wdir} contains bus_dir ({root_res}): never put bus.db in git"))
+        else:
+            out.append(check("git workdir", True, str(wdir)))
+        if ok_git:
+            try:
+                code, output = runner(oslayer.command("git", oslayer.which) + ["ls-remote", "--heads", "--", repo])
+            except (OSError, subprocess.TimeoutExpired) as e:
+                out.append(check("git remote", False, f"unreachable ({e})"[:300]))
+            else:
+                out.append(check("git remote", code == 0,
+                                 f"{repo} reachable (branch {branch})" if code == 0 else
+                                 f"cannot reach {repo}: {first_line(output) or f'exit {code}'}"))
+        if rcfg.get("encrypt", True):
+            ok_age, msg_age = crypto.age_available()
+            out.append(check("age cli", ok_age, msg_age))
+            kp = Path(rcfg.get("age_key") or (root / "relay.age.key")).expanduser().resolve()
+            if kp == wdir or kp.is_relative_to(wdir):
+                out.append(check("age key", False, f"{kp} is inside the git workdir ({wdir}): move it outside"))
             elif not kp.is_file():
                 out.append(check("age key", False, f"missing age key file: {kp}"))
             else:

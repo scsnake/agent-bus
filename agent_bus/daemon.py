@@ -15,6 +15,7 @@ from pathlib import Path
 from . import crypto, oslayer, remote, sweep, sync, timer
 from .relay.base import Relay, RelayOffline
 from .relay.folder import FolderRelay
+from .relay.git import GitRelay
 from .relay.hub import HubRelay
 from .store import Bus, BusError, Settings, bus_dir
 
@@ -84,6 +85,31 @@ def relay_from_config(root: Path | None = None, now=None, cipher=None) -> tuple[
         relay = FolderRelay(
             folder=fdir,
             device_id=settings.device_id,
+            cipher=use_cipher if enc else None,
+            now=now or time.time,
+        )
+        return relay, rcfg
+    if pathway == "git":
+        repo = rcfg.get("repo")
+        if not repo:
+            raise BusError("git relay config is missing 'repo' URL")
+        branch = rcfg.get("branch") or "main"
+        wdir = Path(rcfg.get("workdir") or (root_p / "git-relay")).expanduser().resolve()
+        root_res = root_p.expanduser().resolve()
+        if root_res == wdir or root_res.is_relative_to(wdir):
+            raise BusError("git workdir must not contain bus_dir: use a dedicated subfolder or external directory")
+        enc = bool(rcfg.get("encrypt", True))
+        use_cipher = cipher
+        if enc and use_cipher is None:
+            key_path = Path(rcfg.get("age_key") or (root_p / "relay.age.key")).expanduser().resolve()
+            if key_path == wdir or key_path.is_relative_to(wdir):
+                raise BusError("age key file must not be inside the git workdir")
+            use_cipher = crypto.AgeCrypto.from_key_file(key_path)
+        relay = GitRelay(
+            repo_url=repo,
+            workdir=wdir,
+            device_id=settings.device_id,
+            branch=branch,
             cipher=use_cipher if enc else None,
             now=now or time.time,
         )
