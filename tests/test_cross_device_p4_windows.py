@@ -87,7 +87,7 @@ def test_p4w_schtasks_install_uninstall_status_stop_plans_and_apply(tmp_path, mo
     rel_xml_key = str((tmp_path / "rel-bus" / f"{daemon.TASK_NAME}.xml").resolve())
     rel_launcher_key = str((tmp_path / "rel-bus" / "daemon-launch.py").resolve())
     assert set(p_rel["write"]) == {rel_xml_key, rel_launcher_key}
-    assert str((tmp_path / "rel-bus").resolve()) in p_rel["write"][rel_launcher_key]
+    assert repr(str((tmp_path / "rel-bus").resolve())) in p_rel["write"][rel_launcher_key]
 
     # Unknown OS falls back to manual.
     p_other = daemon.plan("install", home=home, platform="freebsd14", root=bus_root)
