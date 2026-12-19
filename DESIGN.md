@@ -943,11 +943,14 @@ Status 2026-12-18: built and verified on macOS (`crypto.py`, `relay/folder.py`, 
 
 **Phase 4: Windows hardening and the other relays.**
 
-- The daemon on Windows is a logon Scheduled Task in the user's own logon session, not a service in session 0. Then `LOCALAPPDATA`, `PATH`, `agy.exe` and `node.exe` work as in a desktop session.
-- Keep the `oslayer.replace` retries for synced files: OneDrive, Dropbox and antivirus tools hold short read locks.
-- Upgrade: `bus daemon stop` and close the agent sessions before `uv tool install --reinstall` (10.2a).
-- `bus doctor` checks that no bus port is open on a Windows Public network profile.
-- Relays B (peer to peer), E (git) and F (vendor relays) as more modules in `agent_bus/relay/`, with the same interface.
+Status 2026-12-19: Phase 4A (Windows logon daemon + `bus daemon stop` + Windows `doctor` checks; `tests/test_cross_device_p4_windows.py`, `p4w*` fault rows) and Phase 4B (Pathway E private Git outbox relay `agent_bus/relay/git.py`; `tests/test_cross_device_p4_git.py`, `p4g*` fault rows) built and verified locally (Windows CI verification pending push). Relays B (peer to peer) and F (experimental vendor relays) remain deferred.
+
+- The daemon on Windows (`platform='schtasks'`) is a logon Scheduled Task in the user's own interactive logon session (`LogonTrigger`, `InteractiveToken`, `LeastPrivilege`, `ExecutionTimeLimit PT0S`, `RestartOnFailure`, `Hidden`), not a service in session 0. A generated `pythonw.exe`-safe launcher script sets resolved absolute `AGENT_BUS_DIR` and redirects stdio to `daemon.log` so `LOCALAPPDATA`, `PATH`, `agy.exe`, `claude.exe`, and `codex.exe` work as in a desktop session.
+- `timer.apply` uses `oslayer.replace` retries for Windows file locks; `FolderRelay` and `GitRelay` keep the same atomic write rules.
+- Upgrade: `bus daemon stop --apply` stops the OS service (`launchd`, `systemd`, `schtasks`) and verifies lock PID + `proc_start` before terminating any foreground daemon (`taskkill /PID /T /F` on Windows, `SIGTERM` on POSIX), releases the matching lock row after confirmed forced termination, and exits nonzero if stop fails. Close agent sessions before `uv tool install --reinstall` on Windows (10.2a).
+- `bus doctor` on Windows uses locale-independent `Get-ScheduledTask` status queries and inspects active TCP listeners (`Get-NetTCPConnection`) on the configured hub port against interface-scoped Windows network profiles (fails if exposed on a `Public` profile).
+- **Pathway E (`agent_bus/relay/git.py`):** composes `FolderRelay` inside a dedicated local Git working tree (`<bus_dir>/git-relay` by default) with disjoint per-device subtrees so concurrent pushes fetch and rebase without content conflicts. Enables `age` encryption by default (key stored strictly outside the worktree), rejects leading `-` URLs, embedded credentials, symlinks, mismatched fetch/push URLs, and foreign staged changes, disables CRLF conversion (`core.autocrlf=false`, `core.eol=lf`), force-stages relay files (`-f`), forces `LC_ALL=C` and explicit committer identity env vars, and commits auto-cleanup deletions cleanly. Configured with `bus remote init --pathway git --repo <url> [--branch main] [--workdir PATH] --apply`.
+- Relays B (peer to peer) and F (experimental vendor relays) remain deferred as future modules in `agent_bus/relay/` with the same interface.
 
 **Defaults** (the same as 9.3; the code has no host or network names, and all endpoints come from the config):
 

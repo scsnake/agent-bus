@@ -329,7 +329,7 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 - **Do not rename a Claude worker during a task.** The bus stores the address `claude:<name>` in the task. After `/rename`, the session gets a new address, but the task still has the old one. The worker's `task_update` calls then fail, its inbox misses messages to the old name, and the sweep can orphan the task. Rename a session only when it owns no open task.
 - **Codex liveness is unknown.** A Codex task is orphaned only `orphan_hard` (1 h) after its lease ends.
 - **Approvals.** In default permission modes, each bus tool call can ask for approval. Unattended teams need an allow-list for the `agent-bus` tools.
-- **Not built yet:** an install and uninstall script, the version checks of `bus doctor` (DESIGN.md section 1.1, rule 5), a sender allow list for local messages (rule 6; cross-device relays already support `allow_devices`), starting new sessions from the bus (`bus spawn`, section 8.2), cross-device Phase 4 relays (Git outbox, experimental vendor relays, and Windows logon daemon automation), worktrees for parallel edits, and loop limits.
+- **Not built yet:** an install and uninstall script, the version checks of `bus doctor` (DESIGN.md section 1.1, rule 5), a sender allow list for local messages (rule 6; cross-device relays already support `allow_devices`), starting new sessions from the bus (`bus spawn`, section 8.2), experimental vendor relays (Pathway F), worktrees for parallel edits, and loop limits.
 
 ## Uninstall
 

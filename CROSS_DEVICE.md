@@ -141,6 +141,28 @@ Use this setup when you have no always-on host, and your devices share a synced 
 
 ---
 
+## Quickstart: Private Git Outbox (Pathway E)
+
+Use this setup when devices have outbound Git SSH/HTTPS access only, with no VPN and no synced folder. Each device writes only to its own folder inside the repo, so concurrent pushes rebase without merge conflicts.
+
+1. Create an empty private Git repository (SSH key or Git credential helper configured; never put passwords or tokens in the repo URL).
+2. Install `git` and [`age`](https://age-encryption.org) on each device.
+3. On the first device, initialize with encryption on (generates `~/.agent-bus/relay.age.key` outside `<bus_dir>/git-relay`):
+
+   ```sh
+   bus remote init --pathway git --device laptop-a \
+     --repo git@github.com:you/private-agent-bus-outbox.git \
+     --branch main --allow-device laptop-b --apply
+   bus daemon install --apply
+   ```
+
+4. Copy `relay.age.key` securely to your second device (never commit it to the repo), run the same `bus remote init --pathway git ... --age-key ~/.agent-bus/relay.age.key --apply`, and install the daemon.
+5. Run `bus doctor` to verify `git`, remote reachability, `age` key permissions, and daemon state.
+
+> **Windows logon daemon & upgrades:** On Windows, `bus daemon install --apply` creates an interactive user-logon Scheduled Task (`agent-bus-daemon`, not Session 0) launched with `pythonw.exe` so no console window flashes and `LOCALAPPDATA`/`PATH` match your desktop session. Before upgrading on Windows, run `bus daemon stop --apply` and close running agent sessions so `.exe` files are not locked.
+
+---
+
 ## Working with a remote orchestrator (`--lead <device>/@<name>`)
 
 When cross-device mode is on, a worker on one host can join an orchestrator on another host directly:
@@ -179,6 +201,6 @@ What happens automatically:
 - **Phase 1 (Built):** Cross-device address helpers (`parse_address`, `parse_task_ref`), `envelope.py` v1, `relay/base.py` interface, in-memory `FakeRelay`, authority/mirror schema (`global_id`, `authority`, `version`, `outbox`, `seen_envelopes`, `remote_sessions`, `relay_cursors`), `sync.py`, and sweep integration.
 - **Phase 2 (Built & Live Verified):** `bus remote init|status|disable`, `bus daemon run|install|uninstall|status`, **Pathway A** self-hosted HTTPS hub (`bus hub init|add-device|revoke-device|serve|install|uninstall|status`) with hub task authority, `allow_devices`, `bus ls`/`bus_list` remote sessions, remote `--lead <device>/@<name>` team grouping and synced `lead_update` propagation (`v0.1.3`), and `bus doctor` hub/token/clock-skew checks. Live Tailscale test verified between macOS and Ubuntu Linux (pinned TLS, bind isolation, sleeping-creator task claim, 512 KB report blob SHA-256 match, and live presence sync).
 - **Phase 3 (Built):** **Pathway C** encrypted sync folder relay (`agent_bus/relay/folder.py`, `agent_bus/crypto.py` `age` encryption, `bus remote init --pathway folder`, `bus gc` conflict copies, `bus status` peer metrics, and `bus doctor` folder/`age` checks). Live synced-folder test pending.
-- **Phase 4 (Next):** Windows logon daemon hardening, **Pathway E** Git relay, and **Pathway F** experimental vendor relays.
+- **Phase 4 (Built):** Windows logon Task Scheduler daemon (`bus daemon install|uninstall|status|stop` via `schtasks` + `pythonw.exe` launcher, Windows `bus doctor` task-state and active-listener Public-profile checks) and **Pathway E** private Git outbox relay (`agent_bus/relay/git.py`, `bus remote init --pathway git`, `age` encryption on by default, concurrent rebase). **Pathway F** (experimental vendor relays) remains deferred.
 
 See [DESIGN.md](DESIGN.md) section 9 for the full protocol specification.
