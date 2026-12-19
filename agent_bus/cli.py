@@ -197,13 +197,13 @@ def build_parser() -> argparse.ArgumentParser:
                               help="pass --allow-http to `bus hub serve` (loopback only, e.g. behind tailscale serve)")
         hsvc.add_argument("--apply", action="store_true")
 
-    dm = sub.add_parser("daemon", help="cross-device sync daemon: run, install, uninstall, status").add_subparsers(
+    dm = sub.add_parser("daemon", help="cross-device sync daemon: run, install, uninstall, stop, status").add_subparsers(
         dest="dcmd", required=True)
     dr = dm.add_parser("run", help="run the sync daemon in the foreground")
     dr.add_argument("--interval", type=float, default=2.0)
     dr.add_argument("--presence-every", type=float, default=30.0)
     dr.add_argument("--once", action="store_true", help="run one sync cycle and exit")
-    for act in ("install", "uninstall", "status"):
+    for act in ("install", "uninstall", "stop", "status"):
         da = dm.add_parser(act, help=f"{act} OS service for the sync daemon (dry run unless --apply)")
         da.add_argument("--apply", action="store_true")
     return p
@@ -527,7 +527,11 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             if a.cmd == "hub":
                 return _run_hub(a, root)
             from . import daemon
-            p = daemon.plan(a.dcmd)
+            if a.dcmd == "stop":
+                r = daemon.stop_daemon(root=root, apply_changes=a.apply)
+                out(r)
+                return 0 if r.get("ok", True) else 1
+            p = daemon.plan(a.dcmd, root=root)
             if a.apply or a.dcmd == "status":
                 p["results"] = daemon.apply({**p, "write": {}, "delete": []} if a.dcmd == "status" else p)
             else:

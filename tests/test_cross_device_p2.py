@@ -548,7 +548,7 @@ def test_p2_daemon_lock_disable_and_service_plans(tmp_path):
     p_lin = daemon.plan("install", home=tmp_path, platform="linux", uid=1000)
     assert p_lin["platform"] == "systemd" and any("Restart=always" in v for v in p_lin["write"].values())
     p_win = daemon.plan("install", home=tmp_path, platform="win32", uid=0)
-    assert p_win["platform"] == "manual" and any("ONLOGON" in n for n in p_win["notes"])
+    assert p_win["platform"] == "schtasks" and any("LogonTrigger" in v for v in p_win["write"].values())
 
 
 def test_p2_hub_service_install_plans_and_guards(tmp_path, monkeypatch, capsys):

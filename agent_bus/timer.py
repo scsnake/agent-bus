@@ -154,7 +154,7 @@ def apply(p: dict, runner=None) -> list[dict]:
         f.parent.mkdir(parents=True, exist_ok=True)
         tmp = f.with_name(f".{f.name}.tmp{os.getpid()}")
         tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, f)
+        oslayer.replace(tmp, f)
         results.append({"wrote": path})
     for cmd in p["commands"]:
         code, output = run(cmd)

@@ -364,6 +364,15 @@ F = [
  ("xd9 lead_update not applied", "agent_bus/sync.py", "                        if lead_update is not None:\n                            deliver_msg = _apply_lead_update(bus, env[\"from_device\"], local_to, lead_update)", "                        if False:\n                            deliver_msg = _apply_lead_update(bus, env[\"from_device\"], local_to, lead_update)", "test_xd9_remote_lead_move"),
  ("xd9 stale lead notice delivered", "agent_bus/sync.py", "                        if deliver_msg:\n                            m = bus.add_message(", "                        if True:\n                            m = bus.add_message(", "test_xd9_remote_lead_move"),
  ("xd9 lead_update spoof accepted", "agent_bus/sync.py", "    if exp_dev != from_device or not is_node(exp_local):", "    if False:", "test_xd9_remote_lead_move"),
+ # Cross-device Phase 4A (Windows logon schtasks daemon, daemon stop, Windows doctor checks).
+ ("p4w win32 falls back to manual", "agent_bus/daemon.py", "    if p == \"win32\":\n        return \"schtasks\"", "    if False:\n        return \"schtasks\"", "test_p4w_schtasks"),
+ ("p4w schtasks 72h timeout left", "agent_bus/daemon.py", "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", "    <ExecutionTimeLimit>PT72H</ExecutionTimeLimit>", "test_p4w_schtasks"),
+ ("p4w launcher calls 0-arg main", "agent_bus/daemon.py", "\"from agent_bus.cli import run\",\n        \"raise SystemExit(run(['daemon', 'run']))\",", "\"from agent_bus.cli import main\",\n        \"raise SystemExit(main(['daemon', 'run']))\",", "test_p4w_schtasks"),
+ ("p4w stop kills unverified pid", "agent_bus/daemon.py", "    return now_start is not None and now_start == start", "    return True", "test_p4w_daemon_stop"),
+ ("p4w doctor ignores disabled task", "agent_bus/doctor.py", "                elif st == \"disabled\":\n                    out.append(check(\"sync daemon\", False,", "                elif False:\n                    out.append(check(\"sync daemon\", False,", "test_p4w_doctor"),
+ ("p4w doctor marks unknown task ok", "agent_bus/doctor.py", "                    out.append(check(\"sync daemon\", None, \"schtasks: task exists, but status could not be parsed\"))", "                    out.append(check(\"sync daemon\", True, \"schtasks: installed\"))", "test_p4w_doctor"),
+ ("p4w doctor ignores public profile", "agent_bus/doctor.py", "            if any(c.lower() == \"public\" for c in cats):", "            if False:", "test_p4w_doctor"),
+ ("p4w taskkill leaves lock held", "agent_bus/daemon.py", "                if owner:\n                    _release_lock_owner(root_p, owner)", "                if False:\n                    _release_lock_owner(root_p, owner)", "test_p4w_daemon_stop"),
 ]
 import os
 ALLOW_SKIPPED = "--allow-skipped" in sys.argv[1:]

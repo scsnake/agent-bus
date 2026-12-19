@@ -9,6 +9,7 @@ that is not installed on this device, or no OS timer: both are optional).
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -234,6 +235,99 @@ def check_setup(root: Path, home: Path, installed: set[str]) -> list[dict]:
     return out
 
 
+def _parse_schtasks_status(output: str) -> str | None:
+    """Extract normalized task status ('running', 'ready', 'disabled', 'queued') from PowerShell or schtasks."""
+    lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
+    if len(lines) == 1 and ":" not in lines[0]:
+        val = lines[0].lower()
+        return val if val in ("running", "ready", "disabled", "queued") else None
+    for line in lines:
+        k, sep, v = line.partition(":")
+        if not sep:
+            continue
+        kl = k.strip().lower()
+        if kl in ("status", "狀態"):
+            vl = v.strip().lower()
+            if vl in ("running", "執行中"):
+                return "running"
+            if vl in ("disabled", "已停用"):
+                return "disabled"
+            if vl in ("ready", "就緒"):
+                return "ready"
+            if vl in ("queued", "已排入佇列"):
+                return "queued"
+            return None
+    return None
+
+
+def check_windows_network(root: Path, runner, platform: str | None = None) -> list[dict]:
+    """On Windows, check active TCP listeners on the configured hub port against Windows network profiles."""
+    if (platform or sys.platform) != "win32":
+        return []
+    hub_cfg = Path(root) / "hub" / "hub.json"
+    if not hub_cfg.is_file():
+        return []
+    data = _json(hub_cfg)
+    if not isinstance(data, dict):
+        return [check("windows network profile", None, f"cannot read {hub_cfg}")]
+    try:
+        port = int(data.get("port") or 0)
+    except (ValueError, TypeError):
+        return [check("windows network profile", None, f"invalid port in {hub_cfg}")]
+    if not (1 <= port <= 65535):
+        return [check("windows network profile", None, f"invalid port {port} in {hub_cfg}")]
+    ps = (
+        f"$ls = @(Get-NetTCPConnection -State Listen -LocalPort {port} -ErrorAction SilentlyContinue); "
+        "if (-not $ls) { 'NO_LISTENER' } else { "
+        "foreach ($c in $ls) { "
+        "$ip = $c.LocalAddress; "
+        "if ($ip -in @('127.0.0.1','::1')) { \"LOOPBACK:$ip\" } "
+        "elseif ($ip -in @('0.0.0.0','::')) { "
+        "$cats = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Select-Object -ExpandProperty NetworkCategory); "
+        "\"WILDCARD:$ip:\" + ($cats -join ',') } "
+        "else { "
+        "$a = Get-NetIPAddress -IPAddress $ip -ErrorAction SilentlyContinue; "
+        "$cats = if ($a) { @(Get-NetConnectionProfile -InterfaceIndex $a.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -ExpandProperty NetworkCategory) } else { @() }; "
+        "\"ADDR:$ip:\" + ($cats -join ',') } } }"
+    )
+    cmd = ["powershell", "-NoProfile", "-Command", ps]
+    try:
+        code, output = runner(cmd)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [check("windows network profile", None, f"could not query listeners/profiles ({e})"[:300])]
+    lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
+    if code != 0 or not lines:
+        return [check("windows network profile", None, f"could not query Windows listeners on port {port}")]
+    if lines == ["NO_LISTENER"]:
+        return [check("windows network profile", True, f"no active listener on hub port {port}")]
+    exposed: list[str] = []
+    unknown: list[str] = []
+    safe: list[str] = []
+    for ln in lines:
+        if ln.startswith("LOOPBACK:"):
+            safe.append(ln.split(":", 1)[1])
+        elif ln.startswith(("WILDCARD:", "ADDR:")):
+            rest = ln.split(":", 1)[1]
+            ip, _, cats_raw = rest.rpartition(":")
+            cats = [c.strip() for c in cats_raw.split(",") if c.strip()]
+            if any(c.lower() == "public" for c in cats):
+                exposed.append(f"{ip}:{port}")
+            elif cats:
+                safe.append(f"{ip} ({'/'.join(dict.fromkeys(cats))})")
+            else:
+                unknown.append(ip)
+        else:
+            unknown.append(ln)
+    if exposed:
+        return [check("windows network profile", False,
+                      f"hub port {port} listens on {', '.join(exposed)} while a Windows Public network profile is active: "
+                      "bind loopback/private IP or switch profile to Private")]
+    if unknown:
+        return [check("windows network profile", None,
+                      f"hub port {port} listens on {', '.join(unknown)}, but its Windows network profile is unknown")]
+    return [check("windows network profile", True, f"hub port {port} listens safely on {', '.join(safe)}")]
+
+
 def check_remote(root: Path, settings: Settings, runner, now=time.time, platform: str | None = None) -> list[dict]:
     """Cross-device checks when settings.cross_device is True: config, token mode, daemon, hub & clock skew."""
     if not settings.cross_device:
@@ -249,19 +343,36 @@ def check_remote(root: Path, settings: Settings, runner, now=time.time, platform
         return [check("cross-device", False, "cross_device is true, but relay config is missing: run `bus remote init --apply`")]
     out.append(check("cross-device", True, f"enabled ({pathway}, device {settings.device_id})"))
 
-    dp = daemon.plan("status", platform=platform)
+    dp = daemon.plan("status", platform=platform, root=root)
     if not dp["commands"]:
-        out.append(check("sync daemon", None, f"{dp['platform']}: no automatic service on this system "
-                                              "(bus daemon install prints Task Scheduler steps)"))
+        out.append(check("sync daemon", None, f"{dp['platform']}: no automatic service on this system"))
     else:
+        status_cmd = (
+            ["powershell", "-NoProfile", "-Command",
+             f"(Get-ScheduledTask -TaskName '{daemon.TASK_NAME}' -ErrorAction Stop).State.ToString()"]
+            if dp["platform"] == "schtasks" else dp["commands"][0]
+        )
         try:
-            code, _ = runner(dp["commands"][0])
+            code, output = runner(status_cmd)
         except (OSError, subprocess.TimeoutExpired) as e:
             out.append(check("sync daemon", None, f"{dp['platform']}: status check failed ({e})"[:300]))
         else:
-            out.append(check("sync daemon", True if code == 0 else None,
-                             f"{dp['platform']}: loaded" if code == 0 else
-                             f"{dp['platform']}: not installed or not loaded (bus daemon install --apply)"))
+            if dp["platform"] == "schtasks" and code == 0:
+                st = _parse_schtasks_status(output)
+                if st == "running":
+                    out.append(check("sync daemon", True, "schtasks: running"))
+                elif st == "disabled":
+                    out.append(check("sync daemon", False,
+                                     "schtasks: disabled (re-enable or run `bus daemon install --apply`)"))
+                elif st in ("ready", "queued"):
+                    out.append(check("sync daemon", None,
+                                     f"schtasks: {st} (scheduled at logon, not running now; run `schtasks /Run /TN agent-bus-daemon`)"))
+                else:
+                    out.append(check("sync daemon", None, "schtasks: task exists, but status could not be parsed"))
+            else:
+                out.append(check("sync daemon", True if code == 0 else None,
+                                 f"{dp['platform']}: loaded" if code == 0 else
+                                 f"{dp['platform']}: not installed or not loaded (bus daemon install --apply)"))
 
     if pathway == "hub":
         tok_path = Path(rcfg.get("token_file") or (root / "relay.token")).expanduser()
@@ -339,7 +450,8 @@ def check_remote(root: Path, settings: Settings, runner, now=time.time, platform
     return out
 
 
-def run(root: Path | None = None, runner=None, now=time.time, apply: bool = False, home: Path | None = None) -> dict:
+def run(root: Path | None = None, runner=None, now=time.time, apply: bool = False, home: Path | None = None,
+        platform: str | None = None) -> dict:
     """All checks. runner(cmd) -> (returncode, output) can be replaced in tests. apply: the safe node fixes."""
     root = Path(root or bus_dir())
     runner = runner or run_cmd
@@ -364,7 +476,8 @@ def run(root: Path | None = None, runner=None, now=time.time, apply: bool = Fals
                 checks += check_nodes(bus, apply)
             finally:
                 bus.close()
-        checks += check_remote(root, settings, runner, now=now)
+        checks += check_remote(root, settings, runner, now=now, platform=platform)
+    checks += check_windows_network(root, runner, platform=platform)
     checks.append(check_timer(runner))
     clis = [check_cli(name, runner) for name in CLIS]
     checks += clis
