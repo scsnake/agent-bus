@@ -141,6 +141,27 @@ Use this setup when you have no always-on host, and your devices share a synced 
 
 ---
 
+## Working with a remote orchestrator (`--lead <device>/@<name>`)
+
+When cross-device mode is on, a worker on one host can join an orchestrator on another host directly:
+
+```sh
+# On the worker's host (after `bus ls` shows server/@lead):
+bus join my-worker --lead server/@lead
+
+# Or move an existing worker onto a remote orchestrator:
+bus move my-worker server/@lead
+```
+
+What happens automatically:
+
+1. **Validation:** `agent-bus` checks that `server/@lead` is a live remote orchestrator in `remote_sessions`. (Own-device addresses like `laptop/@lead` normalize to a local lead.)
+2. **Cross-host notices:** The worker sends a join notice to `server/@lead` with its exact cross-device address (`task_create(to="laptop/@my-worker", ...)`). Renaming, moving, or removing the worker notifies the remote lead too.
+3. **Tree grouping:** Presence snapshots carry each worker's `lead`. On both hosts, `bus ls` and `bus show` group `laptop/@my-worker` under `server/@lead`.
+4. **Synced lead changes:** When `server/@lead` renames, ends its group, becomes a worker, or leaves, it sends an authoritative `lead_update` notice. The worker host atomically updates or clears the worker's stored `lead` (and ignores stale or cross-device spoofed updates).
+
+---
+
 ## Security and reliability rules
 
 - **Local tokens never leave their device.** Claude `.key` files, `agy` CSRF tokens, and Codex sockets stay on their own host. Only bus envelopes cross the relay.
@@ -156,7 +177,7 @@ Use this setup when you have no always-on host, and your devices share a synced 
 
 - **Phase 0 (Done):** Single service layer, `device_id`, `bus doctor`, and local node/reboot recovery.
 - **Phase 1 (Built):** Cross-device address helpers (`parse_address`, `parse_task_ref`), `envelope.py` v1, `relay/base.py` interface, in-memory `FakeRelay`, authority/mirror schema (`global_id`, `authority`, `version`, `outbox`, `seen_envelopes`, `remote_sessions`, `relay_cursors`), `sync.py`, and sweep integration.
-- **Phase 2 (Built & Live Verified):** `bus remote init|status|disable`, `bus daemon run|install|uninstall|status`, **Pathway A** self-hosted HTTPS hub (`bus hub init|add-device|revoke-device|serve|install|uninstall|status`) with hub task authority, `allow_devices`, `bus ls`/`bus_list` remote sessions, and `bus doctor` hub/token/clock-skew checks. Live Tailscale test verified between macOS and Ubuntu Linux (pinned TLS, bind isolation, sleeping-creator task claim, 512 KB report blob SHA-256 match, and live presence sync).
+- **Phase 2 (Built & Live Verified):** `bus remote init|status|disable`, `bus daemon run|install|uninstall|status`, **Pathway A** self-hosted HTTPS hub (`bus hub init|add-device|revoke-device|serve|install|uninstall|status`) with hub task authority, `allow_devices`, `bus ls`/`bus_list` remote sessions, remote `--lead <device>/@<name>` team grouping and synced `lead_update` propagation (`v0.1.3`), and `bus doctor` hub/token/clock-skew checks. Live Tailscale test verified between macOS and Ubuntu Linux (pinned TLS, bind isolation, sleeping-creator task claim, 512 KB report blob SHA-256 match, and live presence sync).
 - **Phase 3 (Built):** **Pathway C** encrypted sync folder relay (`agent_bus/relay/folder.py`, `agent_bus/crypto.py` `age` encryption, `bus remote init --pathway folder`, `bus gc` conflict copies, `bus status` peer metrics, and `bus doctor` folder/`age` checks). Live synced-folder test pending.
 - **Phase 4 (Next):** Windows logon daemon hardening, **Pathway E** Git relay, and **Pathway F** experimental vendor relays.
 
