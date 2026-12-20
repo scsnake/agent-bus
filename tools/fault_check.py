@@ -386,6 +386,7 @@ F = [
  ("p4g git add drops ignored", "agent_bus/relay/git.py", "add_args = (\"add\", \"-f\", \"-A\", \"--\", *existing) if update_deletes else (\"add\", \"-f\", \"--\", *existing)", "add_args = (\"add\", \"-A\", \"--\", *existing) if update_deletes else (\"add\", \"--\", *existing)", "test_p4g_git_relay_empty_repo_concurrent"),
  ("p4g git_available bare fallback", "agent_bus/relay/git.py", "    if not exe or not os.path.isabs(exe):", "    if not exe:", "test_p4g_git_relay_validation"),
  ("p4g doctor skips git remote", "agent_bus/doctor.py", "                out.append(check(\"git remote\", code == 0,", "                out.append(check(\"git remote\", True,", "test_p4g_git_relay_offline_cli_and_doctor"),
+ ("agy send leaks caller env", "agent_bus/adapters/agy.py", "    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(\"ANTIGRAVITY_\")}", "    env = dict(os.environ)", "test_send_agy_strips_caller_antigravity_env"),
 ]
 import os
 ALLOW_SKIPPED = "--allow-skipped" in sys.argv[1:]

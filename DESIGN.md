@@ -943,7 +943,7 @@ Status 2026-12-18: built and verified on macOS (`crypto.py`, `relay/folder.py`, 
 
 **Phase 4: Windows hardening and the other relays.**
 
-Status 2026-12-19: Phase 4A (Windows logon daemon + `bus daemon stop` + Windows `doctor` checks; `tests/test_cross_device_p4_windows.py`, `p4w*` fault rows) and Phase 4B (Pathway E private Git outbox relay `agent_bus/relay/git.py`; `tests/test_cross_device_p4_git.py`, `p4g*` fault rows) built and verified locally (Windows CI verification pending push). Relays B (peer to peer) and F (experimental vendor relays) remain deferred.
+Status 2026-12-20: Phase 4A (Windows logon daemon + `bus daemon stop` + Windows `doctor` checks; `tests/test_cross_device_p4_windows.py`, `p4w*` fault rows) and Phase 4B (Pathway E private Git outbox relay `agent_bus/relay/git.py`; `tests/test_cross_device_p4_git.py`, `p4g*` fault rows) built and verified locally, on real Windows 10, and in GitHub Actions CI (`v0.2.0`, all 6 jobs green). Relays B (peer to peer) and F (experimental vendor relays) remain deferred.
 
 - The daemon on Windows (`platform='schtasks'`) is a logon Scheduled Task in the user's own interactive logon session (`LogonTrigger`, `InteractiveToken`, `LeastPrivilege`, `ExecutionTimeLimit PT0S`, `RestartOnFailure`, `Hidden`), not a service in session 0. A generated `pythonw.exe`-safe launcher script sets resolved absolute `AGENT_BUS_DIR` and redirects stdio to `daemon.log` so `LOCALAPPDATA`, `PATH`, `agy.exe`, `claude.exe`, and `codex.exe` work as in a desktop session.
 - `timer.apply` uses `oslayer.replace` retries for Windows file locks; `FolderRelay` and `GitRelay` keep the same atomic write rules.

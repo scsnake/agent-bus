@@ -119,7 +119,10 @@ def send_agy(conv: str, text: str, sender: str, root: Path) -> str:
     vals = read_env_file(f)
     if not token_alive(vals):
         raise BusError(f"agy conversation {conv}: its agy process ended")
-    env = dict(os.environ, **{k: v for k, v in vals.items() if k.startswith("ANTIGRAVITY_")})
+    # Drop caller ANTIGRAVITY_* vars (conversation/profile/metadata) so another agy session's LS
+    # never validates the sender's conversation ID against its own store.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("ANTIGRAVITY_")}
+    env.update({k: v for k, v in vals.items() if k.startswith("ANTIGRAVITY_")})
     r = subprocess.run(oslayer.command("agy", oslayer.which) + ["agentapi", "send-message", "--title",
                                                                 f"agent-bus from {sender}", conv, text],
                        capture_output=True, encoding="utf-8", errors="replace", timeout=DELIVERY_TIMEOUT, env=env)

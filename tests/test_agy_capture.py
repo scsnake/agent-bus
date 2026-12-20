@@ -100,3 +100,45 @@ def test_cap4_real_parent_chain(tmp_path):
     vals = ad_agy.read_env_file(tmp_path / "bus" / "agy" / "conv-1.env")
     assert vals["PID"] == shell
     assert "secret-token" not in r.stdout
+
+
+def test_send_agy_strips_caller_antigravity_env(tmp_path, monkeypatch):
+    """send_agy must not leak caller ANTIGRAVITY_* vars (conversation id, profile dir, metadata) to target LS."""
+    target_env = {
+        "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:54321",
+        "ANTIGRAVITY_CSRF_TOKEN": "target-tok",
+        "ANTIGRAVITY_CONVERSATION_ID": "target-conv",
+    }
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
+    agy_capture(tmp_path, env=target_env, chain=[(os.getpid(), "agy")])
+
+    for k, v in {
+        "ANTIGRAVITY_CONVERSATION_ID": "caller-conv",
+        "ANTIGRAVITY_ROOT_CONVERSATION_ID": "caller-root",
+        "ANTIGRAVITY_TRAJECTORY_ID": "caller-traj",
+        "ANTIGRAVITY_APP_DATA_DIR": "/tmp/other-profile",
+        "ANTIGRAVITY_SOURCE_METADATA": '{"tool":{"conversationId":"caller-conv"}}',
+        "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+        "ANTIGRAVITY_CSRF_TOKEN": "caller-tok",
+        "AGENT_BUS_TEST_KEEP": "yes",
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+        seen["env"] = kw["env"]
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(oslayer, "command", lambda name, which=None: [name])
+    monkeypatch.setattr(ad_agy.subprocess, "run", fake_run)
+
+    out = ad_agy.send_agy("target-conv", "hello", "@caller", tmp_path)
+    assert out == "sent to agy conversation target-conv"
+    sent_env = seen["env"]
+    assert sent_env["ANTIGRAVITY_LS_ADDRESS"] == "127.0.0.1:54321"
+    assert sent_env["ANTIGRAVITY_CSRF_TOKEN"] == "target-tok"
+    assert sent_env["AGENT_BUS_TEST_KEEP"] == "yes"
+    agy_keys = {k.upper() for k in sent_env if k.upper().startswith("ANTIGRAVITY_")}
+    assert agy_keys == {"ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"}
