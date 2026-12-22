@@ -496,7 +496,8 @@ class FolderRelay(Relay):
                     b = r.get("blob")
                     if isinstance(b, dict) and isinstance(b.get("sha256"), str):
                         keep_shas.add(b["sha256"])
-                    keep_shas.update(c for c in r.get("chunks") or () if isinstance(c, str))
+                    if isinstance(r.get("chunks"), list):
+                        keep_shas.update(c for c in r["chunks"] if isinstance(c, str))
 
         # 2. Own ack day files older than retain_days
         own_acks = self.root / "acks" / self.device_id

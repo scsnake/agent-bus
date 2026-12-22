@@ -307,7 +307,7 @@ class Server:
                 result = self.call(name, args)
                 return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, default=str)}],
                         "isError": False}
-            except (BusError, KeyError, ValueError, TypeError) as e:
+            except (BusError, KeyError, ValueError, TypeError, OSError) as e:  # Codex shares this server: it must stay
                 # str(KeyError) alone is only "'message_id'" (live test on Windows).
                 msg = f"missing argument {e}: see the tool's input schema" if isinstance(e, MissingArgument) else str(e)
                 self.bus.log("tool_error", agent=self.agent, tool=name, error=msg[:300])

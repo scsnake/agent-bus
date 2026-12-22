@@ -570,6 +570,12 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         except (BusError, OSError) as e:
             print(f"bus: {e}", file=sys.stderr)
             return 1
+    if a.cmd == "complete" and bus is None:  # it changes nothing: no bus folder for a key press either
+        from .store import bus_dir
+        if not (bus_dir() / "bus.db").exists():
+            if a.json:
+                out([])
+            return 0
     b = bus or Bus()  # a Bus that run() opened, run() closes (the caller closes its own)
     try:
         if a.cmd == "complete":  # before the sweep and the sender: it runs on each key press and changes nothing

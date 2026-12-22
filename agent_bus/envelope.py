@@ -121,6 +121,8 @@ def validate_envelope(env: dict) -> dict:
     _validate_payload(kind, task, op_id, payload)
     if kind == "file":
         _validate_file(payload, env.get("chunks"))
+    elif env.get("chunks") is not None:  # the relays read this field when they clean up
+        raise BusError(f"envelope kind {kind!r} takes no chunks")
     blob = env.get("blob")
     if blob is not None:
         if not isinstance(blob, dict):
