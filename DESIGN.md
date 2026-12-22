@@ -959,6 +959,50 @@ Status 2026-12-20: Phase 4A (Windows logon daemon + `bus daemon stop` + Windows 
 | Has one always-on computer (home server, NAS, small VM) on a private network | A, a hub | Delay under 1 s; a sleeping laptop gets its envelopes later; atomic claims in the hub's `bus.db`; one place for report blobs |
 | Has no always-on computer | C, a sync folder, with `age` encryption on | No server and no open port; works with any sync tool |
 
+### 9.9 Future: cloud sessions (deferred 2026-12-22)
+
+Status: idea only, not built. The owner deferred it because a public endpoint adds an attack surface. Do not start it without the owner's "go". Vendor facts below come from the docs on 2026-12-22; nothing was tested live.
+
+Goal: a session that runs in a vendor's cloud (ChatGPT web chat, an OpenAI dot, Claude Duet, a Claude cloud scheduled task, an Antigravity remote agent) gives tasks to local sessions and gets their reports. Remote Control is a different case: the session runs on the user's own computer, so it needs no relay.
+
+**What the vendors document**
+
+| Product | Cloud → bus | Bus → cloud |
+|---|---|---|
+| ChatGPT web chat | Custom MCP server. OAuth or no sign-in. Write tools ask for confirmation by default | MCP Events, by webhook only, into the chat that subscribed |
+| OpenAI dot | Custom MCP servers: not documented for dots | OpenAI says MCP Events work "with dots" |
+| Claude Duet | One user report says connector tools appear; Anthropic does not confirm custom connectors | None found; an open feature request asks for MCP Events |
+| Claude cloud scheduled task | Account connectors are included by default | The `/fire` API starts a new session each time; no idempotency key |
+| Antigravity remote agent | HTTP MCP by URL: not documented | Not documented; automations use schedules only |
+
+**Risks**
+
+1. A public endpoint can be scanned and attacked. A tunnel opens no inbound port on the host, but the URL is still public, so a bug in the MCP or OAuth code can be reached from the internet.
+2. Prompt injection. A cloud agent reads email and web pages. Hidden text there can become a bus task, and local agents can be set to do bus tasks without asking. This risk stays even when sign-in is perfect, and even with no public endpoint.
+3. A stolen token gives its holder the same rights as the cloud session.
+4. Reports can carry private data to the vendor.
+5. The hub host can run other services. A break-in there reaches more than the bus.
+
+**Option 1, try first: no public endpoint.** The cloud session writes to a store that it can already reach through a vendor connector, for example a private Git repo or a Drive file (relay D or E in 9.2). A local daemon reads the store with outbound connections only. It is slower (polling), and the cloud side must read its replies itself. Open question: which cloud products can write to such a store with no user confirmation. Risks 2 and 4 stay.
+
+**Option 2: a public MCP endpoint.** Only if option 1 is too slow or does not work.
+
+- A separate process with its own OS user, bound to `127.0.0.1`, behind an HTTPS tunnel on port 443. Publish only the MCP and OAuth paths. The hub API stays on the private network.
+- OAuth with short-lived tokens, one client per cloud product, and a revoke command. No static token in a URL.
+- MCP Events for ChatGPT: signed webhooks and callback checks. Refuse private callback addresses and redirects. The event holds only a short notice ("message 12 waits"), never the text.
+
+**Must be true for both options before the first live use**
+
+- `policy: group` or an allowlist (8.2, 11.5): a cloud address can reach only the sessions that the user lists. The default is none.
+- A cloud address sees only its own tasks and messages. It gets no `bus_list` of all sessions and no file paths.
+- The wake header marks the message as "cloud, untrusted". A cloud task can never count as the user's approval, and the local rules for such tasks must say so.
+- Limits on rate, size and open tasks; an audit log; one command that turns cloud access off. It is off by default.
+- Tests and fault rows for each limit, and a security review by a second model, before any public URL exists.
+
+**Order:** (1) allowlist and cloud marking, which are useful alone; (2) option 1; (3) decide again if option 2 is worth its risk; (4) option 2 on `127.0.0.1` only; (5) the public URL, with the owner's "go".
+
+Sources: [ChatGPT MCP Events](https://developers.openai.com/plugins/build/mcp-events), [ChatGPT developer mode](https://developers.openai.com/api/docs/guides/developer-mode), [Duet feature request](https://github.com/anthropics/claude-code/issues/116736), [Claude scheduled tasks](https://code.claude.com/docs/en/routines), [Claude `/fire` API](https://platform.claude.com/docs/en/api/claude-code/routines-fire), [Antigravity remote agents](https://antigravity.google/docs/remote-agents.md), [Antigravity automations](https://antigravity.google/docs/commands/automation).
+
 ## 10. Windows support (2026-12-07)
 
 Status: code done (W1–W14), unit tests and fault rows pass on macOS and on a Windows 10 host, and the live test passed (10.2a). Scope: one Windows 10 or 11 PC runs its own local bus, with the same architecture as macOS and Linux. Cross-device delivery (section 9) is a separate step; 10.6 lists the points kept open for it.
