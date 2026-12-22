@@ -254,8 +254,11 @@ def test_send_agy_auto_discovers_without_env_and_after_stale_env(tmp_path, monke
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "caller-tok")
 
     seen = []
+    real_run = subprocess.run
 
     def fake_run(cmd, **kw):
+        if "agentapi" not in cmd:  # Windows: agy_capture runs icacls through the same subprocess module
+            return real_run(cmd, **kw)
         seen.append(kw["env"])
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
