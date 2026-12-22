@@ -201,11 +201,12 @@ def drop_content(bus: Bus, file_id: str) -> None:
         pass
 
 
-def _check_room(bus: Bus, size: int, what: str) -> None:
+def _check_room(bus: Bus, size: int, what: str, staged: int = 0) -> None:
+    """staged: bytes of this batch that are on the disk but not in the table yet."""
     s = bus.settings
     if size > s.file_max_bytes:
         raise BusError(f"{what} is too large ({size_text(size)}, limit {size_text(s.file_max_bytes)})")
-    used = used_bytes(bus)
+    used = used_bytes(bus) + staged
     if used + size > s.file_total_bytes:
         raise BusError(f"no room for {what} ({size_text(size)}): {size_text(used)} of "
                        f"{size_text(s.file_total_bytes)} is in use on {s.device_id}")
@@ -333,7 +334,7 @@ def _stage(bus: Bus, who: str, to: str, paths: list, cwd: str | None, task: str 
     sources = [check_source(bus, p, cwd) for p in paths]  # all of them, before the first copy
     for src in sources:
         name, size = safe_name(src.name), src.stat().st_size
-        _check_room(bus, size, repr(name))
+        _check_room(bus, size, repr(name), staged=sum(r["bytes"] for r in items))
         if dev:
             _check_peer(bus, dev, size, name)
         now = bus.now()
@@ -360,7 +361,8 @@ def get(bus: Bus, who: str, file_id: str) -> dict:
         r = row(bus, file_id)
         wait = r["state"] == "receiving" if r else bus.settings.cross_device
         if wait:
-            bus.db.execute("INSERT OR IGNORE INTO file_wants (id, who, created_at) VALUES (?, ?, ?)",
+            bus.db.execute("INSERT INTO file_wants (id, who, created_at) VALUES (?, ?, ?)"
+                           " ON CONFLICT(id, who) DO UPDATE SET created_at=excluded.created_at",
                            (file_id, who, bus.now()))
     if wait:
         pct = int(100 * r["done"] / max(1, len(r["chunks"]))) if r else 0
@@ -401,11 +403,13 @@ def copy_to(got: dict, dest: str | os.PathLike) -> Path:
 
 # ---------- the daemon's side (cross-device) ----------
 
-def _wake(bus: Bus, file_id: str, text: str) -> list[dict]:
-    """Queue `text` for every session that waits for the file. In the transaction that ends the wait."""
+def _wake(bus: Bus, file_id: str, text: str, before: float = float("inf")) -> list[dict]:
+    """Queue `text` for every session that waits for the file (since a time before `before`). In the transaction
+    that ends the wait."""
     assert bus.db.in_transaction
-    who = [w["who"] for w in bus.db.execute("SELECT who FROM file_wants WHERE id=? ORDER BY who", (file_id,))]
-    bus.db.execute("DELETE FROM file_wants WHERE id=?", (file_id,))
+    who = [w["who"] for w in bus.db.execute("SELECT who FROM file_wants WHERE id=? AND created_at < ? ORDER BY who",
+                                            (file_id, before))]
+    bus.db.execute("DELETE FROM file_wants WHERE id=? AND created_at < ?", (file_id, before))
     return [queue_message(bus, "bus", w, text, cut=True) for w in who if routable(w)]
 
 
@@ -522,13 +526,35 @@ def receive(bus: Bus, relay, env: dict, budget: Budget, renew=None) -> tuple[boo
             out.seek(i * FILE_CHUNK)  # by position: a crash before the next line repeats this chunk
             out.write(data)
             out.flush()
-            _set(bus, fid, done=i + 1)
+            _set(bus, fid, done=i + 1, error=None)
     if part.stat().st_size != f["bytes"] or _hash(part) != f["sha256"]:
         raise BusError(f"file {fid}: the SHA-256 of the whole file does not match")
     oslayer.replace(part, d / name)
     with bus.tx():
-        _set(bus, fid, state="ready")
+        _set(bus, fid, state="ready", error=None)
         return True, _wake(bus, fid, f"file {fid} {name} ({size_text(f['bytes'])}) is here: call file_get({fid!r}).")
+
+
+def download_failed(bus: Bus, env: dict, why: str) -> None:
+    r = row(bus, env["payload"]["file"]["id"])
+    if r is not None and r["direction"] == "in" and r["device"] == env["from_device"] and r["state"] == "receiving":
+        _set(bus, r["id"], error=why[:300])
+
+
+def failed_last(bus: Bus, envs: list) -> list:
+    """Put the files whose last download failed at the end, the longest untried one first. Else one slow chunk
+    could use the budget of every cycle, and no file after it would ever come."""
+    failed = {r["id"]: r["updated_at"] for r in bus.db.execute(
+        "SELECT id, updated_at FROM files WHERE direction='in' AND state='receiving' AND error IS NOT NULL")}
+    if not failed:
+        return envs
+
+    def key(env) -> float:
+        try:
+            return failed.get(env["payload"]["file"]["id"], 0) if env["kind"] == "file" else 0
+        except (KeyError, TypeError):  # not checked yet: pull_and_apply rejects it
+            return 0
+    return sorted(envs, key=key)
 
 
 def refuse(bus: Bus, env: dict, why: str) -> list[dict]:
@@ -574,7 +600,9 @@ def sweep(bus: Bus, dry_run: bool = False) -> tuple[list[tuple[str, str]], list[
         acts.append(("end_file_wait", w["id"]))
         if not dry_run:
             with bus.tx():
-                msgs += _wake(bus, w["id"], f"file {w['id']} did not arrive. Check the id, or ask for it again.")
+                if row(bus, w["id"]) is None:  # again under the lock: its offer can have come now
+                    msgs += _wake(bus, w["id"], f"file {w['id']} did not arrive. Check the id, or ask for it again.",
+                                  before=now - s.message_ttl)
     base = bus.root / "files"
     known = {r["id"] for r in bus.db.execute("SELECT id FROM files").fetchall()}
     for d in sorted(base.iterdir()) if base.is_dir() else ():

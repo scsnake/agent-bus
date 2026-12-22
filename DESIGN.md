@@ -1621,7 +1621,7 @@ The hooks explain only a token whose device the bus knows, because `$build/out` 
 2. `Batch.commit` stores the file records and, for another device, the `file` envelopes, in the same transaction as the message or task. So the daemon never sends a file whose message was refused, and an error deletes the copies. The daemon pushes the envelope first and then the 512 KB chunks as normal relay blobs.
 3. The envelope has a plain-text `chunks` list. The payload can be encrypted, and without the list a relay would delete the chunks after its blob grace (1 h).
 4. The receiver does not ack the envelope until it has all chunks and the SHA-256 of the whole file is right. The relay keeps the chunks until this ack.
-5. A daemon cycle uses about 5 s for uploads and 5 s for downloads, for all files together (`Budget`), then goes on with messages. An interrupted transfer continues at the next chunk.
+5. A daemon cycle uses about 5 s for uploads and 5 s for downloads, for all files together (`Budget`), then goes on with messages. An interrupted transfer continues at the next chunk. A file whose last download failed goes to the end of the next cycle, so one slow or lost chunk cannot stop the others.
 6. The message does not wait for a large file. `file_get` then returns `receiving` and the percentage, and a message wakes the caller when the file is there, when it is refused, or when its time ends. The check and the wait are one transaction, and so are the end of the file and the queued message.
 7. `fetched` and `refused` go back in an `ack` envelope, which older versions ignore.
 

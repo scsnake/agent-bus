@@ -469,6 +469,12 @@ F = [
  ("f hub has no room limit", "agent_bus/hub/board.py", "                if used + len(data) > self.max_blob_bytes:", "                if False:", "test_f_hub_new_upload or test_f_https"),
  ("f hub room check races", "agent_bus/hub/board.py", "        with self._lock:  # the room check", "        if True:  # the room check", "test_f_hub_room_check"),
  ("f hub cleanup race", "agent_bus/hub/board.py", "if r is not None and r[\"created_at\"] != created:", "if False:", "test_f_hub_cleanup_keeps"),
+ ("f batch is over the total limit", "agent_bus/files.py", ", staged=sum(r[\"bytes\"] for r in items))", ")", "test_f_the_total_limit"),
+ ("f slow chunk blocks the others", "agent_bus/sync.py", "in files.failed_last(bus, envs):", "in envs:", "test_f_x_a_slow_missing"),
+ ("f failed downloads take no turns", "agent_bus/files.py", "            return failed.get(env[\"payload\"][\"file\"][\"id\"], 0) if", "            return float(env[\"payload\"][\"file\"][\"id\"] in failed) if", "test_f_x_a_slow_missing"),
+ ("f new wait ends with the old", "agent_bus/files.py", "                                  before=now - s.message_ttl)", "                                  )", "test_f_x_only_the_overdue"),
+ ("f late offer loses its waiter", "agent_bus/files.py", "                if row(bus, w[\"id\"]) is None:  #", "                if True:  #", "test_f_x_only_the_overdue"),
+ ("f asking again keeps the old time", "agent_bus/files.py", "\" ON CONFLICT(id, who) DO UPDATE SET created_at=excluded.created_at\"", "\" ON CONFLICT(id, who) DO NOTHING\"", "test_f_x_only_the_overdue"),
 ]
 import os
 ALLOW_SKIPPED = "--allow-skipped" in sys.argv[1:]
