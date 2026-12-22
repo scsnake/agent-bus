@@ -13,7 +13,7 @@ import sqlite3
 import sys
 import threading
 
-from . import files, ops
+from . import files, ops, refresh
 from .address import NODE_PREFIX, is_node, split_address
 from .adapters import claude
 from .delivery import detect_identity
@@ -110,6 +110,8 @@ class Server:
         self.timer = timer
         self.timer_thread: threading.Thread | None = None
         self.stop = threading.Event()
+        self.sweeping = threading.Lock()  # held by the timer thread in a sweep: no refresh then
+        self.refresher: refresh.Refresher | None = None  # main() sets it (DESIGN.md 16)
         # Claude: keep the session PID, and read its name again on each call (me): a /rename after the
         # server started must not leave the session on its old address (live test on Windows, DESIGN.md 10).
         self.claude_pid = claude.claude_session_pid() if agent == "claude" else None
@@ -131,7 +133,8 @@ class Server:
             try:
                 while True:
                     try:
-                        maybe_sweep(bus, deliver=self.deliver)
+                        with self.sweeping:
+                            maybe_sweep(bus, deliver=self.deliver)
                     except Exception as e:  # never stop the timer
                         bus.log("timer_error", agent=self.agent, error=str(e)[:300])
                     if self.stop.wait(settings.sweep_every):
@@ -289,15 +292,19 @@ class Server:
             raise BusError(f"unknown bus_node action {act!r}")
         raise BusError(f"unknown tool {name}")
 
+    def tools(self) -> list[dict]:
+        return tools_for(self.agent)
+
     def handle(self, req):
         method, params = req.get("method"), req.get("params") or {}
         if method == "initialize":
-            return {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
+            return {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                    "capabilities": {"tools": {"listChanged": True} if self.refresher else {}},
                     "serverInfo": {"name": "agent-bus", "version": "0.1.0"}, "instructions": INSTRUCTIONS}
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": tools_for(self.agent)}
+            return {"tools": self.tools()}
         if method == "tools/call":
             name, args = params.get("name"), Args(params.get("arguments") or {})
             meta = params.get("_meta")
@@ -322,7 +329,11 @@ class Server:
         self.bus.log("mcp_start", agent=self.agent, pid=os.getpid(), detected=self.detected, timer=self.timer)
         if self.timer:
             self.start_timer()
-        for line in stdin:
+        r = self.refresher
+        if r and (news := r.news(self.tools())):
+            stdout.write(json.dumps(news) + "\n")
+            stdout.flush()
+        for line in r.lines() if r else stdin:
             line = line.strip()
             if not line:
                 continue
@@ -331,6 +342,8 @@ class Server:
             except ValueError:
                 continue
             if "id" not in req:
+                if r and req.get("method") == "notifications/initialized":
+                    r.initialized = True
                 continue  # notification
             try:
                 resp = {"jsonrpc": "2.0", "id": req["id"], "result": self.handle(req)}
@@ -347,13 +360,28 @@ def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="agent-bus-mcp", description="agent-bus MCP server (stdio)")
     p.add_argument("--agent", choices=("claude", "codex", "agy"), default="unknown",
                    help="the CLI that runs this server; used to detect the session's address")
+    # Only a server that refreshes itself passes these (refresh.py).
+    p.add_argument("--refreshed", type=int, help=argparse.SUPPRESS)  # when: `ps` shows it to bus doctor
+    p.add_argument("--state-fd", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--check", action="store_true", help=argparse.SUPPRESS)  # can this code start? then exit
     return p.parse_args(argv)
 
 
 def main(argv=None):
     check_platform()
     a = parse_args(argv)
-    Server(agent=a.agent, timer=os.environ.get("AGENT_BUS_TIMER", "1") != "0").serve()
+    if a.check:  # all that a refreshed server does before its first request, but no timer
+        s = Server(agent=a.agent)
+        s.refresher = refresh.Refresher(s, refresh.read_state(None))
+        s.refresher.news(s.tools())
+        s.handle({"method": "initialize"})
+        s.bus.close()
+        print(refresh.READY)
+        return
+    s = Server(agent=a.agent, timer=os.environ.get("AGENT_BUS_TIMER", "1") != "0")
+    if refresh.available():
+        s.refresher = refresh.Refresher(s, refresh.read_state(a.state_fd))
+    s.serve()
 
 
 if __name__ == "__main__":

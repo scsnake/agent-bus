@@ -1260,6 +1260,8 @@ After an upgrade, running sessions keep the old address system. Two gaps showed 
 
 Tests `test_a_*`, fault rows `a *`. 375 tests pass on macOS (3 skipped); fault check 232 of 236 rows caught (the 4 misses are the Linux-only rows).
 
+Changed on 2026-12-22: servers refresh themselves on macOS and Linux (16).
+
 ### 11.12 The model in `bus ls`, and agy tokens after a resume (2026-12-12)
 
 `bus ls`, `bus show`, `bus_list` and the not-joined list show the model of each session (`model_native` in each adapter; read only, never an error):
@@ -1636,6 +1638,23 @@ The hooks explain only a token whose device the bus knows, because `$build/out` 
 Not built: folders (send an archive), and encryption from device to device through the HTTPS hub.
 
 Tests: `tests/test_complete.py`, `tests/test_files.py`; fault rows `cp *` and `f *`.
+
+## 16. MCP servers take over a new install by themselves (2026-12-22)
+
+Before, each open session kept its old MCP server after an upgrade until the user reconnected it (11.11). Now the server replaces its own process with the new code (`refresh.py`, `execv`). The process id, stdin and stdout stay, so the CLI sees no break.
+
+1. **When.** Between two requests: before each request, and every 15 s while idle. The installed files must differ from the ones the server started with (`servers.fingerprint`: path, time and size of each `.py`) and be stable for 2 s, because an install replaces them one by one.
+2. **Test first.** The server runs the new code once with `--check`: it makes a server and prints a ready line (exit code 0 alone is no proof, an empty module also gives 0). Then the files must still be the ones from before the check. If the check fails, it keeps its old code, logs `mcp_refresh_failed`, and tries the same code again after 10 minutes. A version before 0.3.1 does not know `--check`, so a downgrade needs a reconnect.
+3. **Not during a sweep.** The timer thread holds a lock in each sweep, because `execv` ends all threads.
+4. **No lost request.** The server reads stdin itself (`os.read`), not through a Python stream that reads ahead. Bytes that no request used go to the new process in an unlinked temporary file. The request that starts the refresh is answered by the new code.
+5. **New tools.** The new process sends `notifications/tools/list_changed` when the tool list differs. The `instructions` of the server do not change in a running session.
+6. **`bus doctor` and `bus adopt`.** `ps` still shows the start time of the old process, so the new command line has `--refreshed <time>`, and `servers.mcp_servers` uses the later of the two.
+
+Live check with two builds, one session each (macOS): the build changed from A to B with no reconnect in all three CLIs. The new tool was usable at once in Claude Code 2.1.355 and agy 1.6.2. Codex 0.179.0 did not show it in the same turn: its `mcp_tool_list_changed` feature is off by default. The manual way in agy is `/mcp`, agent-bus, Restart (checked on 1.6.2; no exit needed).
+
+Not built: Windows. `execv` starts a second process there, and the CLI would lose the first one. `AGENT_BUS_REFRESH=0` turns the refresh off.
+
+Tests: `tests/test_refresh.py`; fault rows `r *`.
 
 ## 14. Sources
 

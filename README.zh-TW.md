@@ -156,7 +156,7 @@ bus whoami                      # 此工作階段的位址與節點
 | `bus adopt [--apply] [--name ADDRESS=NAME]` | 依未結束的任務，把沒有加入的工作階段變成節點：分派任務的成為協調者，執行任務的加入它的群組（沒加 `--apply` 時只試跑） |
 | `bus task reassign ID TO [--force]` | 把任務交給另一個工作階段。已開始的任務需 `--force`：原任務取消，TO 收到一份副本 |
 
-`bus ls` 也會列出沒有加入、但有未結束任務的工作階段。升級後，執行中的工作階段在重新連線前仍用舊的 MCP 伺服器（Claude：`/mcp` 後選 Reconnect；Codex 與 agy：結束後 resume）。舊伺服器沒有新版工具選項，若是節點功能前的版本也無法傳訊給 `@name`，所以 `bus doctor` 會列出舊伺服器，`bus adopt --apply` 也會等它們重新連線。
+`bus ls` 也會列出沒有加入、但有未結束任務的工作階段。升級後，執行中工作階段的 MCP 伺服器會自行換成新版程式，通常不到 20 秒（0.3.1 起，macOS 與 Linux），工作階段不會中斷。Claude Code 與 agy 也會立刻看到新工具；Codex 要重新啟動後才會看到。更舊的伺服器，或 Windows 上的伺服器，在重新連線前仍用舊程式（Claude：`/mcp`、agent-bus、Reconnect；agy：`/mcp`、agent-bus、Restart；Codex：結束後 `codex resume`）。舊伺服器沒有新版工具選項，若是節點功能前的版本也無法傳訊給 `@name`，所以 `bus doctor` 會列出舊伺服器，`bus adopt --apply` 也會等它們重新連線。
 
 節點可以改自己，協調者可以改自己的執行者，其他變更需由使用者從終端機執行。每次變更都會通知受影響的工作階段。工作階段結束超過 `keep_gone_nodes`、且沒有未結束任務提到它的節點，清理程序會移除。
 
@@ -371,7 +371,7 @@ timeout = 5
 | `device_id` | `"local"` | 跨裝置傳送時本裝置的名稱（1 到 32 個 `a`–`z`、`0`–`9` 與 `-`，首字不可為 `-`）；開啟跨裝置時請選用 `"local"` 以外的唯一名稱 |
 | `cross_device` | `false` | 開啟跨裝置中繼與 `<裝置>/@名稱` 定址（預設關閉；建議以 `bus remote init`／`bus remote disable` 管理） |
 
-環境變數：`AGENT_BUS_DIR`（匯流排資料夾，預設 `~/.agent-bus`）、`AGENT_BUS_TIMER=0`（MCP 伺服器不啟動清理計時器）。
+環境變數：`AGENT_BUS_DIR`（匯流排資料夾，預設 `~/.agent-bus`）、`AGENT_BUS_TIMER=0`（MCP 伺服器不啟動清理計時器）、`AGENT_BUS_REFRESH=0`（MCP 伺服器不自行換成新安裝的程式）。
 
 ## 安全
 

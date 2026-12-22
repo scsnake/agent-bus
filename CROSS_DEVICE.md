@@ -102,7 +102,7 @@ Use this setup when you have one always-on machine (Linux server, Mac mini, or V
    bus doctor
    ```
 
-3. Reconnect open agent sessions (or open a new session), then check peer presence and send a task:
+3. Reconnect open agent sessions (or open a new session; not necessary after an upgrade from 0.3.1 or later on macOS and Linux), then check peer presence and send a task:
 
    ```sh
    bus ls
