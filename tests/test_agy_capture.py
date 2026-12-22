@@ -142,3 +142,232 @@ def test_send_agy_strips_caller_antigravity_env(tmp_path, monkeypatch):
     assert sent_env["AGENT_BUS_TEST_KEEP"] == "yes"
     agy_keys = {k.upper() for k in sent_env if k.upper().startswith("ANTIGRAVITY_")}
     assert agy_keys == {"ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"}
+
+
+# ---------- daemon/cli_*.json auto-discovery with .env fallback ----------
+
+def _make_cli_profile(tmp_path, name="prof"):
+    cli_dir = tmp_path / name / ".gemini" / "antigravity-cli"
+    (cli_dir / "daemon").mkdir(parents=True)
+    (cli_dir / "conversations").mkdir(parents=True)
+    (cli_dir / "presence").mkdir(parents=True)
+    return cli_dir
+
+
+def _write_cli_daemon(cli_dir, port: int, pid: int, token: str = "cli-csrf-tok", filename: str | None = None):
+    p = cli_dir / "daemon" / (filename or f"cli_{port}.json")
+    p.write_text(json.dumps({
+        "pid": pid, "httpsPort": 0, "httpPort": port,
+        "lsVersion": "1.6.1", "csrfToken": token, "subclientType": "cli",
+    }), encoding="utf-8")
+    return p
+
+
+def test_daemon_discovery_parses_valid_and_skips_invalid(tmp_path, monkeypatch):
+    cli_dir = _make_cli_profile(tmp_path)
+    live_pids = {4758}
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: int(pid) in live_pids)
+
+    # Invalid entries: dead pid, bad json, non-dict, port=0, bool port/pid, empty token.
+    _write_cli_daemon(cli_dir, 50001, 9999, "dead-tok")
+    (cli_dir / "daemon" / "cli_bad.json").write_text("{not-json", encoding="utf-8")
+    (cli_dir / "daemon" / "cli_list.json").write_text("[]", encoding="utf-8")
+    (cli_dir / "daemon" / "cli_zero.json").write_text(
+        json.dumps({"pid": 4758, "httpPort": 0, "csrfToken": "tok"}), encoding="utf-8")
+    (cli_dir / "daemon" / "cli_bool.json").write_text(
+        json.dumps({"pid": True, "httpPort": 50002, "csrfToken": "tok"}), encoding="utf-8")
+    (cli_dir / "daemon" / "cli_empty.json").write_text(
+        json.dumps({"pid": 4758, "httpPort": 50003, "csrfToken": "   "}), encoding="utf-8")
+    # Valid live entry.
+    _write_cli_daemon(cli_dir, 55377, 4758, "live-csrf-tok")
+
+    entries = ad_agy._daemon_entries_in(cli_dir)
+    assert len(entries) == 1
+    assert entries[0]["pid"] == 4758
+    assert entries[0]["vals"] == {
+        "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:55377",
+        "ANTIGRAVITY_CSRF_TOKEN": "live-csrf-tok",
+        "PID": "4758",
+    }
+    assert ad_agy.daemon_for_pid(4758, cli_dirs=[cli_dir]) == entries[0]["vals"]
+    assert ad_agy.daemon_for_pid(9999, cli_dirs=[cli_dir]) is None
+    assert ad_agy.daemon_for_pid(True, cli_dirs=[cli_dir]) is None
+
+
+def test_daemon_discovery_multi_daemon_matches_presence_lock_and_rejects_closed(tmp_path, monkeypatch):
+    cli_dir = _make_cli_profile(tmp_path)
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: int(pid) in (1001, 1002))
+    _write_cli_daemon(cli_dir, 50001, 1001, "tok-1")
+    _write_cli_daemon(cli_dir, 50002, 1002, "tok-2")
+
+    conv_open = "11111111-2222-3333-4444-555555555555"
+    conv_closed = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    for c in (conv_open, conv_closed):
+        (cli_dir / "conversations" / f"{c}.db").write_bytes(b"")
+        (cli_dir / "presence" / f"{c}.lock").write_bytes(b"")
+
+    open_map = {
+        1001: [str(cli_dir / "presence" / "99999999-9999-9999-9999-999999999999.lock")],
+        1002: [str(cli_dir / "presence" / f"{conv_open}.lock")],
+    }
+    vals = ad_agy.discover_daemon(conv_open, cli_dirs=[cli_dir], files_of=lambda p: open_map.get(p, []))
+    assert vals == {
+        "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:50002",
+        "ANTIGRAVITY_CSRF_TOKEN": "tok-2",
+        "PID": "1002",
+    }
+    # Closed conversation has db + stale lock on disk, but no live PID holds it open: must not match.
+    assert ad_agy.discover_daemon(conv_closed, cli_dirs=[cli_dir], files_of=lambda p: open_map.get(p, [])) is None
+
+
+def test_daemon_file_that_vanishes_does_not_hide_the_others(tmp_path, monkeypatch):
+    cli_dir = _make_cli_profile(tmp_path)
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: int(pid) == 1001)
+    _write_cli_daemon(cli_dir, 50001, 1001, "tok-1")
+    gone = _write_cli_daemon(cli_dir, 50002, 1002, "tok-2")
+    real_stat = ad_agy.Path.stat
+
+    def stat(self, **kw):
+        if self.name == gone.name:  # listed by glob, deleted before stat()
+            raise FileNotFoundError(self)
+        return real_stat(self, **kw)
+
+    monkeypatch.setattr(ad_agy.Path, "stat", stat)
+    assert [e["pid"] for e in ad_agy._daemon_entries_in(cli_dir)] == [1001]
+
+
+def test_send_agy_auto_discovers_without_env_and_after_stale_env(tmp_path, monkeypatch):
+    cli_dir = _make_cli_profile(tmp_path)
+    conv = "22222222-3333-4444-5555-666666666666"
+    (cli_dir / "conversations" / f"{conv}.db").write_bytes(b"")
+    lock_path = str(cli_dir / "presence" / f"{conv}.lock")
+    (cli_dir / "presence" / f"{conv}.lock").write_bytes(b"")
+    _write_cli_daemon(cli_dir, 55377, 4758, "discovered-tok")
+
+    live_pids = {4758}
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: int(pid) in live_pids)
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
+    monkeypatch.setenv("AGY_DAEMON_DIR", str(cli_dir))
+    monkeypatch.setattr(oslayer, "open_files", lambda pid: [lock_path] if pid == 4758 else [])
+    monkeypatch.setattr(oslayer, "command", lambda name, which=None: [name])
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "caller-conv")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "caller-tok")
+
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(kw["env"])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ad_agy.subprocess, "run", fake_run)
+
+    # 1) No .env file at all: auto-discovers cli_55377.json.
+    root = tmp_path / "bus"
+    assert ad_agy.send_agy(conv, "hello", "@lead", root) == f"sent to agy conversation {conv}"
+    assert seen[-1]["ANTIGRAVITY_LS_ADDRESS"] == "127.0.0.1:55377"
+    assert seen[-1]["ANTIGRAVITY_CSRF_TOKEN"] == "discovered-tok"
+    assert "ANTIGRAVITY_CONVERSATION_ID" not in seen[-1]
+
+    # 2) Stale .env file (dead PID 9999): falls back to live cli_55377.json.
+    agy_capture(root, env={"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:11111", "ANTIGRAVITY_CSRF_TOKEN": "stale-tok",
+                           "ANTIGRAVITY_CONVERSATION_ID": conv}, chain=[(9999, "agy")])
+    assert ad_agy.send_agy(conv, "after-resume", "@lead", root) == f"sent to agy conversation {conv}"
+    assert seen[-1]["ANTIGRAVITY_LS_ADDRESS"] == "127.0.0.1:55377"
+    assert seen[-1]["ANTIGRAVITY_CSRF_TOKEN"] == "discovered-tok"
+
+    # 3) Live .env file (PID 4242): .env takes precedence over cli_*.json.
+    live_pids.add(4242)
+    agy_capture(root, env={"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:12345", "ANTIGRAVITY_CSRF_TOKEN": "env-tok",
+                           "ANTIGRAVITY_CONVERSATION_ID": conv}, chain=[(4242, "agy")])
+    assert ad_agy.send_agy(conv, "via-env", "@lead", root) == f"sent to agy conversation {conv}"
+    assert seen[-1]["ANTIGRAVITY_LS_ADDRESS"] == "127.0.0.1:12345"
+    assert seen[-1]["ANTIGRAVITY_CSRF_TOKEN"] == "env-tok"
+
+
+def test_daemon_discovery_windows_no_open_files(tmp_path, monkeypatch):
+    from agent_bus import hooks, ops
+
+    cli_dir = _make_cli_profile(tmp_path)
+    conv = "33333333-4444-5555-6666-777777777777"
+    (cli_dir / "conversations" / f"{conv}.db").write_bytes(b"")
+    _write_cli_daemon(cli_dir, 55001, 2001, "win-tok-1")
+
+    live_pids = {2001}
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: int(pid) in live_pids)
+    monkeypatch.setenv("AGY_DAEMON_DIR", str(cli_dir))
+    monkeypatch.setattr(oslayer, "open_files", lambda pid: [])  # Windows behavior
+
+    # Single live idle daemon: no proof that it serves conv, so send_agy refuses (the message stays queued).
+    states = {"127.0.0.1:55001": "RUN_STATE_IDLE"}
+    monkeypatch.setattr(ad_agy, "agy_run_state", lambda vals, c, timeout=0.5: states.get(vals["ANTIGRAVITY_LS_ADDRESS"]))
+    b = Bus(root=tmp_path / "bus")
+    try:
+        assert ad_agy.liveness(b, conv) is None
+        assert ad_agy.state_native(b, conv) == ad_agy.NO_TOKEN
+        monkeypatch.setattr(ad_agy.subprocess, "run", lambda *a, **k: pytest.fail("sent to an unproven daemon"))
+        with pytest.raises(BusError, match="no token"):
+            ad_agy.send_agy(conv, "hello", "@lead", b.root)
+
+        # When actively running, liveness and state_native detect it even without open_files.
+        states["127.0.0.1:55001"] = "RUN_STATE_RUNNING"
+        assert ad_agy.liveness(b, conv) is True
+        assert ad_agy.state_native(b, conv) == "busy"
+        # The agy-pre hook runs inside that turn: it must still remind, because idle has no proof.
+        ops.lead(b, {"kind": "agy", "native_id": conv, "cwd": "/work", "raw": [f"agy:{conv}"]}, "boss")
+        assert hooks.agy_hook_target(conv, root=b.root)[2] is True
+        assert hooks.agy_hook_target(conv, root=b.root, check_token=False)[2] is False
+
+        # Two live idle daemons: never guess which one owns conv.
+        live_pids.add(2002)
+        _write_cli_daemon(cli_dir, 55002, 2002, "win-tok-2")
+        states["127.0.0.1:55001"] = "RUN_STATE_IDLE"
+        states["127.0.0.1:55002"] = "RUN_STATE_IDLE"
+        assert ad_agy.discover_daemon(conv) is None
+
+        # Two live daemons where exactly one is RUN_STATE_RUNNING: matches uniquely.
+        states["127.0.0.1:55002"] = "RUN_STATE_RUNNING"
+        hit = ad_agy.discover_daemon(conv)
+        assert hit is not None and hit["ANTIGRAVITY_LS_ADDRESS"] == "127.0.0.1:55002"
+    finally:
+        b.close()
+
+
+def test_liveness_state_identity_hooks_and_recover_via_daemon(tmp_path, monkeypatch):
+    import io
+    from agent_bus import hooks, ops
+
+    cli_dir = _make_cli_profile(tmp_path)
+    conv = "44444444-5555-6666-7777-888888888888"
+    (cli_dir / "conversations" / f"{conv}.db").write_bytes(b"")
+    lock_path = str(cli_dir / "presence" / f"{conv}.lock")
+    (cli_dir / "presence" / f"{conv}.lock").write_bytes(b"")
+    _write_cli_daemon(cli_dir, 55377, 4758, "auto-tok")
+
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: int(pid) == 4758)
+    monkeypatch.setenv("AGY_DAEMON_DIR", str(cli_dir))
+    monkeypatch.setattr(oslayer, "open_files", lambda pid: [lock_path] if pid == 4758 else [])
+    monkeypatch.setattr(oslayer, "parent_chain", lambda *a, **k: [(9999, "python"), (4758, "agy"), (1, "launchd")])
+    monkeypatch.setattr(ad_agy, "agy_run_state", lambda vals, c, timeout=0.5: "RUN_STATE_IDLE")
+
+    b = Bus(root=tmp_path / "bus")
+    try:
+        # Liveness, state_native, and MCP identity work without any .env file.
+        assert ad_agy.liveness(b, conv) is True
+        assert ad_agy.state_native(b, conv) == "idle"
+        assert ad_agy.identity(b) == f"agy:{conv}"
+
+        # Joined node with no .env gets no missing-token warning in agy-pre hook.
+        ops.lead(b, {"kind": "agy", "native_id": conv, "cwd": "/work", "raw": [f"agy:{conv}"]}, "boss")
+        out = io.StringIO()
+        assert hooks.run("agy-pre", io.StringIO(json.dumps({"conversationId": conv, "invocationNum": 0})),
+                         out, bus=b) == 0
+        assert json.loads(out.getvalue()) == {}
+
+        # discover_live_sessions marks has_token=True when cli_*.json matches the running agy PID.
+        procs = [(4758, 1, 30, "/usr/local/bin/agy --resume " + conv)]
+        live = ops.discover_live_sessions(b, procs=procs, files_of=lambda p: [lock_path] if p == 4758 else [])
+        hit = next(s for s in live if s["kind"] == "agy" and s["native_id"] == conv)
+        assert hit["has_token"] is True
+        assert hit["pid"] == 4758
+    finally:
+        b.close()

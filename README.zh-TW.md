@@ -108,7 +108,9 @@
 
 3. 開新的工作階段。第 2 步之前就開著的工作階段沒有這些工具。
 
-4. 每個要接任務的 agy 對話，請代理在它的 shell 工具中執行一次（不要用 `! bus agy-capture`，那是你自己的 shell，拿不到 token）：
+4. macOS 與 Linux 上的 agy：不需要任何步驟。匯流排會從 agy 自己的 `daemon/cli_*.json` 檔案找到執行中對話的連線資訊，`agy -r` 之後也一樣。
+
+   Windows 上的 agy，或 `bus ls` 顯示 `no token` 時：請代理在它的 shell 工具中執行一次（不要用 `! bus agy-capture`，那是你自己的 shell，拿不到 token）。每次恢復對話後都要再執行一次：
 
    ```sh
    bus agy-capture
@@ -124,7 +126,7 @@
 - Claude Code：工作階段名稱。Claude 能自己偵測位址。
 - Claude 與 Codex 的工作階段名稱可用字母（任何語言）、數字、空格與 `_ . @ + -`，最多 128 個字元，第一個字元須是字母、數字或 `_`。名稱含其他字元（例如引號）的工作階段，匯流排無法定址。
 - Codex：thread id 或完整的工作階段名稱。Codex 無法偵測自己的位址（見[限制](#限制)）。喚醒訊息會告訴執行者它的位址，執行者再以 `me` 傳入。
-- agy：conversation id，`bus agy-capture` 會印出來。
+- agy：conversation id，`bus_whoami` 與 `bus agy-capture` 都會顯示。
 
 ### 工作階段名稱與群組（節點）
 
@@ -158,7 +160,7 @@ bus whoami                      # 此工作階段的位址與節點
 
 節點可以改自己，協調者可以改自己的執行者，其他變更需由使用者從終端機執行。每次變更都會通知受影響的工作階段。工作階段結束超過 `keep_gone_nodes`、且沒有未結束任務提到它的節點，清理程序會移除。
 
-agy：在新的對話中，`bus join` 會請代理先執行 `bus agy-capture`。`bus lead` 與 `bus join` 也會立即送出等待該工作階段的佇列喚醒訊息。當單一 `agy` 程序有多個對話時，匯流排會透過本機 loopback 查詢 `GetConversation` 狀態，辨識目前執行中的對話。Codex 在 `workspace-write` 沙箱中、無法寫入匯流排資料夾時：改用 `bus_join` 工具（`bus doctor` 會顯示這個情況）。
+agy：代理在 shell 工具中執行 `bus join` 時，也會一併儲存傳送用的 token（與 `bus agy-capture` 相同）。`bus lead` 與 `bus join` 也會立即送出等待該工作階段的佇列喚醒訊息。當單一 `agy` 程序有多個對話時，匯流排會透過本機 loopback 查詢 `GetConversation` 狀態，辨識目前執行中的對話。Codex 在 `workspace-write` 沙箱中、無法寫入匯流排資料夾時：改用 `bus_join` 工具（`bus doctor` 會顯示這個情況）。
 
 ### 從一個工作階段分派任務
 
@@ -248,7 +250,7 @@ bus daemon install --apply      # 安裝背景同步常駐程式（systemd / lau
 }
 ```
 
-非匯流排對話會直接輸出 `{}`，不會以寫入模式開啟資料庫。匯流排對話在喚醒 token 遺失或過期時，每回合提醒一次執行 `bus agy-capture`，並透過 stdout 原子性注入尚未送達的佇列訊息，不經過命令參數。`bus doctor` 會檢查這項設定。
+非匯流排對話會直接輸出 `{}`，不會以寫入模式開啟資料庫。匯流排對話閒置時若無法被喚醒（多半發生在 Windows），每回合提醒一次執行 `bus agy-capture`，並透過 stdout 原子性注入尚未送達的佇列訊息，不經過命令參數。`bus doctor` 會檢查這項設定。
 
 ## 清理
 
