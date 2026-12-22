@@ -196,7 +196,8 @@ def check_servers() -> dict:
     old = [x for x in s if x["old"]]
     if old:
         return check("mcp servers", False, f"{len(old)} of {len(s)} run code older than this install: "
-                                           f"{'; '.join(x['session'] for x in old)}. {servers.RECONNECT}")
+                                           f"{'; '.join(x['session'] for x in old)}. A server of 0.3.1 or later takes over "
+                                           f"a new install by itself within a minute. If they stay in this list, {servers.RECONNECT}")
     return check("mcp servers", True if s else None, f"{len(s)} running, all on this code")
 
 

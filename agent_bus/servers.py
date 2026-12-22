@@ -1,10 +1,11 @@
 """The agent-bus MCP servers that run on this device, and which of them run old code.
 
-A server process keeps the code that it loaded at its start. After an upgrade, a session's server is old until
-the session reconnects it (Claude: /mcp, then Reconnect; Codex and agy: restart and resume). An old server
-does not know @name addresses: a group must not join or be adopted while one of its servers is old
-(DESIGN.md 11.11).
+After an upgrade, a server takes over the new code by itself (refresh.py). One that cannot (Windows, a version
+before 0.3.1, new code that does not start) is old until the session reconnects it (RECONNECT). An old server
+can be one that does not know @name addresses: a group must not join or be adopted while one of its servers is
+old (DESIGN.md 11.11).
 """
+import importlib.util
 import os
 import time
 from pathlib import Path
@@ -19,6 +20,27 @@ SLACK = 2  # seconds: a server that started in the same second as the install is
 def code_time() -> float:
     """When the code that this process runs was installed (or, in a source tree, last changed)."""
     return max(p.stat().st_mtime for p in CODE_DIR.rglob("*.py"))
+
+
+def fingerprint() -> tuple | None:
+    """Changes with each install (or edit) of the code. None while an install replaces the files."""
+    try:
+        return tuple(sorted((str(p.relative_to(CODE_DIR)), s.st_mtime_ns, s.st_size)
+                            for p in CODE_DIR.rglob("*.py") for s in (p.stat(),)))
+    except OSError:
+        return None
+
+
+def drop_stale_bytecode() -> None:
+    """Remove each .pyc that is older than its source. Python compares only whole seconds and the size, so after
+    a quick edit it could load the old code again."""
+    for p in CODE_DIR.rglob("*.py"):
+        try:
+            pyc = Path(importlib.util.cache_from_source(str(p)))
+            if pyc.stat().st_mtime_ns < p.stat().st_mtime_ns:
+                pyc.unlink()
+        except (OSError, NotImplementedError):
+            continue
 
 
 def _base(word: str) -> str:
@@ -36,6 +58,13 @@ def is_server(args: str) -> bool:
 def _agent(args: str) -> str:
     w = args.split()
     return w[w.index("--agent") + 1] if "--agent" in w[:-1] else "?"
+
+
+def _refreshed(args: str) -> int:
+    """When a server took over new code (refresh.py). The start time from `ps` is that of the process: it stays."""
+    w = args.split()
+    v = w[w.index("--refreshed") + 1] if "--refreshed" in w[:-1] else ""
+    return int(v) if v.isdecimal() else 0
 
 
 def _session(ppid: int, procs: dict) -> str:
@@ -59,7 +88,7 @@ def mcp_servers(now=time.time) -> list[dict] | None:
     for pid, ppid, age, args in procs:
         if pid == os.getpid() or not is_server(args):
             continue
-        started = t - age
+        started = max(t - age, _refreshed(args))
         out.append({"pid": pid, "agent": _agent(args), "started": started, "session": _session(ppid, by),
                     "old": started < installed - SLACK})
     return out
@@ -70,5 +99,5 @@ def old_servers(now=time.time) -> list[dict] | None:
     return None if s is None else [x for x in s if x["old"]]
 
 
-RECONNECT = ("reconnect them: Claude: /mcp, then agent-bus, then Reconnect (or exit and `claude --resume`); "
-             "Codex: exit and `codex resume`; agy: exit and `agy --resume <conversation id>`")
+RECONNECT = ("reconnect them: Claude: /mcp, then agent-bus, then Reconnect; agy: /mcp, then agent-bus, then Restart; "
+             "Codex: exit and `codex resume`")

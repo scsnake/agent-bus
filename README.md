@@ -156,7 +156,7 @@ bus whoami                      # this session's address and node
 | `bus adopt [--apply] [--name ADDRESS=NAME]` | Make nodes of the sessions that did not join, from their open tasks: a session that gave tasks leads, the sessions that work on them join its group (dry run unless `--apply`) |
 | `bus task reassign ID TO [--force]` | Give a task to another session. A started task needs `--force`: it is cancelled and TO gets a copy |
 
-`bus ls` also lists the sessions that did not join but have open tasks. After an upgrade, a running session keeps its old MCP server until you reconnect it (Claude: `/mcp`, then Reconnect; Codex and agy: exit and resume). An old server misses newer tool options and cannot send to an `@name` if it predates nodes, so `bus doctor` names the old servers and `bus adopt --apply` waits for them.
+`bus ls` also lists the sessions that did not join but have open tasks. After an upgrade, the MCP server of a running session takes over the new code by itself, usually in less than 20 seconds (from 0.3.1, macOS and Linux). The session goes on. Claude Code and agy also get new tools at once; Codex shows them after a restart. An older server, or one on Windows, keeps its code until you reconnect it (Claude: `/mcp`, agent-bus, Reconnect; agy: `/mcp`, agent-bus, Restart; Codex: exit and `codex resume`). An old server misses newer tool options and cannot send to an `@name` if it predates nodes, so `bus doctor` names the old servers and `bus adopt --apply` waits for them.
 
 A node may change itself, and an orchestrator may change its own workers. Other changes need the user, from a terminal. Each change sends a notice to the sessions it affects. The sweep removes a node that is gone for `keep_gone_nodes` and that no open task names.
 
@@ -372,7 +372,7 @@ Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are i
 | `device_id` | `"local"` | This device's name for cross-device delivery (`1` to `32` of `a`–`z`, `0`–`9` and `-`, not `-` first). Pick a unique name other than `"local"` when enabling cross-device mode |
 | `cross_device` | `false` | Enable cross-device relays and `<device>/@name` addressing (default off; manage via `bus remote init` / `bus remote disable`) |
 
-Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AGENT_BUS_TIMER=0` (no sweep timer in the MCP server).
+Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AGENT_BUS_TIMER=0` (no sweep timer in the MCP server), `AGENT_BUS_REFRESH=0` (the MCP server does not take over a new install by itself).
 
 ## Security
 

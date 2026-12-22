@@ -549,6 +549,7 @@ def test_a_servers_old_and_new(monkeypatch):
     monkeypatch.setattr(servers, "code_time", lambda: time.time() - 100)  # doctor uses the real clock
     c = doctor.check_servers()
     assert c["ok"] is False and "1 of 2" in c["detail"] and "pid 2" in c["detail"]
+    assert "agy: /mcp, then agent-bus, then Restart" in c["detail"] and "by itself" in c["detail"]
     monkeypatch.setattr(oslayer, "process_list", lambda: None)
     assert servers.mcp_servers() is None and doctor.check_servers()["ok"] is None
 
