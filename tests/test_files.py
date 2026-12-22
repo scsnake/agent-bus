@@ -411,6 +411,56 @@ def test_f_x_one_budget_for_all_files_of_a_cycle(two, proj, monkeypatch):
     assert {r["state"] for r in files.rows(two.b)} == {"ready"}
 
 
+def test_f_x_a_slow_missing_chunk_does_not_block_other_files(two, proj, monkeypatch, clock):
+    monkeypatch.setattr(files, "BUDGET", -1)  # the first lookup of a cycle uses all of it
+    ids = []
+    for i in range(3):
+        (proj / f"{i}.bin").write_bytes(b"content %d" % i)
+        ids.append(two.send(f"{i}.bin")[0]["id"])
+    for _ in range(4):
+        two.cycle(two.a, two.ra)
+    lost = {files.row(two.a, f)["chunks"][0] for f in ids[:2]}
+    real, asked = two.hub.get_blob, []
+    monkeypatch.setattr(two.hub, "get_blob", lambda sha: (asked.append(sha), None if sha in lost else real(sha))[1])
+    for _ in range(5):
+        clock.advance(1)
+        two.cycle(two.b, two.rb)
+    assert [files.row(two.b, f)["state"] for f in ids] == ["receiving", "receiving", "ready"]
+    assert set(asked[-2:]) == lost  # the two bad ones take turns
+    assert "not there yet" in files.row(two.b, ids[0])["error"]
+    lost.clear()
+    for _ in range(2):
+        clock.advance(1)
+        two.cycle(two.b, two.rb)
+    assert {(r["state"], r["error"]) for r in files.rows(two.b)} == {("ready", None)}
+
+
+def test_f_the_total_limit_counts_the_copies_of_the_same_batch(pair, outbox, monkeypatch):
+    pair.settings.file_total_bytes = 25  # each file has 11 bytes
+    real, n = files._snapshot, []
+    monkeypatch.setattr(files, "_snapshot", lambda *a: (n.append(1), real(*a))[1])
+    with pytest.raises(BusError, match="no room"):
+        ops.send_message(pair, "@boss", "@w1", "x", deliver=outbox, paths=["report.pdf"] * 5)
+    assert len(n) == 2 and not list((pair.root / "files").glob("*"))  # stopped before the third copy
+
+
+def test_f_x_only_the_overdue_wait_ends(two, clock, monkeypatch):
+    fid, ttl = "e" * 12, two.b.settings.message_ttl
+    waits = lambda: [w["who"] for w in two.b.db.execute("SELECT who FROM file_wants ORDER BY who")]
+    for who in ("user:old", "user:again"):
+        ops.get_file(two.b, who, fid)
+    clock.advance(ttl - 10)
+    for who in ("user:again", "user:new"):
+        ops.get_file(two.b, who, fid)
+    clock.advance(20)
+    with monkeypatch.context() as m:  # the offer comes between the sweep's query and its transaction
+        m.setattr(files, "row", lambda bus, i: {"id": i})
+        files.sweep(two.b)
+    assert waits() == ["user:again", "user:new", "user:old"]
+    files.sweep(two.b)
+    assert waits() == ["user:again", "user:new"]
+
+
 def test_f_x_no_offer_leaves_before_the_message_is_stored(two, proj, monkeypatch):
     (proj / "b.txt").write_text("b")
     real, n = files._snapshot, []

@@ -420,6 +420,7 @@ def _apply_file(bus: Bus, relay: Relay, env: dict, budget, renew, local_deliveri
         _check_message_origin(env)
         complete, messages = files.receive(bus, relay, env, budget, renew=renew)
     except (RelayOffline, OSError) as e:
+        files.download_failed(bus, env, str(e))
         bus.log("file_waits", id=env["payload"]["file"]["id"], error=str(e)[:200])
         return None
     except BusError as e:
@@ -453,7 +454,7 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
     local_deliveries: list[dict] = []
     budget = files.Budget()
 
-    for raw in envs:
+    for raw in files.failed_last(bus, envs):
         if renew is not None and not renew():
             had_retryable = True
             bus.log("pull_stopped", why="lock lost")
