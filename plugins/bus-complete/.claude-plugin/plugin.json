@@ -1,0 +1,8 @@
+{
+  "name": "bus-complete",
+  "version": "0.1.0",
+  "description": "Suggests agent-bus sessions when you type $name or $device/name in the prompt",
+  "author": { "name": "scsnake" },
+  "homepage": "https://github.com/scsnake/agent-bus",
+  "license": "MIT"
+}

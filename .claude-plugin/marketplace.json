@@ -1,0 +1,12 @@
+{
+  "name": "agent-bus",
+  "owner": { "name": "scsnake" },
+  "description": "Claude Code mods for agent-bus",
+  "plugins": [
+    {
+      "name": "bus-complete",
+      "source": "./plugins/bus-complete",
+      "description": "Suggests agent-bus sessions when you type $name or $device/name in the prompt"
+    }
+  ]
+}
