@@ -137,3 +137,10 @@ def test_cp_hook_opens_no_bus_without_a_mention(tmp_path, monkeypatch):
     monkeypatch.setattr(hooks, "Bus", lambda *a: 1 / 0)
     monkeypatch.setattr(hooks, "bus_dir", lambda: tmp_path)
     assert hook("prompt", {"prompt": "echo $HOME"}) == "" and hook("prompt", {"prompt": "$server/a"}) == ""
+
+
+def test_cp_a_key_press_makes_no_bus(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("AGENT_BUS_DIR", str(tmp_path / "none"))
+    assert cli.run(["complete", "$x", "--json"]) == 0 and json.loads(capsys.readouterr().out) == []
+    assert cli.run(["complete", "$x"]) == 0 and capsys.readouterr().out == ""
+    assert not (tmp_path / "none").exists()

@@ -149,6 +149,68 @@ def test_f_relative_paths(pair, outbox, proj, tmp_path, monkeypatch):
         assert cli.run(["--as", "@boss", *cmd], bus=pair, deliver=outbox) == 0
 
 
+def test_f_an_unreadable_file_does_not_end_the_server(pair, outbox, proj, tmp_path, monkeypatch):
+    """Codex shares one MCP server between sessions."""
+    real = os.open
+
+    def deny(path, *a, **k):
+        if str(path).endswith("report.pdf"):
+            raise PermissionError(13, "Permission denied")
+        return real(path, *a, **k)
+    monkeypatch.setattr(files.os, "open", deny)
+    with pytest.raises(BusError, match="cannot copy a file to send.*Permission denied"):
+        ops.send_message(pair, "@boss", "@w1", "x", deliver=outbox, paths=["report.pdf"])
+    monkeypatch.undo()
+    monkeypatch.chdir(proj)
+    for bad in (7, {"a": 1}, True):
+        with pytest.raises(BusError, match="list of paths"):
+            ops.send_message(pair, "@boss", "@w1", "x", deliver=outbox, paths=bad)
+    assert files.rows(pair) == [] and pair.inbox("@w1") == []
+    f = ops.send_message(pair, "@boss", "@w1", "x", deliver=outbox, paths=["report.pdf"])["files"][0]
+    srv = Server(bus=pair, agent="codex", deliver=outbox)
+    with monkeypatch.context() as m:
+        m.setattr(files, "_hash", lambda p: (_ for _ in ()).throw(PermissionError(13, "Permission denied")))
+        with pytest.raises(BusError, match="cannot read file"):
+            ops.get_file(pair, "@w1", f["id"])
+        m.setattr(ops, "get_file", lambda *a: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+        r = srv.handle({"method": "tools/call", "params": {"name": "file_get", "arguments": {"me": "@w1", "id": f["id"]}}})
+        assert r["isError"] and "No space left" in r["content"][0]["text"]
+
+
+def test_f_copy_to_leaves_no_half_file(pair, outbox, tmp_path, monkeypatch):
+    f = ops.send_message(pair, "@boss", "@w1", "x", deliver=outbox, paths=["report.pdf"])["files"][0]
+    got = ops.get_file(pair, "@w1", f["id"])
+    dest = tmp_path / "in"
+    dest.mkdir()
+
+    class Full:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.fh.close()
+
+        def close(self):
+            self.fh.close()
+
+        def write(self, data):
+            self.fh.write(data[:3])
+            raise OSError(28, "No space left on device")
+    monkeypatch.setattr(files, "open", lambda p, mode: Full(open(p, mode)) if "x" in mode else open(p, mode), raising=False)
+    with pytest.raises(BusError, match="No space left"):
+        files.copy_to(got, dest)
+    assert list(dest.iterdir()) == []
+
+
+def test_f_the_sender_does_not_mark_its_file_fetched(pair, outbox):
+    f = ops.send_message(pair, "@boss", "@w1", "x", deliver=outbox, paths=["report.pdf"])["files"][0]
+    assert ops.get_file(pair, "@boss", f["id"])["state"] == "ready" == files.row(pair, f["id"])["state"]
+    assert ops.get_file(pair, "@w1", f["id"])["state"] == "fetched" == files.row(pair, f["id"])["state"]
+
+
 def test_f_changed_missing_and_unknown_copies(pair, outbox):
     f = ops.send_message(pair, "@boss", "@w1", "x", deliver=outbox, paths=["report.pdf"])["files"][0]
     p = pair.root / "files" / f["id"] / "report.pdf"
@@ -246,6 +308,8 @@ def test_f_safe_name(name, want):
 def test_f_safe_name_length():
     s = files.safe_name("報" * 200 + ".pdf")
     assert s.endswith(".pdf") and len(s.encode()) <= files.MAX_NAME
+    for tail in (" bcd", ".bcdefghijklmnopqrstu"):  # the cut comes right after the space or the dot
+        assert files.safe_name("a" * (files.MAX_NAME - 1) + tail) == "a" * (files.MAX_NAME - 1)
 
 
 def test_f_limits_and_expiry(pair, outbox, proj, clock):
@@ -596,6 +660,21 @@ def test_f_x_bad_envelopes(over):
     for chunks in (None, "x", ["zz"], [env["chunks"][0]] * 2):
         with pytest.raises(BusError):
             validate_envelope({**env, "chunks": chunks})
+
+
+def test_f_x_only_file_envelopes_have_chunks(tmp_path, clock):
+    """The relays read `chunks` when they clean up: a bad value must not get there."""
+    env = make_envelope(kind="message", from_device="laptop", to_device="server", sender="laptop/@boss",
+                        recipient="server/@w1", payload={"text": "x"})
+    for chunks in (1, [{}], ["0" * 64]):
+        with pytest.raises(BusError, match="takes no chunks"):
+            validate_envelope({**env, "chunks": chunks})
+    (tmp_path / "shared").mkdir()
+    relay = FolderRelay(tmp_path / "shared", "laptop", now=clock)
+    relay.push(env)
+    day, = (tmp_path / "shared" / "outbox" / "laptop").iterdir()
+    day.write_bytes(day.read_bytes() + b'{"chunks": 1}\n{"chunks": [{}]}\n')  # any program can write a synced folder
+    assert relay.cleanup_own_files(blob_grace=0)["blobs"] == 0
 
 
 def test_f_x_a_receipt_changes_only_a_file_of_that_device(two):
