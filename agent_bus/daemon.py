@@ -24,6 +24,19 @@ UNIT = "agent-bus-daemon"
 TASK_NAME = "agent-bus-daemon"
 
 
+# (seconds between polls, seconds between presence records) of `bus daemon run`. Git: each poll starts about
+# 8 git processes and a fetch, and each presence record is a commit that stays in the history. The presence
+# value must stay below half of Settings.presence_ttl, so that one lost record does not hide a device.
+DEFAULT_PACE = (2.0, 30.0)
+PACE = {"git": (15.0, 120.0)}
+
+
+def pace(pathway: str | None, interval: float | None = None, presence_every: float | None = None) -> tuple[float, float]:
+    """The loop times for a relay pathway; a value that the user gave wins."""
+    i, p = PACE.get(pathway or "", DEFAULT_PACE)
+    return (i if interval is None else float(interval), p if presence_every is None else float(presence_every))
+
+
 def daemon_owner() -> str:
     pid = os.getpid()
     start = oslayer.proc_start(pid)
@@ -520,7 +533,7 @@ def stop_daemon(root: Path | None = None, home: Path | None = None, platform: st
                 p["stopped_pid"] = live_pid
                 if owner:
                     _release_lock_owner(root_p, owner)
-            else:
+            elif oslayer.pid_alive(live_pid):  # taskkill also fails when the process ended just before it
                 p["ok"] = False
         else:
             try:
@@ -529,8 +542,13 @@ def stop_daemon(root: Path | None = None, home: Path | None = None, platform: st
             except OSError as e:
                 p["notes"].append(f"SIGTERM pid {live_pid} failed: {e}")
                 p["ok"] = False
-    elif p.get("unverified_lock_pid") is not None:
+    elif p.get("unverified_lock_pid") is not None and oslayer.pid_alive(p["unverified_lock_pid"]):
         p["ok"] = False
+    pid = live_pid or p.get("unverified_lock_pid")
+    if pid is not None and "stopped_pid" not in p and not oslayer.pid_alive(pid):
+        # The service manager ended it (schtasks /End is a hard kill): it could not release its lock itself.
+        p["stopped_pid"] = pid
+        _release_lock_owner(root_p, owner)
     return p
 
 

@@ -159,6 +159,8 @@ Use this setup when devices have outbound Git SSH/HTTPS access only, with no VPN
 4. Copy `relay.age.key` securely to your second device (never commit it to the repo), run the same `bus remote init --pathway git ... --age-key ~/.agent-bus/relay.age.key --apply`, and install the daemon.
 5. Run `bus doctor` to verify `git`, remote reachability, `age` key permissions, and daemon state.
 
+With this pathway the daemon polls every 15 s and commits a presence record every 120 s (other pathways: 2 s and 30 s). To change this, run `bus daemon run --interval SEC --presence-every SEC`. Keep the presence value below half of the `presence_ttl` setting (300 s) on the other devices. Each presence record is a commit (about 720 a day for each device) and stays in the Git history, so make a new repo when the old one becomes large.
+
 > **Windows logon daemon & upgrades:** On Windows, `bus daemon install --apply` creates an interactive user-logon Scheduled Task (`agent-bus-daemon`, not Session 0) launched with `pythonw.exe` so no console window flashes and `LOCALAPPDATA`/`PATH` match your desktop session. Before upgrading on Windows, run `bus daemon stop --apply` and close running agent sessions so `.exe` files are not locked.
 
 ---

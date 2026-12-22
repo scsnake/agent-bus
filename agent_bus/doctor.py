@@ -123,9 +123,18 @@ def check_nodes(bus: Bus, apply: bool = False) -> list[dict]:
                 return False
             dev, _, local = lead.partition("/")
             rs = bus.remote_session(dev, local)
-            return bool(rs and rs.get("role") == "orchestrator")
+            if rs:
+                return rs.get("role") == "orchestrator"
+            # No record of the lead: gone only when its device still reports other sessions. A device with no
+            # fresh presence can be asleep or offline: unknown, so never unassign its workers.
+            return False if any(r["device"] == dev for r in bus.remote_sessions_list()) else None
         return alive.get(lead, False)
 
+    offline = sorted({n["lead"] for n in nodes if n["role"] == "worker" and n["lead"] and "/" in n["lead"]
+                      and _lead_alive(n["lead"]) is None})
+    if offline:
+        out.append(check("remote leads", None, f"no presence now: {', '.join(offline)}; their workers stay assigned "
+                                               "(`bus move NAME none` to unassign)"))
     headless = [n for n in nodes if n["role"] == "worker" and n["lead"] and _lead_alive(n["lead"]) is False]
     if headless:
         if apply:

@@ -203,8 +203,9 @@ def build_parser() -> argparse.ArgumentParser:
     dm = sub.add_parser("daemon", help="cross-device sync daemon: run, install, uninstall, stop, status").add_subparsers(
         dest="dcmd", required=True)
     dr = dm.add_parser("run", help="run the sync daemon in the foreground")
-    dr.add_argument("--interval", type=float, default=2.0)
-    dr.add_argument("--presence-every", type=float, default=30.0)
+    dr.add_argument("--interval", type=float, help="seconds between polls (default: 2; git pathway: 15)")
+    dr.add_argument("--presence-every", type=float,
+                    help="seconds between presence records (default: 30; git pathway: 120)")
     dr.add_argument("--once", action="store_true", help="run one sync cycle and exit")
     for act in ("install", "uninstall", "stop", "status"):
         da = dm.add_parser(act, help=f"{act} OS service for the sync daemon (dry run unless --apply)")
@@ -650,7 +651,8 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             if a.once:
                 out(daemon.run_once(b, relay, deliver=deliver, relay_name=rname, allow_devices=allow))
             else:
-                out(daemon.run_loop(b, relay, interval=a.interval, presence_every=a.presence_every,
+                every, presence = daemon.pace(rname, a.interval, a.presence_every)
+                out(daemon.run_loop(b, relay, interval=every, presence_every=presence,
                                     deliver=deliver, relay_name=rname, allow_devices=None, install_signals=True))
         elif a.cmd == "sweep":
             acts = run_sweep(b, deliver=deliver, dry_run=a.dry_run)

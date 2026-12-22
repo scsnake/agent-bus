@@ -452,11 +452,12 @@ def _worker_ref(bus: Bus, name: str, target_lead: str | None) -> str:
     return f"{bus.settings.device_id}/@{name}" if _is_remote_lead(target_lead) else _addr(name)
 
 
-def _remote_workers(bus: Bus, name: str) -> list[str]:
+def _remote_workers(bus: Bus, name: str, offline: bool = False) -> list[str]:
+    """offline: also the workers of devices with no fresh presence. Use it when the lead itself changes."""
     if not bus.settings.cross_device:
         return []
     out = []
-    for r in bus.remote_workers_of(f"{bus.settings.device_id}/@{name}"):
+    for r in bus.remote_workers_of(f"{bus.settings.device_id}/@{name}", offline=offline):
         addr = f"{r['device']}/{r['address']}"
         try:
             dev, local = parse_address(addr, allow_device=True)
@@ -621,7 +622,7 @@ def _convert(bus: Bus, old: dict | None, node: dict, renewed: bool = False) -> l
             _notify(bus, "bus", _addr(w), f"your orchestrator @{name} became a worker: you are "
                     f"unassigned now. Join another with `bus join --lead <name>`.", out)
         q_lead = f"{bus.settings.device_id}/@{name}"
-        for rw in _remote_workers(bus, name):
+        for rw in _remote_workers(bus, name, offline=True):
             _notify(bus, _addr(name), rw, f"your orchestrator {q_lead} became a worker: "
                     f"you are unassigned now. Join another with `bus join --lead <name>`.", out,
                     lead_update={"expected": q_lead, "new": None})
@@ -704,7 +705,8 @@ def _notify(bus: Bus, sender: str, to: str, text: str, out: list, lead_update: d
         if not bus.settings.cross_device:
             return
         from . import sync
-        row = sync.send_remote_message(bus, sender, to, text, cut=True, lead_update=lead_update)
+        ttl = None if lead_update is None else max(bus.settings.message_ttl, bus.settings.keep_remote_sessions)
+        row = sync.send_remote_message(bus, sender, to, text, cut=True, lead_update=lead_update, ttl_sec=ttl)
         out.append({"_remote": True, "recipient": to, "state": row["state"], "error": row["error"]})
         return
     out.append(queue_message(bus, sender, to, text, cut=True))
@@ -740,7 +742,7 @@ def rename(bus: Bus, actor: str, name: str | None, new: str, deliver=None) -> di
         for w in bus.workers_of(new):
             _notify(bus, me, _addr(w), f"your orchestrator @{old} is now @{new}.", notices)
         q_old, q_new = f"{bus.settings.device_id}/@{old}", f"{bus.settings.device_id}/@{new}"
-        for rw in _remote_workers(bus, old):
+        for rw in _remote_workers(bus, old, offline=True):
             _notify(bus, me, rw, f"your orchestrator {q_old} is now {q_new}.", notices,
                     lead_update={"expected": q_old, "new": q_new})
         if bus.settings.cross_device:
@@ -938,7 +940,7 @@ def remove(bus: Bus, actor: str, name: str | None = None, reassign_to: str | Non
         for w in bus.workers_of(node["name"]):
             _notify(bus, actor, _addr(w), f"your orchestrator {a} left the bus: you are unassigned now.", pending)
         q_lead = f"{bus.settings.device_id}/{a}"
-        for rw in _remote_workers(bus, node["name"]):
+        for rw in _remote_workers(bus, node["name"], offline=True):
             _notify(bus, actor, rw, f"your orchestrator {q_lead} left the bus: "
                     f"you are unassigned now.", pending, lead_update={"expected": q_lead, "new": None})
         if bus.settings.cross_device:
@@ -967,7 +969,7 @@ def end_group(bus: Bus, actor: str, name: str | None = None, cancel_open: bool =
         for w in workers:
             bus.set_node(w["name"], lead=None)
             _notify(bus, a, _addr(w), f"the group of {a} ended: you are unassigned now.", pending)
-        remote_ws = _remote_workers(bus, node["name"])
+        remote_ws = _remote_workers(bus, node["name"], offline=True)
         q_lead = f"{bus.settings.device_id}/{a}"
         for rw in remote_ws:
             _notify(bus, a, rw, f"the group of {q_lead} ended: you are unassigned now.", pending,

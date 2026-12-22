@@ -177,20 +177,23 @@ class GitRelay(Relay):
         rc_top, out_top, err_top = self._git("rev-parse", "--show-toplevel", cwd=self.workdir)
         if rc_top != 0 or Path(out_top.strip()).resolve() != self.workdir:
             raise BusError(f"git workdir {self.workdir} is not an isolated Git worktree: {err_top.strip()[:120]}")
-        rc_url, out_url, err_url = self._git("remote", "get-url", self.remote_name, cwd=self.workdir)
-        if rc_url != 0:
+        # The configured values, not `git remote get-url`: that one applies the user's url.<base>.insteadOf
+        # rules, so its answer never equals repo_url when such a rule matches.
+        rc_url, out_url, err_url = self._git("config", "--get-all", f"remote.{self.remote_name}.url", cwd=self.workdir)
+        urls = [normalize_repo_url(ln.strip()) for ln in out_url.splitlines() if ln.strip()]
+        if rc_url != 0 or not urls:
             raise BusError(f"git workdir {self.workdir} is missing remote {self.remote_name!r}: {err_url.strip()[:120]}")
-        got_url = normalize_repo_url(out_url.strip())
+        got_url = next((u for u in urls if u != self.repo_url), self.repo_url)
         if got_url != self.repo_url:
             raise BusError(
                 f"git workdir {self.workdir} points to {got_url!r}, expected {self.repo_url!r}: "
                 "remove the old workdir or pass a new --workdir"
             )
-        rc_pu, out_pu, err_pu = self._git("remote", "get-url", "--push", "--all", self.remote_name, cwd=self.workdir)
-        if rc_pu != 0:
+        rc_pu, out_pu, err_pu = self._git("config", "--get-all", f"remote.{self.remote_name}.pushurl", cwd=self.workdir)
+        if rc_pu not in (0, 1):  # 1: no pushurl, so git pushes to the URL checked above
             raise BusError(f"git workdir {self.workdir} push URL check failed: {err_pu.strip()[:120]}")
         push_urls = [normalize_repo_url(ln.strip()) for ln in out_pu.splitlines() if ln.strip()]
-        if not push_urls or any(u != self.repo_url for u in push_urls):
+        if any(u != self.repo_url for u in push_urls):
             raise BusError(
                 f"git workdir {self.workdir} push URLs {push_urls!r} do not match expected {self.repo_url!r}"
             )

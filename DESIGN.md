@@ -1529,6 +1529,16 @@ User-only (`user:*`) service operation `ops.recover(bus, actor, apply=False, wak
 3. In `reopen.line(e)`, do a read-only SQLite check on `~/.agent-bus/bus.db` (if present) for `agy` sessions: when the conversation is a joined `agent-bus` node, append `-i "Run bus agy-capture so agent-bus can reach this session, then wait."` so the resumed `agy` tab captures its wake token immediately.
 4. After `reopen_tabs` launches tabs, trigger a non-blocking, best-effort `bus recover --apply` (after a short settle delay) when the `bus` CLI and `~/.agent-bus/bus.db` exist.
 
+### 13.5a Fixes from the review of 2026-12-22 (Phase 4 and remote leads)
+
+1. **Git pace.** `bus daemon run` takes its loop times from the pathway (`daemon.PACE`): Git polls every 15 s and commits presence every 120 s. Before, it used the hub times (2 s and 30 s). The options `--interval` and `--presence-every` still win.
+2. **Git URL check.** `GitRelay` compares the configured `remote.<name>.url` and `pushurl`. `git remote get-url` applies the user's `url.<base>.insteadOf` rules, so each call after the first one failed when a rule matched.
+3. **Offline remote lead.** `bus doctor` calls a remote lead gone only when its device has fresh presence without that lead. A device with no fresh presence is unknown: its workers stay assigned, also with `--apply`.
+4. **Offline remote worker.** The sweep keeps an expired `remote_sessions` row for `keep_remote_sessions` (7 days). Rename, role change, remove and end of group also send the `lead_update` to these workers, and the envelope lives as long. All other readers still see only fresh rows. The local notice keeps `message_ttl`.
+5. **`bus daemon stop`.** When the service manager already ended the daemon (`schtasks /End` is a hard kill), stop releases its lock and reports success, so a restart does not wait for `lock_ttl`.
+
+Fault rows `rv *`.
+
 ### 13.6 agy zero-capture discovery (`daemon/cli_*.json`, 2026-12-22)
 
 Each `agy` CLI process writes `<agy-cli-dir>/daemon/cli_<httpPort>.json` with `pid`, `httpPort` and `csrfToken` (checked on agy 1.6.1, macOS). Its token differs from `ANTIGRAVITY_CSRF_TOKEN` of the shell tool, but the language server accepts both. So a resumed conversation needs no `bus agy-capture` (this ends the problem in 11.12, "agy token after a resume").

@@ -4,6 +4,8 @@ import signal
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
+
 from agent_bus import cli, daemon, doctor, oslayer, remote
 from agent_bus.store import Bus, Settings
 
@@ -220,3 +222,26 @@ def test_p4w_doctor_schtasks_status_and_public_network_profile(tmp_path):
 
     # Non-Windows hosts skip Windows network profile check.
     assert doctor.check_windows_network(root, lambda cmd: (0, "WILDCARD:0.0.0.0:Public\n"), platform="linux") == []
+
+
+@pytest.mark.parametrize("dies_at", ["schtasks", "taskkill"])
+def test_p4w_daemon_stop_when_the_daemon_ends_first(tmp_path, monkeypatch, dies_at):
+    """schtasks /End can kill the daemon, at once or just before taskkill (which then finds no process)."""
+    root = tmp_path / "bus"
+    b = Bus(root=root, settings=Settings(cross_device=True, device_id="winbox"))
+    try:
+        assert b.lock_acquire("daemon", "pid:98765:13350000000") is True
+        up = [True]
+        monkeypatch.setattr(oslayer, "pid_alive", lambda pid: up[0])
+        monkeypatch.setattr(oslayer, "proc_start", lambda pid: "13350000000")
+
+        def runner(cmd):
+            if cmd[0] == dies_at:
+                up[0] = False
+            return (128, "not found") if cmd[0] == "taskkill" else (0, "OK")
+
+        r = daemon.stop_daemon(root=root, platform="win32", apply_changes=True, runner=runner)
+        assert r["ok"] is True and r["stopped_pid"] == 98765
+        assert b.lock_acquire("daemon", "pid:5:2") is True  # a restart does not wait for lock_ttl
+    finally:
+        b.close()

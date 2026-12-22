@@ -280,3 +280,42 @@ def test_p4g_git_relay_offline_cli_and_doctor(tmp_path, capsys):
     remote.save_config(bus_root, cfg)
     checks_bad = {c["check"]: c for c in doctor.check_remote(bus_root, settings, doctor.run_cmd)}
     assert checks_bad["git remote"]["ok"] is False
+
+
+def test_p4g_url_rewrite_rule_does_not_break_the_worktree_check(tmp_path, monkeypatch):
+    bare = _init_bare(tmp_path / "outbox.git")
+    cfg = tmp_path / "gitconfig"
+    cfg.write_text(f'[url "{tmp_path.as_posix()}/"]\n\tinsteadOf = https://git.invalid/\n', encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    r = GitRelay("https://git.invalid/outbox.git", tmp_path / "work", "laptop")
+    r.publish_presence({"pub_id": "1", "sessions": []})  # the first call makes the worktree
+    r.publish_presence({"pub_id": "2", "sessions": []})  # later calls verify it
+    r.pull()
+    n = subprocess.run(oslayer.command("git", oslayer.which) + ["-C", str(bare), "rev-list", "--count", "main"],
+                       capture_output=True, text=True, check=True)
+    assert n.stdout.strip() == "2"
+    # A second fetch URL is still refused.
+    subprocess.run(oslayer.command("git", oslayer.which) + ["remote", "set-url", "--add", "origin", "https://other.invalid/x.git"],
+                   cwd=str(tmp_path / "work"), check=True)
+    with pytest.raises(BusError, match="points to"):
+        r.pull()
+
+
+@pytest.mark.parametrize("pathway,args,want", [
+    ("git", [], (15.0, 120.0)),
+    ("git", ["--interval", "5", "--presence-every", "60"], (5.0, 60.0)),
+    ("hub", [], (2.0, 30.0)),
+])
+def test_p4g_daemon_pace_follows_the_pathway(tmp_path, monkeypatch, capsys, pathway, args, want):
+    seen = []
+    monkeypatch.setattr(daemon, "relay_from_config", lambda root: (object(), {"pathway": pathway}))
+    monkeypatch.setattr(daemon, "run_loop", lambda b, r, **kw: seen.append((kw["interval"], kw["presence_every"])) or {})
+    b = _make_bus(tmp_path / "bus", "laptop", Clock())
+    try:
+        assert cli.run(["daemon", "run", *args], bus=b) == 0
+    finally:
+        b.close()
+    capsys.readouterr()
+    assert seen == [want]
+    assert all(p * 2 < Settings().presence_ttl for _, p in (daemon.DEFAULT_PACE, *daemon.PACE.values()))

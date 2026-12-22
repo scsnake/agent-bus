@@ -67,6 +67,8 @@ class Settings:
     cross_device: bool = False  # default off (DESIGN.md 9.6): single-device until enabled
     keep_seen_envelopes: float = 7 * 86400
     presence_ttl: float = 5 * 60
+    # Keep the last record of an offline device's sessions this long, and a lead change for its workers.
+    keep_remote_sessions: float = 7 * 86400
     outbox_retry_after: float = 120
 
     @classmethod
@@ -972,8 +974,9 @@ class Bus:
         ).fetchone()
         return dict(row) if row else None
 
-    def remote_workers_of(self, lead_addr: str) -> list[dict]:
-        now = self.now()
+    def remote_workers_of(self, lead_addr: str, offline: bool = False) -> list[dict]:
+        """Remote workers of a local lead with fresh presence; offline: also those last seen before that."""
+        now = float("-inf") if offline else self.now()
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM remote_sessions WHERE lead=? AND role='worker' AND expires_at >= ? ORDER BY device, address",
             (lead_addr, now),
