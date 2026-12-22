@@ -1617,17 +1617,21 @@ The hooks explain only a token whose device the bus knows, because `$build/out` 
 
 `agent_bus/files.py`. States: `ready` → `fetched` on one device; `sending` → `sent` → `fetched` or `refused` at the sender and `receiving` → `ready` → `fetched` at the receiver; `expired` after `keep_files`.
 
-1. `put` checks the source (`check_source`) and copies the file into `files/<id>/`. The message or task text gets one line per file: id, name, size, SHA-256. If the message is refused, the files are taken back.
-2. To another device, `put` queues a `file` envelope before the message. The daemon pushes the envelope first and then the 512 KB chunks as normal relay blobs.
+1. `staged` checks the source (`check_source`) and copies the file into `files/<id>/`. The message or task text gets one line per file: id, name, size, SHA-256.
+2. `Batch.commit` stores the file records and, for another device, the `file` envelopes, in the same transaction as the message or task. So the daemon never sends a file whose message was refused, and an error deletes the copies. The daemon pushes the envelope first and then the 512 KB chunks as normal relay blobs.
 3. The envelope has a plain-text `chunks` list. The payload can be encrypted, and without the list a relay would delete the chunks after its blob grace (1 h).
 4. The receiver does not ack the envelope until it has all chunks and the SHA-256 of the whole file is right. The relay keeps the chunks until this ack.
-5. A daemon cycle uses at most 5 s for uploads and 5 s for downloads, then goes on with messages. An interrupted transfer continues at the next chunk.
-6. The message does not wait for a large file. `file_get` then returns `receiving` and the percentage, and a message wakes the caller when the file is there.
+5. A daemon cycle uses about 5 s for uploads and 5 s for downloads, for all files together (`Budget`), then goes on with messages. An interrupted transfer continues at the next chunk.
+6. The message does not wait for a large file. `file_get` then returns `receiving` and the percentage, and a message wakes the caller when the file is there, when it is refused, or when its time ends. The check and the wait are one transaction, and so are the end of the file and the queued message.
 7. `fetched` and `refused` go back in an `ack` envelope, which older versions ignore.
 
 **Old versions.** They reject an unknown envelope kind and ack it, so a file would be lost with no error. So each device publishes `caps: ["files"]` in its presence, and the hub says `"files": true` in `/health`. The sender refuses when one is missing.
 
 **Safety.** The MCP server reads files outside the agent's permission rules. A prompt injection could ask it to send a key. `check_source` therefore works on the real path (after links) and allows only the project of the session or `send_dirs`; `never_send`, the bus folder and secret names always win. The home folder is never a project, also when it is a Git repo. The receiver makes the name safe again, checks the size, the total and the id, and binds the sender to its device. It cannot stop an agent that has a shell.
+
+**Whose project.** The `me` argument is written by a model and can name a session of another project, so it opens no folder. The MCP server uses the detected session (Claude, agy). For Codex it uses `_meta.threadId`, which Codex itself adds to each tool call (seen in 0.179.0), and the folder that this thread had at `bus join`. With no verified session, only `send_dirs` count.
+
+**Creator with no device.** A task from `user:cli` on another device has no address for files, so `task_update` with files is refused there.
 
 Not built: folders (send an archive), and encryption from device to device through the HTTPS hub.
 

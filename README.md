@@ -204,6 +204,7 @@ The bus copies the file at once, so a later change does not change what you sent
 Rules:
 
 - The file must be in the session's project (its Git repo or start folder), or in a folder of `send_dirs`.
+- In Codex, run `bus join` first: the bus must know the folder of the session.
 - The bus refuses folders, `.env` files, keys, and names with "secret", "password" or "credential". It also refuses links that lead out of the project.
 - Received files are in `~/.agent-bus/files/<id>/`. They have no run permission, and the bus never opens or unpacks them.
 - Limits: 100 MB for a file, 1 GB for all kept files, 20 files in a message, 7 days. The Git relay takes 5 MB.

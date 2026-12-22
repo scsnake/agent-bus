@@ -192,17 +192,16 @@ class HubStore:
         if actual != sha256:
             raise BusError("blob sha256 mismatch")
         dst = self.root / "blobs" / f"{sha256}.bin"
-        if not dst.exists():
-            with self._lock:
+        with self._lock:  # the room check, the file and its record are one step for the other request threads
+            if not dst.exists():
                 used = self.db.execute("SELECT COALESCE(SUM(bytes), 0) FROM hub_blobs").fetchone()[0]
-            if used + len(data) > self.max_blob_bytes:
-                raise HubFull(f"hub is full ({used} of {self.max_blob_bytes} bytes)")
-            tmp = dst.with_name(f".{sha256}.tmp.{uuid.uuid4().hex[:8]}")
-            tmp.write_bytes(data)
-            if not oslayer.IS_WINDOWS:
-                os.chmod(tmp, 0o600)
-            oslayer.replace(tmp, dst)
-        with self._lock:
+                if used + len(data) > self.max_blob_bytes:
+                    raise HubFull(f"hub is full ({used} of {self.max_blob_bytes} bytes)")
+                tmp = dst.with_name(f".{sha256}.tmp.{uuid.uuid4().hex[:8]}")
+                tmp.write_bytes(data)
+                if not oslayer.IS_WINDOWS:
+                    os.chmod(tmp, 0o600)
+                oslayer.replace(tmp, dst)
             self.db.execute(
                 "INSERT INTO hub_blobs (sha256, bytes, created_at) VALUES (?, ?, ?)"
                 " ON CONFLICT(sha256) DO UPDATE SET created_at=excluded.created_at",  # a new grace time
@@ -292,10 +291,14 @@ class HubStore:
                 age = (now - created) if created is not None else (time.time() - f.stat().st_mtime)
                 if age >= blob_grace:
                     try:
-                        f.unlink(missing_ok=True)
                         with self._lock:
-                            if not self._closed:
-                                self.db.execute("DELETE FROM hub_blobs WHERE sha256=?", (sha,))
+                            if self._closed:
+                                break
+                            r = self.db.execute("SELECT created_at FROM hub_blobs WHERE sha256=?", (sha,)).fetchone()
+                            if r is not None and r["created_at"] != created:
+                                continue  # sent again since the check above: its envelope is on the way
+                            f.unlink(missing_ok=True)
+                            self.db.execute("DELETE FROM hub_blobs WHERE sha256=?", (sha,))
                         deleted_blobs += 1
                     except OSError:
                         pass

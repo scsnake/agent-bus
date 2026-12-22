@@ -20,10 +20,12 @@ import time
 import unicodedata
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import oslayer
-from .address import format_address, is_node, parse_address
+from .address import format_address, is_node, parse_address, routable
+from .delivery import queue_message
 from .envelope import FILE_CHUNK, FILE_ID_RE, make_envelope, verify_blob
 from .relay.base import RelayOffline
 from .store import MAX_MESSAGE_CHARS, Bus, BusError
@@ -31,8 +33,9 @@ from .store import MAX_MESSAGE_CHARS, Bus, BusError
 CAP = "files"  # in a device's presence record: this device can receive files
 MAX_FILES = 20  # in one message or task
 MAX_NAME = 120
-BUDGET = 5.0  # seconds of chunk transfer in one step of a daemon cycle: messages must not wait for large files
+BUDGET = 5.0  # seconds of chunk transfer in one daemon cycle and direction: messages must not wait for large files
 PART = ".part"
+NO_PROJECT = "the folder of this session is not known: run `bus join` in its shell first"
 
 # Matched without case against each part of the path below the allowed folder, and against the name given.
 SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", "*.keystore", "*.jks", "id_rsa*",
@@ -114,11 +117,13 @@ def _secret(parts) -> str | None:
     return None
 
 
-def check_source(bus: Bus, path: str, cwd: str | os.PathLike) -> Path:
+def check_source(bus: Bus, path: str, cwd: str | os.PathLike | None) -> Path:
     """The real path of a file that this session may send, or BusError with the reason."""
     send_dirs, never = _config(bus)
     given = Path(os.path.expanduser(path))
-    given = Path(cwd) / given  # not the folder of this process: Codex shares one MCP server between sessions
+    if cwd is None and not given.is_absolute():
+        raise BusError(f"cannot send {path!r}: {NO_PROJECT}. Until then, use full paths in files.send_dirs")
+    given = Path(cwd or "/") / given  # not the folder of this process: Codex shares one MCP server between sessions
     real = Path(os.path.realpath(given))
     try:
         st = os.lstat(real)
@@ -131,10 +136,10 @@ def check_source(bus: Bus, path: str, cwd: str | os.PathLike) -> Path:
     for d in (*never, bus.root):
         if _below(real, d) is not None:
             raise BusError(f"cannot send {path!r}: files in {d} must never be sent")
-    root = project_root(cwd)
+    root = project_root(cwd) if cwd is not None else None
     below = [b for b in (_below(real, d) for d in (*([root] if root else []), *send_dirs)) if b is not None]
     if not below:
-        raise BusError(f"cannot send {path!r}: it is not in this session's project folder ({root or 'none: join with `bus join` first'}). "
+        raise BusError(f"cannot send {path!r}: it is not in this session's project folder ({root or NO_PROJECT}). "
                        f"The user can add its folder to files.send_dirs in {bus.root / 'config.json'}")
     bad = _secret((given.name, *min(below, key=lambda b: len(b.parts)).parts)) or \
         next((p for p in real.parts if p.casefold() in SECRET_DIRS), None)
@@ -248,67 +253,39 @@ def _check_peer(bus: Bus, device: str, size: int, name: str) -> None:
         raise BusError(f"{name!r} is too large for this relay ({size_text(size)}, limit {size_text(int(limit))})")
 
 
-def put(bus: Bus, who: str, to: str, paths, task: str | int | None = None) -> list[dict]:
-    """Copy the files and record them; for another device also queue their envelopes. Nothing is told to the
-    receiver here: the message or task that names the files does that (`lines`)."""
-    paths = [paths] if isinstance(paths, str) else list(paths or ())
-    if not paths:
-        return []
-    if len(paths) > MAX_FILES:
-        raise BusError(f"too many files ({len(paths)} > {MAX_FILES}): send an archive")
-    if not all(isinstance(p, str) and p for p in paths):
-        raise BusError("files must be a list of paths")
-    dev = None
-    if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
-        dev, _ = parse_address(to, allow_device=True)
-        dev = None if dev == bus.settings.device_id else dev
-    node = bus.node(who[1:]) if is_node(who) else None
-    cwd = (node or {}).get("cwd") or os.getcwd()
-    sources = [check_source(bus, p, cwd) for p in paths]  # all of them, before the first copy
-    out = []
-    try:
-        for src in sources:
-            name, size = safe_name(src.name), src.stat().st_size
-            _check_room(bus, size, repr(name))
-            if dev:
-                _check_peer(bus, dev, size, name)
-            fid = uuid.uuid4().hex[:12]
-            out.append({"id": fid, "name": name})
-            size, sha, chunks = _snapshot(bus, src, fid, name, bool(dev))
-            if dev:
-                _check_peer(bus, dev, size, name)
-            now = bus.now()
-            with bus.tx():
-                _check_room(bus, size, repr(name))  # again under the lock: two sends at the same time
-                _insert(bus, id=fid, direction="out" if dev else "local", sender=who, recipient=to, name=name,
-                        bytes=size, sha256=sha, chunks=json.dumps(chunks), task=None if task is None else str(task),
-                        state="sending" if dev else "ready", device=dev, created_at=now,
-                        expires_at=now + bus.settings.keep_files)
-                if dev:
-                    me = bus.settings.device_id
-                    bus.enqueue_outbox(make_envelope(
-                        kind="file", from_device=me, to_device=dev,
-                        sender=format_address(me, who) if not who.startswith("user:") else who, recipient=to,
-                        payload={"file": {"id": fid, "name": name, "bytes": size, "sha256": sha,
-                                          "task": None if task is None else str(task)}},
-                        chunks=chunks, ttl_sec=bus.settings.keep_files))
-            out[-1] = row(bus, fid)
-    except BaseException:
-        discard(bus, out)
-        raise
-    return out
+@dataclass
+class Outgoing:
+    """Paths from an MCP call, with the project folder of the session that the server itself verified. None: not
+    verified, so only send_dirs count. The `me` argument is not proof: a model writes it."""
+    paths: list
+    cwd: str | None
 
 
-def discard(bus: Bus, sent: list[dict]) -> None:
-    """Undo `put` when the message that names the files could not be made."""
-    for r in sent:
-        with bus.tx():
-            for o in bus.db.execute("SELECT id, envelope FROM outbox WHERE state='queued'").fetchall():
-                f = json.loads(o["envelope"])
-                if f.get("kind") == "file" and f["payload"]["file"]["id"] == r["id"]:
-                    bus.db.execute("DELETE FROM outbox WHERE id=? AND state='queued'", (o["id"],))
-            bus.db.execute("DELETE FROM files WHERE id=?", (r["id"],))
-        drop_content(bus, r["id"])
+class Batch:
+    """Copied files that are not recorded yet. `commit` runs inside the transaction that stores the message or
+    task naming them, so the daemon never sees one without the other."""
+
+    def __init__(self, bus: Bus, items: list[dict]):
+        self.bus, self.items = bus, items
+
+    def commit(self) -> None:
+        bus = self.bus
+        assert bus.db.in_transaction or not self.items
+        me = bus.settings.device_id
+        for r in self.items:
+            _check_room(bus, r["bytes"], repr(r["name"]))  # again under the lock: two sends at the same time
+            _insert(bus, **{**r, "chunks": json.dumps(r["chunks"])})
+            if r["direction"] == "out":
+                who = r["sender"]
+                bus.enqueue_outbox(make_envelope(
+                    kind="file", from_device=me, to_device=r["device"],
+                    sender=who if who.startswith("user:") else format_address(me, who), recipient=r["recipient"],
+                    payload={"file": {k: r[k] for k in ("id", "name", "bytes", "sha256", "task")}},
+                    chunks=r["chunks"], ttl_sec=bus.settings.keep_files))
+
+    def result(self) -> dict:
+        keys = ("id", "name", "bytes", "sha256", "state")
+        return {"files": [{k: r[k] for k in keys} for r in self.items]} if self.items else {}
 
 
 def lines(sent: list[dict]) -> str:
@@ -320,18 +297,53 @@ def lines(sent: list[dict]) -> str:
 
 
 @contextmanager
-def attached(bus: Bus, who: str, to: str, paths, text: str, limit: int, task=None):
-    """The text with its file lines, while the caller stores it. A refusal there takes the files back. Any other
-    error can come after the message was stored: then they stay until their end time."""
-    sent = put(bus, who, to, paths, task)
+def staged(bus: Bus, who: str, to: str, paths, text: str, limit: int, task: str | int | None = None):
+    """Copy the files, then give (the text with its file lines, the Batch to commit). After an error, the copies
+    that were not committed are deleted."""
+    if isinstance(paths, Outgoing):
+        paths, cwd = paths.paths, paths.cwd
+    else:
+        node = bus.node(who[1:]) if is_node(who) else None
+        cwd = (node or {}).get("cwd") or os.getcwd()
+    paths = [paths] if isinstance(paths, str) else list(paths or ())
+    items: list[dict] = []
     try:
-        full = (text or "") + lines(sent)
-        if sent and len(full) > limit:
-            raise BusError(f"text too long with its file list ({len(full)} > {limit} chars)")
-        yield full, [{k: r[k] for k in ("id", "name", "bytes", "sha256", "state")} for r in sent]
-    except BusError:
-        discard(bus, sent)
+        if paths:
+            _stage(bus, who, to, paths, cwd, None if task is None else str(task), items)
+            text = (text or "") + lines(items)
+            if len(text) > limit:
+                raise BusError(f"text too long with its file list ({len(text)} > {limit} chars)")
+        yield text, Batch(bus, items)
+    except BaseException:
+        for r in items:
+            if row(bus, r["id"]) is None:  # else the message was stored: only its delivery failed
+                drop_content(bus, r["id"])
         raise
+
+
+def _stage(bus: Bus, who: str, to: str, paths: list, cwd: str | None, task: str | None, items: list[dict]) -> None:
+    if len(paths) > MAX_FILES:
+        raise BusError(f"too many files ({len(paths)} > {MAX_FILES}): send an archive")
+    if not all(isinstance(p, str) and p for p in paths):
+        raise BusError("files must be a list of paths")
+    dev = None
+    if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
+        dev, _ = parse_address(to, allow_device=True)
+        dev = None if dev == bus.settings.device_id else dev
+    sources = [check_source(bus, p, cwd) for p in paths]  # all of them, before the first copy
+    for src in sources:
+        name, size = safe_name(src.name), src.stat().st_size
+        _check_room(bus, size, repr(name))
+        if dev:
+            _check_peer(bus, dev, size, name)
+        now = bus.now()
+        items.append({"id": uuid.uuid4().hex[:12], "direction": "out" if dev else "local", "sender": who,
+                      "recipient": to, "name": name, "task": task, "state": "sending" if dev else "ready",
+                      "device": dev, "created_at": now, "expires_at": now + bus.settings.keep_files})
+        size, sha, chunks = _snapshot(bus, src, items[-1]["id"], name, bool(dev))
+        if dev:
+            _check_peer(bus, dev, size, name)  # the file can have grown
+        items[-1].update(bytes=size, sha256=sha, chunks=chunks)
 
 
 # ---------- get ----------
@@ -344,16 +356,18 @@ def _hash(path: Path) -> str:
 def get(bus: Bus, who: str, file_id: str) -> dict:
     """The local path of a file, checked again. While it is on its way: its state, and a message later wakes `who`."""
     d = folder(bus, file_id)
-    r = row(bus, file_id)
-    if r is None and not bus.settings.cross_device:
-        raise BusError(f"no file {file_id}: see `bus file ls`")
-    if r is None or r["state"] == "receiving":
-        with bus.tx():
+    with bus.tx():  # the check and the wait are one step: the daemon cannot finish the file between them
+        r = row(bus, file_id)
+        wait = r["state"] == "receiving" if r else bus.settings.cross_device
+        if wait:
             bus.db.execute("INSERT OR IGNORE INTO file_wants (id, who, created_at) VALUES (?, ?, ?)",
                            (file_id, who, bus.now()))
-        pct = 0 if r is None else int(100 * r["done"] / max(1, len(r["chunks"])))
-        return {"id": file_id, "state": "waiting" if r is None else "receiving", "percent": pct,
-                "hint": "Not here yet. End your turn: a message wakes you when it is here."}
+    if wait:
+        pct = int(100 * r["done"] / max(1, len(r["chunks"]))) if r else 0
+        return {"id": file_id, "state": "receiving" if r else "waiting", "percent": pct,
+                "hint": "Not here yet. End your turn: a message wakes you when it is here or when it fails."}
+    if r is None:
+        raise BusError(f"no file {file_id}: see `bus file ls`")
     if r["direction"] == "out":
         return public(r)
     if r["state"] not in ("ready", "fetched"):
@@ -387,6 +401,14 @@ def copy_to(got: dict, dest: str | os.PathLike) -> Path:
 
 # ---------- the daemon's side (cross-device) ----------
 
+def _wake(bus: Bus, file_id: str, text: str) -> list[dict]:
+    """Queue `text` for every session that waits for the file. In the transaction that ends the wait."""
+    assert bus.db.in_transaction
+    who = [w["who"] for w in bus.db.execute("SELECT who FROM file_wants WHERE id=? ORDER BY who", (file_id,))]
+    bus.db.execute("DELETE FROM file_wants WHERE id=?", (file_id,))
+    return [queue_message(bus, "bus", w, text, cut=True) for w in who if routable(w)]
+
+
 def _receipt(bus: Bus, r: dict, state: str, error: str | None = None) -> None:
     """Tell the sending device what became of its file. In the caller's transaction."""
     me = bus.settings.device_id
@@ -412,13 +434,22 @@ def apply_receipt(bus: Bus, env: dict) -> dict | None:
     return {**r, "error": error} if state == "refused" else None
 
 
-def deadline() -> float:
-    """The end of this cycle's transfer time. Each call still moves one chunk, so every file goes on."""
-    return time.monotonic() + BUDGET
+class Budget:
+    """The transfer time of one daemon cycle, in one direction and for all files. The first chunk always goes, so
+    a slow relay still makes progress."""
+
+    def __init__(self):
+        self.end, self.used = time.monotonic() + BUDGET, False
+
+    def take(self) -> bool:
+        if self.used and time.monotonic() > self.end:
+            return False
+        self.used = True
+        return True
 
 
-def upload(bus: Bus, relay, end: float, renew=None, only: str | None = None) -> int:
-    """Send the chunks of files whose envelope is out, until `end`. The next cycle goes on."""
+def upload(bus: Bus, relay, budget: Budget, renew=None, only: str | None = None) -> int:
+    """Send the chunks of files whose envelope is out, within `budget`. The next cycle goes on."""
     n = 0
     todo = bus.db.execute("SELECT id FROM files WHERE direction='out' AND state='sending' AND (? IS NULL OR id=?)"
                           " AND (error IS NULL OR updated_at <= ?) ORDER BY created_at",
@@ -430,9 +461,7 @@ def upload(bus: Bus, relay, end: float, renew=None, only: str | None = None) -> 
         try:
             with open(folder(bus, r["id"]) / r["name"], "rb") as fh:
                 for i in range(r["done"], len(r["chunks"])):
-                    if n and time.monotonic() > end:
-                        return n
-                    if renew is not None and not renew():
+                    if (renew is not None and not renew()) or not budget.take():
                         return n
                     fh.seek(i * FILE_CHUNK)
                     relay.put_blob(r["chunks"][i], fh.read(FILE_CHUNK))
@@ -452,8 +481,8 @@ def _offer_waits(bus: Bus, file_id: str) -> bool:
         "SELECT envelope FROM outbox WHERE state='queued' AND json_extract(envelope, '$.kind')='file'").fetchall())
 
 
-def receive(bus: Bus, relay, env: dict, end: float, renew=None) -> tuple[bool, list[tuple[str, str]]]:
-    """Fetch the chunks of an offered file. Returns (complete, [(session, text) to wake]). RelayOffline: a chunk is
+def receive(bus: Bus, relay, env: dict, budget: Budget, renew=None) -> tuple[bool, list[dict]]:
+    """Fetch the chunks of an offered file. Returns (complete, queued messages for the sessions that wait). RelayOffline: a chunk is
     not there yet. BusError: refused for good."""
     f, chunks, dev = env["payload"]["file"], env["chunks"], env["from_device"]
     fid, name = f["id"], safe_name(f["name"])
@@ -483,9 +512,7 @@ def receive(bus: Bus, relay, env: dict, end: float, renew=None) -> tuple[bool, l
         r["done"] = 0
     with open(part, "r+b") as out:
         for i in range(r["done"], len(chunks)):
-            if i > r["done"] and time.monotonic() > end:
-                return False, []
-            if renew is not None and not renew():
+            if (renew is not None and not renew()) or not budget.take():
                 return False, []
             data = relay.get_blob(chunks[i])
             if data is None:
@@ -501,13 +528,12 @@ def receive(bus: Bus, relay, env: dict, end: float, renew=None) -> tuple[bool, l
     oslayer.replace(part, d / name)
     with bus.tx():
         _set(bus, fid, state="ready")
-        wake = [w["who"] for w in bus.db.execute("SELECT who FROM file_wants WHERE id=? ORDER BY who", (fid,))]
-        bus.db.execute("DELETE FROM file_wants WHERE id=?", (fid,))
-    return True, [(w, f"file {fid} {name} ({size_text(f['bytes'])}) is here: call file_get({fid!r}).") for w in wake]
+        return True, _wake(bus, fid, f"file {fid} {name} ({size_text(f['bytes'])}) is here: call file_get({fid!r}).")
 
 
-def refuse(bus: Bus, env: dict, why: str) -> None:
-    """Record a refused offer and tell the sender. In the caller's transaction."""
+def refuse(bus: Bus, env: dict, why: str) -> list[dict]:
+    """Record a refused offer, tell the sender, and return the queued messages for the sessions that wait here.
+    In the caller's transaction."""
     f, dev = env["payload"]["file"], env["from_device"]
     r = row(bus, f["id"])
     if r is None:
@@ -520,24 +546,35 @@ def refuse(bus: Bus, env: dict, why: str) -> None:
         _set(bus, f["id"], state="refused", error=why[:300])
         bus.after_tx(commit=lambda: drop_content(bus, f["id"]))
     _receipt(bus, {"id": f["id"], "device": dev}, "refused", why[:300])
+    r = row(bus, f["id"])
+    if r["state"] != "refused":  # the id belongs to another file: its waiters still wait
+        return []
+    return _wake(bus, f["id"], f"file {f['id']} {r['name']} was refused here: {why[:300]}")
 
 
-def sweep(bus: Bus, dry_run: bool = False) -> list[tuple[str, str]]:
-    """End the files past their time, and delete copies with no record."""
-    s, now, acts = bus.settings, bus.now(), []
+def sweep(bus: Bus, dry_run: bool = False) -> tuple[list[tuple[str, str]], list[dict]]:
+    """End the files past their time, and delete copies with no record. Returns (actions, queued messages)."""
+    s, now, acts, msgs = bus.settings, bus.now(), [], []
     for r in bus.db.execute("SELECT id FROM files WHERE expires_at < ? AND state NOT IN ('expired', 'refused')",
                             (now,)).fetchall():
         acts.append(("expire_file", r["id"]))
         if not dry_run:
-            _set(bus, r["id"], state="expired")
+            with bus.tx():
+                _set(bus, r["id"], state="expired")
+                msgs += _wake(bus, r["id"], f"file {r['id']} did not arrive before its end time. Ask for it again.")
             drop_content(bus, r["id"])
     for r in bus.db.execute("SELECT id FROM files WHERE expires_at < ? AND state IN ('expired', 'refused')",
                             (now - s.keep_expired,)).fetchall():
         acts.append(("delete_file", r["id"]))
         if not dry_run:
             bus.db.execute("DELETE FROM files WHERE id=?", (r["id"],))
-    if not dry_run:
-        bus.db.execute("DELETE FROM file_wants WHERE created_at < ?", (now - s.keep_files,))
+    # An offer goes before the message that names it. No offer after this time: a wrong id, or a lost offer.
+    for w in bus.db.execute("SELECT DISTINCT id FROM file_wants WHERE created_at < ? AND id NOT IN "
+                            "(SELECT id FROM files)", (now - s.message_ttl,)).fetchall():
+        acts.append(("end_file_wait", w["id"]))
+        if not dry_run:
+            with bus.tx():
+                msgs += _wake(bus, w["id"], f"file {w['id']} did not arrive. Check the id, or ask for it again.")
     base = bus.root / "files"
     known = {r["id"] for r in bus.db.execute("SELECT id FROM files").fetchall()}
     for d in sorted(base.iterdir()) if base.is_dir() else ():
@@ -549,4 +586,4 @@ def sweep(bus: Bus, dry_run: bool = False) -> list[tuple[str, str]]:
         acts.append(("delete_file_copy", d.name))
         if not dry_run:
             drop_content(bus, d.name)
-    return acts
+    return acts, msgs

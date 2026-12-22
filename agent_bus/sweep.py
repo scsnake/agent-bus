@@ -326,7 +326,9 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             if not dry_run:
                 _unlink(f)
 
-    actions += files.sweep(bus, dry_run)  # sent and received files (DESIGN.md 15.2)
+    acts, waits = files.sweep(bus, dry_run)
+    actions += acts
+    outbox += waits  # sent and received files (DESIGN.md 15.2)
 
     # Rule 6: tmp files older than keep_tmp, anywhere under the bus dir.
     for f in bus.root.rglob(f"*{TMP_MARK}*"):
