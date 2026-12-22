@@ -13,7 +13,7 @@ import sqlite3
 import sys
 import threading
 
-from . import ops
+from . import files, ops
 from .address import NODE_PREFIX, is_node, split_address
 from .adapters import claude
 from .delivery import detect_identity
@@ -114,6 +114,7 @@ class Server:
         # server started must not leave the session on its old address (live test on Windows, DESIGN.md 10).
         self.claude_pid = claude.claude_session_pid() if agent == "claude" else None
         self.detected = detect_identity(agent, self.bus)
+        self.codex_thread: str | None = None  # of the current call
 
     def start_timer(self) -> threading.Thread:
         """Option A (DESIGN.md 7.5): sweep at start, then every sweep_every while this session is open.
@@ -184,6 +185,19 @@ class Server:
             node = None
         return NODE_PREFIX + node["name"] if node else None
 
+    def outgoing(self, paths) -> files.Outgoing | None:
+        """The files of a call with the project of the session that makes it. `me` does not count here: a model
+        writes it, and it could name a session of another project. Codex itself puts the thread id in `_meta`."""
+        if not paths:
+            return None
+        if self.agent == "codex":
+            node = self.bus.node_by_native("codex", self.codex_thread) if self.codex_thread else None
+            return files.Outgoing(paths, node["cwd"] if node else None)
+        address = self.node_address()
+        node = self.bus.node(address[1:]) if address else None
+        own = self.agent == "claude" or bool(self.detected)  # Claude: one server for each session, in its folder
+        return files.Outgoing(paths, (node or {}).get("cwd") or (os.getcwd() if own else None))
+
     def ident(self, me: str) -> dict:
         """The calling session as `bus join` sees it: kind, native id, cwd, native addresses."""
         if self.claude_pid:
@@ -212,7 +226,7 @@ class Server:
         if name == "bus_send":
             wake = True if args.get("wake") is None else bool(args["wake"])
             return ops.send_message(b, me, args["to"], args["text"], task_id=args.get("task_id"), deliver=d, wake=wake,
-                                    paths=args.get("files"))
+                                    paths=self.outgoing(args.get("files")))
         if name == "file_get":
             return ops.get_file(b, me, args["id"])
         if name == "bus_inbox":
@@ -221,7 +235,7 @@ class Server:
             return ops.ack(b, me, args["message_id"])
         if name == "task_create":
             return ops.create_task(b, me, args["to"], args["title"], args.get("body", ""), args.get("after") or (),
-                                   deliver=d, paths=args.get("files"))
+                                   deliver=d, paths=self.outgoing(args.get("files")))
         if name == "task_get":
             return ops.read_task(b, me, args["task_id"], include_body=args.get("include_body"))
         if name == "task_list":
@@ -231,7 +245,7 @@ class Server:
             return ops.claim_task(b, me, args["task_id"])
         if name == "task_update":
             return ops.update_task(b, me, args["task_id"], args["state"], args.get("note", ""), args.get("report"), deliver=d,
-                                   paths=args.get("files"))
+                                   paths=self.outgoing(args.get("files")))
         if name == "task_cancel":
             return ops.cancel_task(b, me, args["task_id"], args.get("note", ""), deliver=d)
         if name == "bus_list":
@@ -286,6 +300,9 @@ class Server:
             return {"tools": tools_for(self.agent)}
         if method == "tools/call":
             name, args = params.get("name"), Args(params.get("arguments") or {})
+            meta = params.get("_meta")
+            thread = meta.get("threadId") if isinstance(meta, dict) else None
+            self.codex_thread = thread if isinstance(thread, str) and thread else None
             try:
                 result = self.call(name, args)
                 return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, default=str)}],

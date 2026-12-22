@@ -135,8 +135,9 @@ def run_once(bus: Bus, relay: Relay, deliver=None, relay_name: str = "hub",
              allow_devices: list[str] | set[str] | None = None,
              publish_presence: bool = True, run_sweep: bool = True, state_fn=None, renew=None) -> dict:
     """Run one sync cycle: flush outbox, pull & deliver inbound envelopes, sync presence, and sweep."""
-    flushed = sync.flush_outbox(bus, relay, renew=renew)
-    files.upload(bus, relay, files.deadline(), renew=renew)  # the rest of a large file
+    budget = files.Budget()
+    flushed = sync.flush_outbox(bus, relay, renew=renew, budget=budget)
+    files.upload(bus, relay, budget, renew=renew)  # the rest of a large file
     pulled = sync.pull_and_apply(bus, relay, deliver=deliver, relay_name=relay_name,
                                  allow_devices=allow_devices, renew=renew)
     offline = bool(pulled.get("offline"))

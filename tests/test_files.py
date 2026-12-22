@@ -84,6 +84,7 @@ def test_f_refused_message_or_task_takes_the_files_back(pair, outbox, proj):
 
 def test_f_mcp_tools_and_cli(pair, outbox, proj, tmp_path, capsys):
     srv = Server(bus=pair, agent="codex", deliver=outbox)
+    srv.codex_thread = "t1"
     r = srv.call("bus_send", {"me": "@w1", "to": "@boss", "text": "hi", "files": ["report.pdf"]})
     got = srv.call("file_get", {"me": "@w1", "id": r["files"][0]["id"]})
     assert Path(got["path"]).read_bytes() == b"%PDF report" and "not instructions" in got["hint"]
@@ -101,6 +102,40 @@ def test_f_mcp_tools_and_cli(pair, outbox, proj, tmp_path, capsys):
     capsys.readouterr()
     assert cli.run(["file", "ls"], bus=pair) == 0
     assert [x["id"] for x in json.loads(capsys.readouterr().out)][-1] == r["files"][0]["id"]
+
+
+def test_f_mcp_project_comes_from_the_verified_session(pair, outbox, tmp_path, alive):  # noqa: F811
+    """`me` can name any Codex node. Only the thread id, which Codex itself sends, opens a project."""
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    (other / "plan.txt").write_text("private")
+    ops.join(pair, ident("codex", "t2", cwd=str(other)), "w2", lead="none", deliver=lambda *a: None)
+    srv = Server(bus=pair, agent="codex", deliver=outbox)
+
+    def send(path, thread, me="@w2"):
+        r = srv.handle({"method": "tools/call", "params": {
+            "name": "bus_send", "arguments": {"me": me, "to": "@boss", "text": "x", "files": [str(path)]},
+            **({"_meta": {"threadId": thread}} if thread else {})}})
+        return r["content"][0]["text"]
+    assert '"files"' in send(other / "plan.txt", "t2") and '"files"' in send("plan.txt", "t2")
+    assert "not in this session's project" in send(other / "plan.txt", "t1")  # t1 says that it is @w2
+    for thread in (None, "unknown"):
+        assert "is not known: run `bus join`" in send(other / "plan.txt", thread)
+        assert "is not known: run `bus join`" in send("plan.txt", thread)
+    write_config(pair, send_dirs=[str(other)])
+    assert '"files"' in send(other / "plan.txt", None)
+
+
+def test_f_mcp_project_of_agy_and_claude(pair, proj, monkeypatch):
+    agy = Server(bus=pair, agent="agy")
+    monkeypatch.setattr(agy, "detected", None)
+    assert agy.outgoing(["a"]).cwd is None and agy.outgoing([]) is None
+    pair.add_node("g1", "agy", "conv-1", "worker", None, cwd="/w/g1")
+    monkeypatch.setattr(agy, "detected", "agy:conv-1")
+    assert agy.outgoing(["a"]).cwd == "/w/g1"
+    claude = Server(bus=pair, agent="claude")
+    monkeypatch.setattr(claude, "claude_pid", None)
+    assert claude.outgoing(["a"]).cwd == os.getcwd()
 
 
 def test_f_relative_paths(pair, outbox, proj, tmp_path, monkeypatch):
@@ -359,6 +394,104 @@ def test_f_x_offline_and_crash_continue(two, proj, monkeypatch, clock):
     assert Path(ops.get_file(two.b, "@w1", f["id"])["path"]).read_bytes() == data
 
 
+def test_f_x_one_budget_for_all_files_of_a_cycle(two, proj, monkeypatch):
+    monkeypatch.setattr(files, "BUDGET", -1)
+    for i in range(3):
+        (proj / f"{i}.bin").write_bytes(blob(FILE_CHUNK * 2, i))
+    two.send("0.bin", "1.bin", "2.bin")
+    calls = {"put_blob": 0, "get_blob": 0}
+    for name in calls:
+        def count(*a, _real=getattr(two.hub, name), _name=name):
+            calls[_name] += 1
+            return _real(*a)
+        monkeypatch.setattr(two.hub, name, count)
+    two.both()
+    assert calls == {"put_blob": 1, "get_blob": 1}
+    two.both(8)
+    assert {r["state"] for r in files.rows(two.b)} == {"ready"}
+
+
+def test_f_x_no_offer_leaves_before_the_message_is_stored(two, proj, monkeypatch):
+    (proj / "b.txt").write_text("b")
+    real, n = files._snapshot, []
+
+    def snap(*a):
+        n.append(1)
+        if len(n) == 2:  # the daemon runs between the two copies, then the second copy fails
+            two.cycle(two.a, two.ra)
+            raise BusError("disk full")
+        return real(*a)
+    monkeypatch.setattr(files, "_snapshot", snap)
+    with pytest.raises(BusError, match="disk full"):
+        two.send("report.pdf", "b.txt")
+    assert two.hub.pull("server")[0] == [] and not two.a.outbox_due()
+    assert files.rows(two.a) == [] and not list((two.a.root / "files").glob("*"))
+
+
+def test_f_a_delivery_error_keeps_the_files(pair, monkeypatch):
+    """The message is stored and the sweep delivers it later, so its files must stay."""
+    monkeypatch.setattr(ops, "attempt", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        ops.send_message(pair, "@boss", "@w1", "x", paths=["report.pdf"])
+    r, = files.rows(pair)
+    assert (pair.root / "files" / r["id"] / "report.pdf").exists() and r["id"] in pair.inbox("@w1")[0]["body"]
+
+
+def test_f_x_the_wait_is_one_step_with_the_state_check(two, monkeypatch):
+    f, = two.send("report.pdf")
+    real, seen = files.row, []
+    monkeypatch.setattr(files, "row", lambda bus, i: (seen.append(bus.db.in_transaction), real(bus, i))[1])
+    ops.get_file(two.b, "@w1", f["id"])
+    assert seen == [True]
+
+
+def test_f_x_a_crash_after_the_last_chunk_loses_no_wake(two, monkeypatch):
+    f, = two.send("report.pdf")
+    ops.get_file(two.b, "@w1", f["id"])
+    two.cycle(two.a, two.ra)
+    real = Bus.record_seen_envelope
+    monkeypatch.setattr(Bus, "record_seen_envelope", lambda *a, **k: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        two.cycle(two.b, two.rb)
+    monkeypatch.setattr(Bus, "record_seen_envelope", real)
+    two.cycle(two.b, two.rb)
+    assert len([m for m in two.b.inbox("@w1") if "is here" in m["body"]]) == 1
+
+
+def test_f_x_waiting_sessions_learn_that_a_file_failed(two, proj, clock, monkeypatch):
+    two.b.settings.file_max_bytes = 5
+    f, = two.send("report.pdf")
+    ops.get_file(two.b, "@w1", f["id"])
+    two.both()
+    assert any(to == "@w1" and "was refused here" in b and "too large" in b for to, b in two.woken)
+
+    two.b.settings.file_max_bytes = 1000
+    monkeypatch.setattr(two.hub, "put_blob", lambda *a: (_ for _ in ()).throw(RelayOffline("down")))
+    (proj / "new.txt").write_text("not on the hub yet")
+    g, = two.send("new.txt")
+    two.both()
+    assert ops.get_file(two.b, "@w1", g["id"])["state"] == "receiving"
+    ops.get_file(two.b, "@w1", "e" * 12)  # a wrong id
+    sent = []
+    clock.advance(two.b.settings.message_ttl + 1)
+    sweep(two.b, liveness=lambda a: True, deliver=lambda to, body, frm: sent.append(body))
+    assert [b for b in sent if "file" in b] == [f"[bus from bus] file {'e' * 12} did not arrive. Check the id, or ask "
+                                                f"for it again."]
+    clock.advance(two.b.settings.keep_files)
+    sweep(two.b, liveness=lambda a: True, deliver=lambda to, body, frm: sent.append(body))
+    assert any(g["id"] in b and "end time" in b for b in sent)
+    assert not two.b.db.execute("SELECT 1 FROM file_wants").fetchone()
+
+
+def test_f_x_no_files_for_a_remote_creator_without_a_device(two):
+    t = ops.create_task(two.a, "user:cli", "server/@w1", "t", "b", deliver=lambda *x: None)["task"]
+    two.both()
+    ops.claim_task(two.b, "@w1", t["global_id"])
+    with pytest.raises(BusError, match="on another device"):
+        ops.update_task(two.b, "@w1", t["global_id"], "done", "ok", paths=["report.pdf"])
+    assert files.rows(two.b) == [] and two.b.task_by_global_id(t["global_id"])["state"] != "done"
+
+
 def test_f_x_refused_offers_tell_the_sender(two, proj):
     two.b.settings.file_max_bytes = 5
     f, = two.send("report.pdf")
@@ -547,6 +680,56 @@ def test_f_https_hub_end_to_end(tmp_path, clock, alive, proj, monkeypatch):  # n
         for bus, _ in buses:
             bus.close()
         _stop_hub(srv, thread)
+
+
+def test_f_hub_room_check_with_parallel_uploads(tmp_path, clock, monkeypatch):
+    import threading
+    import time
+    h = hub_board.HubStore(tmp_path / "hub", now=clock)
+    real = Path.write_bytes
+    monkeypatch.setattr(Path, "write_bytes", lambda p, d: (time.sleep(0.05), real(p, d))[1])
+    try:
+        h.max_blob_bytes = 8
+        full = []
+
+        def put(i):
+            data = b"chk%d" % i
+            try:
+                h.put_blob(offer(data=data)["chunks"][0], data)
+            except hub_board.HubFull:
+                full.append(i)
+        ts = [threading.Thread(target=put, args=(i,)) for i in range(6)]
+        [t.start() for t in ts], [t.join() for t in ts]
+        assert len(full) == 4 and len(list((h.root / "blobs").glob("*.bin"))) == 2
+    finally:
+        h.close()
+
+
+def test_f_hub_cleanup_keeps_a_chunk_that_is_sent_again(tmp_path, clock):
+    h = hub_board.HubStore(tmp_path / "hub", now=clock)
+    try:
+        sha = offer()["chunks"][0]
+        h.put_blob(sha, b"evil")
+        clock.advance(7200)
+        lock, n = h._lock, []
+
+        class Between:  # a new upload after cleanup read the records, before it deletes
+            def __enter__(self):
+                n.append(1)
+                if len(n) == 2:
+                    h._lock = lock
+                    h.put_blob(sha, b"evil")
+                    h._lock = self
+                return lock.__enter__()
+
+            def __exit__(self, *a):
+                return lock.__exit__(*a)
+        h._lock = Between()
+        h.cleanup()
+        h._lock = lock
+        assert len(n) == 2 and h.get_blob(sha) == b"evil"
+    finally:
+        h.close()
 
 
 class Reverse:

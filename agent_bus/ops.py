@@ -78,12 +78,13 @@ def _hub_authority(bus: Bus) -> str | None:
 def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=None, wake: bool = True,
                  paths=None) -> dict:
     """paths: files to send with the message (DESIGN.md 15.2)."""
-    if paths:
-        who = caller(bus, who)
-        with files.attached(bus, who, _file_target(bus, to), paths, text, MAX_MESSAGE_CHARS,
-                            task=task_id) as (full, sent):
-            return {**send_message(bus, who, to, full, task_id=task_id, deliver=deliver, wake=wake), "files": sent}
     who = caller(bus, who)
+    with files.staged(bus, who, _file_target(bus, to) if paths else to, paths, text, MAX_MESSAGE_CHARS,
+                      task=task_id) as (text, batch):
+        return {**_send_message(bus, who, to, text, task_id, deliver, wake, batch), **batch.result()}
+
+
+def _send_message(bus: Bus, who: str, to: str, text: str, task_id, deliver, wake: bool, batch) -> dict:
     if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
         dev, local = parse_address(to, allow_device=True)
         if dev is not None and dev != bus.settings.device_id:
@@ -92,10 +93,17 @@ def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=N
             if task_id is not None:
                 t_dev, t_num = parse_task_ref(task_id)
                 gtask = f"{t_dev}/{t_num}" if t_dev is not None else bus.task_global_id(bus.task(t_num))
-            row = sync.send_remote_message(bus, who, to, text, task=gtask, wake=wake)
+            with bus.tx():  # the file offers go before the message (outbox_due order)
+                batch.commit()
+                row = sync.send_remote_message(bus, who, to, text, task=gtask, wake=wake)
             return {"id": row["id"], "state": row["state"], "error": row["error"]}
         to = local
-    m = send(bus, who, canonical(bus, check_address(to)), text, task_id=task_id, deliver=deliver, wake=wake)
+    to = canonical(bus, check_address(to))
+    with bus.tx():
+        batch.commit()
+        m = queue_message(bus, who, to, text, task_id=task_id, state="queued" if wake else "passive")
+    if wake:
+        m = attempt(bus, m, deliver)
     return {"id": m["id"], "state": m["state"], "error": m["error"]}
 
 
@@ -225,18 +233,25 @@ def create_task(bus: Bus, creator: str, to: str, title: str, body: str = "", aft
     transaction: a crash or an error between them leaves no task that waits for the sweep to wake it.
     The delivery attempt comes after the commit, as for every change (DESIGN.md 7.6)."""
     creator = caller(bus, creator)
-    if paths:
-        with files.attached(bus, creator, _file_target(bus, to), paths, body, MAX_TASK_BODY_CHARS) as (full, sent):
-            return {**create_task(bus, creator, to, title, full, after, deliver=deliver), "files": sent}
+    with files.staged(bus, creator, _file_target(bus, to) if paths else to, paths, body,
+                      MAX_TASK_BODY_CHARS) as (body, batch):
+        return {**_create_task(bus, creator, to, title, body, after, deliver, batch), **batch.result()}
+
+
+def _create_task(bus: Bus, creator: str, to: str, title: str, body: str, after, deliver, batch) -> dict:
     if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
         dev, local = parse_address(to, allow_device=True)
         if dev is not None and dev != bus.settings.device_id:
             from . import sync
             hub_auth = _hub_authority(bus)
             if hub_auth and hub_auth != bus.settings.device_id:
-                row = sync.create_remote_task(bus, creator, to, title, body, after, authority=hub_auth)
+                with bus.tx():
+                    batch.commit()
+                    row = sync.create_remote_task(bus, creator, to, title, body, after, authority=hub_auth)
                 return {"task": None, "queued": row, "authority": hub_auth, "message": None}
-            t = sync.create_remote_task(bus, creator, to, title, body, after)
+            with bus.tx():
+                batch.commit()
+                t = sync.create_remote_task(bus, creator, to, title, body, after)
             state, ids = bus.deps_state(t)
             if state == "broken":
                 return {"task": t, "message": None, "waiting_for": ids,
@@ -249,6 +264,7 @@ def create_task(bus: Bus, creator: str, to: str, title: str, body: str = "", aft
     ev = None
     with bus.tx():  # the insert and the start commit together
         t = bus.create_task(creator, to, title, body, after)
+        batch.commit()
         state, ids = bus.deps_state(t)
         if state == "ready":
             ev = _start(bus, t)
@@ -306,20 +322,32 @@ def claim_task(bus: Bus, who: str, task_id) -> dict:
 def update_task(bus: Bus, who: str, task_id, state: str, note: str = "", report: str | None = None,
                 deliver=None, if_updated_at: float | None = None, paths=None) -> dict:
     who = caller(bus, who)
+    to = task = None
     if paths:
-        t, _ = _resolve_task_ref(bus, task_id)
-        with files.attached(bus, who, t["creator"], paths, note, MAX_FILE_NOTE,
-                            task=t.get("global_id") or t["id"]) as (full, sent):
-            return {**update_task(bus, who, task_id, state, full, report, deliver, if_updated_at), "files": sent}
+        t, remote = _resolve_task_ref(bus, task_id)
+        to, task = t["creator"], t.get("global_id") or t["id"]
+        if remote and "/" not in to:  # user:cli of another device: its address does not say which device
+            raise BusError(f"the creator of task {task}, {to}, is on another device and cannot get files there: "
+                           f"send them to a session with bus_send, and name it in the note")
+    with files.staged(bus, who, to, paths, note, MAX_FILE_NOTE, task=task) as (note, batch):
+        return {**_update_task(bus, who, task_id, state, note, report, deliver, if_updated_at, batch),
+                **batch.result()}
+
+
+def _update_task(bus: Bus, who: str, task_id, state: str, note: str, report: str | None, deliver,
+                 if_updated_at: float | None, batch) -> dict:
     if isinstance(task_id, str) and "/" in task_id:
         t, remote = _resolve_task_ref(bus, task_id)
         if remote:
             from . import sync
-            return sync.update_remote_task(bus, who, t["global_id"], state, note, report)
+            with bus.tx():
+                batch.commit()
+                return sync.update_remote_task(bus, who, t["global_id"], state, note, report)
         task_id = t["id"]
     notice = None
     with bus.tx():  # the state change and the notice row commit together
         t = bus.update_task(task_id, who, state, note, report, if_updated_at)
+        batch.commit()
         if state in NOTIFY_STATES:
             if routable(t["creator"]):
                 tail = f" Report: {t['report_path']}" if t["report_path"] else ""

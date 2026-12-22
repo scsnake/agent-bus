@@ -252,11 +252,8 @@ def attempt(bus: Bus, m: dict, deliver=None) -> dict:
     return bus.message(m["id"])
 
 
-def send(bus: Bus, sender: str, recipient: str, text: str, task_id=None, deliver=None, cut: bool = False,
-         wake: bool = True) -> dict:
-    """Record a message, try to deliver it once (unless wake=False passive FYI), and return the message row."""
-    if not wake:
-        return queue_message(bus, sender, recipient, text, task_id, cut, state="passive")
+def send(bus: Bus, sender: str, recipient: str, text: str, task_id=None, deliver=None, cut: bool = False) -> dict:
+    """Record a message, try to deliver it once, and return the message row."""
     return attempt(bus, queue_message(bus, sender, recipient, text, task_id, cut), deliver)
 
 
