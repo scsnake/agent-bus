@@ -480,8 +480,10 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                         if lead_update is not None:
                             deliver_msg = _apply_lead_update(bus, env["from_device"], local_to, lead_update)
                         if deliver_msg:
+                            # A lead change travels for days (an offline device); its local notice does not.
+                            ttl = env["ttl_sec"] if lead_update is None else min(env["ttl_sec"], bus.settings.message_ttl)
                             m = bus.add_message(env["from"], local_to, body, task_id=None,
-                                                limit=MAX_MESSAGE_CHARS + len(head), ttl_sec=env["ttl_sec"],
+                                                limit=MAX_MESSAGE_CHARS + len(head), ttl_sec=ttl,
                                                 state="queued" if want_wake else "passive")
                         bus.record_seen_envelope(env["id"], None, None, ttl_sec=env["ttl_sec"])
                         status = "applied"

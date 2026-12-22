@@ -301,7 +301,9 @@ def test_xd7_remote_presence_liveness_and_sweep_cleanup(tmp_path):
         clk.advance(350)
         acts2 = sweep(laptop, deliver=lap_box, boot_id="b1")
         assert ("orphan", t["id"]) in acts2
-        assert ("delete_presence", "server/@w1") in acts2
+        # The expired record is not live, but stays for keep_remote_sessions (test_xd9_offline_worker_*).
+        assert laptop.remote_session_alive("server", "@w1") is False
+        assert ("delete_presence", "server/@w1") not in acts2
         assert laptop.task(t["id"])["state"] == "orphaned"
 
         # After message_ttl (3600 s), queued outbox rows expire too.
@@ -599,14 +601,21 @@ def test_xd9_remote_lead_join_notices_presence_and_ls_grouping(tmp_path):
         assert "   cthgpu/@hibike-lead" not in mac_tail  # grouped header, not repeated as a flat session row
         assert "[lead: cthgpu/@hibike-lead]" in mac_tail  # remote sibling worker still shows its lead
 
-        # Doctor: live remote lead is NOT headless; expired remote lead IS headless and ls marks offline.
+        # Doctor: a live remote lead is not headless. A lead whose whole device is offline is unknown: the worker
+        # stays assigned, also with apply. A lead missing from the fresh presence of its device is gone.
         checks_live = {c["check"]: c for c in doctor.check_nodes(mac)}
         assert "headless workers" not in checks_live
         clk.advance(mac.settings.presence_ttl + 10)
-        checks_exp = {c["check"]: c for c in doctor.check_nodes(mac)}
-        assert "headless workers" in checks_exp and "@hibike-mac" in checks_exp["headless workers"]["detail"]
+        checks_exp = {c["check"]: c for c in doctor.check_nodes(mac, apply=True)}
+        assert "headless workers" not in checks_exp
+        assert "cthgpu/@hibike-lead" in checks_exp["remote leads"]["detail"]
+        assert mac.node("hibike-mac")["lead"] == "cthgpu/@hibike-lead"
         mac_ls_off = cli.tree_text(mac, ops.list_nodes(mac), remote_sessions=ops.list_remote_sessions(mac))
         assert "cthgpu/@hibike-lead" in mac_ls_off and "(remote lead offline)" in mac_ls_off
+        mac.upsert_remote_presence("cthgpu", [{"address": "@local-w", "kind": "claude", "role": "worker"}])
+        checks_gone = {c["check"]: c for c in doctor.check_nodes(mac, apply=True)}
+        assert "@hibike-mac" in checks_gone["headless workers"]["detail"] and "remote leads" not in checks_gone
+        assert mac.node("hibike-mac")["lead"] is None
     finally:
         mac.close()
         gpu.close()
@@ -747,3 +756,66 @@ def test_xd9_remote_lead_move_rename_leave_end_group_and_migration(tmp_path):
         gpu.close()
 
 
+def test_xd9_offline_worker_learns_lead_changes_when_it_returns(tmp_path):
+    from agent_bus import ops, sweep
+    from agent_bus.hub import HubStore
+
+    class StoreRelay:
+        def __init__(self, store, device):
+            self.store, self.device = store, device
+
+        def push(self, env):
+            self.store.push(self.device, env)
+
+        def pull(self, cursor=None):
+            return self.store.pull(self.device, cursor)
+
+        def ack(self, ids):
+            self.store.ack(self.device, ids)
+
+        def publish_presence(self, rec):
+            self.store.publish_presence(self.device, rec)
+
+        def list_presence(self):
+            return self.store.list_presence()
+
+    clk = Clock()
+    mac, gpu = make_device(tmp_path, "macbook", clk), make_device(tmp_path, "cthgpu", clk)
+    store = HubStore(tmp_path / "hub", now=clk)  # the real hub: FakeHub does not end envelopes at ttl_sec
+    for dev in ("macbook", "cthgpu"):
+        store.auth.add_device(dev)
+    r_mac, r_gpu = StoreRelay(store, "macbook"), StoreRelay(store, "cthgpu")
+    rec = Recorder()
+    try:
+        gpu.add_node("boss", "agy", "11111111-1111-4111-8111-111111111111", "orchestrator", None, cwd="/data")
+        mac.add_node("w1", "agy", "22222222-2222-4222-8222-222222222222", "worker", "cthgpu/@boss", cwd="/work")
+        sync.publish_local_presence(mac, r_mac, state_fn=lambda _: "idle")
+        sync.sync_remote_presence(gpu, r_gpu)
+
+        # The MacBook sleeps: its presence ends, and the sweep of the lead's device runs in between.
+        clk.advance(gpu.settings.presence_ttl + 60)
+        sweep.sweep(gpu, liveness=lambda a: True, deliver=rec)
+        assert ops.show_node(gpu, "boss")["workers"] == []  # offline workers are not shown as live
+        ops.rename(gpu, "@boss", None, "chief", deliver=rec)
+        sync.flush_outbox(gpu, r_gpu)
+
+        # It returns after longer than message_ttl.
+        clk.advance(mac.settings.message_ttl * 10)
+        assert sync.pull_and_apply(mac, r_mac, deliver=rec)["applied"] == 1
+        assert mac.node("w1")["lead"] == "cthgpu/@chief"
+        m = mac.db.execute("SELECT expires_at FROM messages WHERE recipient='@w1'").fetchone()
+        assert m["expires_at"] <= clk() + mac.settings.message_ttl  # only the lead change lives for days
+
+        # Asleep again: the end of the group reaches it too, and the record is deleted after its keep time.
+        ops.end_group(gpu, "@chief", deliver=rec)
+        sync.flush_outbox(gpu, r_gpu)
+        clk.advance(mac.settings.message_ttl * 10)
+        sync.pull_and_apply(mac, r_mac, deliver=rec)
+        assert mac.node("w1")["lead"] is None
+        clk.advance(gpu.settings.keep_remote_sessions + 1)
+        sweep.sweep(gpu, liveness=lambda a: True, deliver=rec)
+        assert gpu.db.execute("SELECT COUNT(*) FROM remote_sessions").fetchone()[0] == 0
+    finally:
+        store.close()
+        mac.close()
+        gpu.close()

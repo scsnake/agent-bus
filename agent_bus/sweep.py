@@ -275,7 +275,8 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             bus.delete_node(n["name"], why="gone")
 
     # Rule 2, cross-device Phase 1 (DESIGN.md 9.8): expire old outbox rows and delete expired outbox,
-    # seen_envelopes and remote_sessions records.
+    # seen_envelopes and remote_sessions records. An expired remote session stays for keep_remote_sessions
+    # (every reader but remote_workers_of(offline=True) skips it): its lead can change while it is offline.
     for row in db.execute("SELECT id FROM outbox WHERE state='queued' AND expires_at < ?", (now,)).fetchall():
         actions.append(("expire_outbox", row["id"]))
         if not dry_run:
@@ -289,7 +290,8 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
         actions.append(("delete_seen", row["id"]))
         if not dry_run:
             db.execute("DELETE FROM seen_envelopes WHERE id=?", (row["id"],))
-    for row in db.execute("SELECT device, address FROM remote_sessions WHERE expires_at < ?", (now,)).fetchall():
+    for row in db.execute("SELECT device, address FROM remote_sessions WHERE expires_at < ?",
+                          (now - s.keep_remote_sessions,)).fetchall():
         actions.append(("delete_presence", f"{row['device']}/{row['address']}"))
         if not dry_run:
             db.execute("DELETE FROM remote_sessions WHERE device=? AND address=?", (row["device"], row["address"]))
