@@ -108,7 +108,9 @@ The package has no runtime dependencies. It uses only the Python standard librar
 
 3. Start new sessions. Sessions that were open before step 2 do not have the tools.
 
-4. In each agy conversation that will receive tasks, ask the agent to run this once in its shell tool (not with `! bus agy-capture`, which runs in your shell without the token):
+4. agy on macOS and Linux: no step is necessary. The bus finds the connection of a live agy conversation in agy's own `daemon/cli_*.json` file, also after `agy -r`.
+
+   agy on Windows, or when `bus ls` shows `no token`: ask the agent to run this once in its shell tool (not with `! bus agy-capture`, which runs in your shell without the token). Do it again after each resume:
 
    ```sh
    bus agy-capture
@@ -124,7 +126,7 @@ The package has no runtime dependencies. It uses only the Python standard librar
 - Claude Code: the session name. Claude detects its own address.
 - Claude and Codex session names can use letters (any language), digits, spaces and `_ . @ + -`, up to 128 characters. The first character must be a letter, a digit or `_`. The bus cannot address a session with other characters in its name (for example quotes).
 - Codex: the thread id, or the exact session name. Codex cannot detect its own address (see [Limits](#limits)). The wake message tells the worker its address, and the worker passes it as `me`.
-- agy: the conversation id. `bus agy-capture` prints it.
+- agy: the conversation id. `bus_whoami` and `bus agy-capture` show it.
 
 ### Session names and groups (nodes)
 
@@ -158,7 +160,7 @@ bus whoami                      # this session's address and node
 
 A node may change itself, and an orchestrator may change its own workers. Other changes need the user, from a terminal. Each change sends a notice to the sessions it affects. The sweep removes a node that is gone for `keep_gone_nodes` and that no open task names.
 
-agy: in a new conversation, `bus join` asks the agent to run `bus agy-capture` first. `bus lead` and `bus join` also flush queued wakes waiting for that session. When one `agy` process holds several conversations, the bus checks loopback `GetConversation` state to tell which conversation is active. Codex in a `workspace-write` sandbox that cannot write the bus folder: use the `bus_join` tool (`bus doctor` shows this).
+agy: `bus join` in the agent's shell tool also saves the send token (the same as `bus agy-capture`). `bus lead` and `bus join` also flush queued wakes waiting for that session. When one `agy` process holds several conversations, the bus checks loopback `GetConversation` state to tell which conversation is active. Codex in a `workspace-write` sandbox that cannot write the bus folder: use the `bus_join` tool (`bus doctor` shows this).
 
 ### Give tasks from one session
 
@@ -248,7 +250,7 @@ In `~/.gemini/config/hooks.json`, add a `PreInvocation` hook that runs `bus hook
 }
 ```
 
-On non-bus conversations, it writes `{}` without opening the bus for writing. On a bus conversation, it reminds the agent once per turn when its wake token is missing or expired (`bus agy-capture`), and atomically injects queued messages over stdout with no process-argument exposure. `bus doctor` checks whether this hook is configured.
+On non-bus conversations, it writes `{}` without opening the bus for writing. On a bus conversation, it reminds the agent once per turn when the bus has no way to wake it while idle (`bus agy-capture`; mostly on Windows), and atomically injects queued messages over stdout with no process-argument exposure. `bus doctor` checks whether this hook is configured.
 
 ## Cleanup
 

@@ -1,7 +1,8 @@
 """agy (Antigravity CLI): agy:<conversation-id>, sent with the hidden `agy agentapi send-message`.
 
-It needs a token file that the agy agent writes once per conversation with `bus agy-capture`
-(DESIGN.md 3.4, 7.10).
+Credentials come from a live captured token file (`bus agy-capture`, DESIGN.md 3.4, 7.10) or, when
+missing or stale (e.g. after `agy -r` resume), auto-discovered from `daemon/cli_*.json` matched to the
+live `agy` process holding `presence/<conv>.lock`.
 """
 import json
 import os
@@ -112,13 +113,166 @@ def agy_capture(root: Path, env=None, chain=None) -> dict:
     return {"conversation": conv, "address": f"agy:{conv}", "pid": agy_pid, "file": str(f)}
 
 
+def _read_daemon_file(path: Path) -> dict | None:
+    """Parse one `daemon/cli_*.json` file into `{"pid": int, "vals": dict}`, or None if invalid/dead."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    port = data.get("httpPort")
+    token = data.get("csrfToken")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        return None
+    if not isinstance(token, str) or not token.strip():
+        return None
+    if not oslayer.pid_alive(pid):
+        return None
+    vals = {
+        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}",
+        "ANTIGRAVITY_CSRF_TOKEN": token.strip(),
+        "PID": str(pid),
+    }
+    return {"pid": pid, "vals": vals, "file": path}
+
+
+def _daemon_entries_in(cli_dir: Path) -> list[dict]:
+    """Live `daemon/cli_*.json` entries in one agy-cli dir, newest mtime first."""
+    d = Path(cli_dir) / "daemon"
+    if not d.is_dir():
+        return []
+    def mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:  # an agy that ends deletes its file: do not lose the others
+            return 0.0
+
+    out = []
+    for p in sorted(d.glob("cli_*.json"), key=mtime, reverse=True):
+        entry = _read_daemon_file(p)
+        if entry is not None:
+            out.append(entry)
+    return out
+
+
+def _path_matches_lock(path: str, conv: str) -> bool:
+    return path.replace("\\", "/").endswith(f"/presence/{conv}.lock")
+
+
+def _lock_conv_from_path(path: str) -> str | None:
+    norm = path.replace("\\", "/")
+    marker = "/presence/"
+    idx = norm.rfind(marker)
+    if idx < 0 or not norm.endswith(".lock"):
+        return None
+    conv = norm[idx + len(marker):-len(".lock")]
+    return conv if "/" not in conv and TARGET_RE["agy"].fullmatch(conv) else None
+
+
+def _daemon_cli_dirs() -> list[Path]:
+    """Candidate agy-cli dirs for `daemon/cli_*.json` lookup.
+
+    Honors `AGY_DAEMON_DIR` when set (empty string disables daemon auto-discovery; a path scopes to that dir).
+    """
+    override = os.environ.get("AGY_DAEMON_DIR")
+    if override is not None:
+        return [Path(override)] if override.strip() else []
+    return _agy_cli_dirs()
+
+
+def daemon_for_pid(pid: int, cli_dirs=None) -> dict | None:
+    """Live `daemon/cli_*.json` vals for one agy PID across profile dirs, or None."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    dirs = _daemon_cli_dirs() if cli_dirs is None else list(cli_dirs)
+    for d in dirs:
+        for entry in _daemon_entries_in(d):
+            if entry["pid"] == pid:
+                return entry["vals"]
+    return None
+
+
+def discover_daemon(conv: str, *, require_lock: bool = False, cli_dirs=None, files_of=None) -> dict | None:
+    """Auto-discover a live `daemon/cli_*.json` owning `conv`, or None.
+
+    Scopes to profile dirs containing `conversations/<conv>.db` or `presence/<conv>.lock`.
+    Proof of ownership is a live daemon PID holding `presence/<conv>.lock` open. When no PID shows open files
+    (Windows, or lsof failed), the only other proof is a single `RUN_STATE_RUNNING` daemon; `require_lock=True`
+    refuses that one, because it ends with the turn. Never pick a daemon without proof, not even the only one:
+    `agentapi send-message` returns 0 for a conversation that the daemon does not serve, so the wake is lost
+    but recorded as delivered.
+    """
+    if not TARGET_RE["agy"].fullmatch(conv or ""):
+        return None
+    dirs = _daemon_cli_dirs() if cli_dirs is None else list(cli_dirs)
+    files_fn = oslayer.open_files if files_of is None else files_of
+    for d in dirs:
+        if not ((d / "conversations" / f"{conv}.db").exists() or (d / "presence" / f"{conv}.lock").exists()):
+            continue
+        live = _daemon_entries_in(d)
+        if not live:
+            continue
+        any_open_files = False
+        for entry in live:
+            paths = files_fn(entry["pid"])
+            if paths:
+                any_open_files = True
+                if any(_path_matches_lock(p, conv) for p in paths):
+                    return entry["vals"]
+        if any_open_files or require_lock:
+            continue
+        running = [e["vals"] for e in live if agy_run_state(e["vals"], conv) == "RUN_STATE_RUNNING"]
+        if len(running) == 1:
+            return running[0]
+    return None
+
+
+def resolve_token(root: Path, conv: str, *, require_lock: bool = False, cli_dirs=None,
+                  files_of=None) -> dict | None:
+    """Live agy connection vals for `conv`: captured `.env` first, then `daemon/cli_*.json` discovery."""
+    f = agy_token_file(root, conv)
+    if f.exists():
+        try:
+            vals = read_env_file(f)
+        except OSError:
+            vals = None
+        if vals and token_alive(vals):
+            return vals
+    return discover_daemon(conv, require_lock=require_lock, cli_dirs=cli_dirs, files_of=files_of)
+
+
+def _daemon_identity_hits(pids: set[str], cli_dirs=None, files_of=None) -> list[tuple[str, dict]]:
+    """(conv, vals) for live conversations held open by parent `agy` PIDs via `daemon/cli_*.json`."""
+    dirs = _daemon_cli_dirs() if cli_dirs is None else list(cli_dirs)
+    files_fn = oslayer.open_files if files_of is None else files_of
+    seen_pids: set[int] = set()
+    hits: list[tuple[str, dict]] = []
+    seen_convs: set[str] = set()
+    for d in dirs:
+        for entry in _daemon_entries_in(d):
+            pid = entry["pid"]
+            if str(pid) not in pids or pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+            for path in files_fn(pid):
+                conv = _lock_conv_from_path(path)
+                if conv and conv not in seen_convs:
+                    seen_convs.add(conv)
+                    hits.append((conv, entry["vals"]))
+    return hits
+
+
 def send_agy(conv: str, text: str, sender: str, root: Path) -> str:
     f = agy_token_file(root, conv)
-    if not f.exists():
+    vals = resolve_token(root, conv)
+    if vals is None:
+        if f.exists():
+            raise BusError(f"agy conversation {conv}: its agy process ended")
         raise BusError(f"no token for agy conversation {conv}: the agy agent must run `bus agy-capture` once")
-    vals = read_env_file(f)
-    if not token_alive(vals):
-        raise BusError(f"agy conversation {conv}: its agy process ended")
     # Drop caller ANTIGRAVITY_* vars (conversation/profile/metadata) so another agy session's LS
     # never validates the sender's conversation ID against its own store.
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("ANTIGRAVITY_")}
@@ -141,7 +295,11 @@ NO_TOKEN = "no token"
 def liveness(bus: Bus, target: str) -> bool | None:
     f = agy_token_file(bus.root, target)
     try:
-        return token_alive(read_env_file(f)) if f.exists() else None
+        if f.exists():
+            if token_alive(read_env_file(f)):
+                return True
+            return discover_daemon(target) is not None
+        return True if discover_daemon(target) is not None else None
     except OSError:
         return None
 
@@ -157,16 +315,22 @@ def liveness_native(bus: Bus, native_id: str) -> bool | None:
 
 
 def state_native(bus: Bus, native_id: str) -> str | None:
-    """idle, busy, or live; "no token" when the conversation never saved one (or was resumed in a new agy
-    process: run `bus join` there again); None (gone) when the agy process of its token ended."""
+    """idle, busy, or live; "no token" when no captured token or live daemon exists; None (gone) when
+    a captured token's agy process ended and no live daemon owns the conversation."""
     f = agy_token_file(bus.root, native_id)
-    if not f.exists():
+    vals = None
+    if f.exists():
+        try:
+            cand = read_env_file(f)
+        except OSError:
+            return None
+        if token_alive(cand):
+            vals = cand
+    if vals is None:
+        vals = discover_daemon(native_id)
+    if vals is None and not f.exists():
         return NO_TOKEN
-    try:
-        vals = read_env_file(f)
-    except OSError:
-        return None
-    if not token_alive(vals):
+    if vals is None:
         return None
     return RUN_STATE_MAP.get(agy_run_state(vals, native_id), "live")
 
@@ -211,6 +375,8 @@ def identity(bus: Bus | None = None) -> str | None:
                 hits.append((f.stem, vals))
         except OSError:
             continue
+    if not hits and pids:
+        hits = _daemon_identity_hits(pids)
     if not hits:
         return None
     if len(hits) == 1:

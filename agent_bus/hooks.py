@@ -206,7 +206,8 @@ def stop(bus: Bus, data: dict, deliver=None, plan: tuple[str, str] | None = None
 
 # ---------- agy PreInvocation hook (DESIGN.md 12.2) ----------
 
-def agy_hook_target(conv: str | None, root: Path | None = None, now: float | None = None) -> tuple[str | None, bool, bool]:
+def agy_hook_target(conv: str | None, root: Path | None = None, now: float | None = None,
+                    check_token: bool = True) -> tuple[str | None, bool, bool]:
     """Read-only fast gate for `bus hook agy-pre`: (node_name, has_queued, needs_token).
 
     Opens no writable Bus and creates no files for normal non-bus agy conversations.
@@ -245,12 +246,9 @@ def agy_hook_target(conv: str | None, root: Path | None = None, now: float | Non
     except sqlite3.Error:
         return None, False, False
     needs_token = False
-    if is_bus:
-        f = agy.agy_token_file(root, conv)
-        try:
-            needs_token = not f.exists() or not agy.token_alive(agy.read_env_file(f))
-        except OSError:
-            needs_token = True
+    if is_bus and check_token:
+        # require_lock: the hook runs inside a turn, so RUN_STATE_RUNNING is true now but not when idle.
+        needs_token = agy.resolve_token(root, conv, require_lock=True) is None
     return node_name, has_queued, needs_token
 
 
@@ -261,8 +259,8 @@ def agy_pre_plan(data: dict, bus: Bus | None = None) -> tuple[str, str | None, b
         return None
     root = bus.root if bus is not None else bus_dir()
     now = bus.now() if bus is not None else None
-    node_name, has_queued, needs_token = agy_hook_target(conv, root=root, now=now)
     inv = data.get("invocationNum", 0)
+    node_name, has_queued, needs_token = agy_hook_target(conv, root=root, now=now, check_token=inv == 0)
     warn_token = (inv == 0) and needs_token
     if not has_queued and not warn_token:
         return None

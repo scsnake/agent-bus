@@ -276,7 +276,8 @@ F = [
  ("v1 capture does not flush", "agent_bus/ops.py", "    sent = flush_inbox(bus, recs, deliver)", "    sent = []", "test_v1_capture_and_join_flush"),
  ("v1 join does not flush", "agent_bus/ops.py", "    flushed = flush_inbox(bus, [_addr(name)], deliver)", "    flushed = []", "test_v1_capture_and_join_flush"),
  ("v1 flush retries inflight", "agent_bus/store.py", "AND (attempts = 0 OR error IS NOT NULL)", "AND attempts >= 0", "test_v1_capture_and_join_flush"),
- ("v2 agy-pre warns every inv", "agent_bus/hooks.py", "    warn_token = (inv == 0) and needs_token", "    warn_token = needs_token", "test_v2_agy_pre_warns_missing"),
+ ("v2 agy-pre warns every inv", [("agent_bus/hooks.py", "    warn_token = (inv == 0) and needs_token", "    warn_token = needs_token"),
+  ("agent_bus/hooks.py", "check_token=inv == 0)", "check_token=True)")], "test_v2_agy_pre_warns_missing"),
  ("v2 agy-pre re-injects delivered", "agent_bus/store.py", "                f\"SELECT * FROM messages WHERE recipient IN ({marks}) AND state IN ('queued','passive') AND expires_at >= ?\"\n                \" ORDER BY created_at\",\n                (*recs, now),\n            ).fetchall()\n            for r in rows:\n                cur = self.db.execute(\n                    \"UPDATE messages SET state='delivered', delivered_at=?, updated_at=?, error=NULL\"\n                    \" WHERE id=? AND state IN ('queued','passive')\",", "                f\"SELECT * FROM messages WHERE recipient IN ({marks}) AND state IN ('queued','passive','delivered') AND expires_at >= ?\"\n                \" ORDER BY created_at\",\n                (*recs, now),\n            ).fetchall()\n            for r in rows:\n                cur = self.db.execute(\n                    \"UPDATE messages SET state='delivered', delivered_at=?, updated_at=?, error=NULL\"\n                    \" WHERE id=? AND state IN ('queued','passive','delivered')\",", "test_v2_agy_pre_delivers_queued"),
  ("v2 agy-pre opens bus non-node", "agent_bus/hooks.py", "        elif kind == \"agy-pre\":\n            plan = agy_pre_plan(data, b)", "        elif kind == \"agy-pre\":\n            b = b or Bus()\n            plan = agy_pre_plan(data, b)", "test_v2_agy_pre_non_bus"),
  ("v2 agy-pre empty on error", "agent_bus/hooks.py", "        if kind == \"agy-pre\":\n            stdout.write(\"{}\\n\")\n        try:", "        if False:\n            stdout.write(\"{}\\n\")\n        try:", "test_v2_agy_pre_non_bus"),
@@ -387,6 +388,15 @@ F = [
  ("p4g git_available bare fallback", "agent_bus/relay/git.py", "    if not exe or not os.path.isabs(exe):", "    if not exe:", "test_p4g_git_relay_validation"),
  ("p4g doctor skips git remote", "agent_bus/doctor.py", "                out.append(check(\"git remote\", code == 0,", "                out.append(check(\"git remote\", True,", "test_p4g_git_relay_offline_cli_and_doctor"),
  ("agy send leaks caller env", "agent_bus/adapters/agy.py", "    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(\"ANTIGRAVITY_\")}", "    env = dict(os.environ)", "test_send_agy_strips_caller_antigravity_env"),
+ # agy zero-capture discovery (daemon/cli_*.json).
+ ("agyd dead pid used", "agent_bus/adapters/agy.py", "    if not oslayer.pid_alive(pid):\n        return None\n    vals = {", "    if False:\n        return None\n    vals = {", "test_daemon_discovery_parses"),
+ ("agyd lock match skipped", "agent_bus/adapters/agy.py", "                if any(_path_matches_lock(p, conv) for p in paths):", "                if True:", "test_daemon_discovery_multi"),
+ ("agyd closed conv matched", "agent_bus/adapters/agy.py", "        if any_open_files or require_lock:\n            continue\n        running = [e[\"vals\"] for e in live if agy_run_state(e[\"vals\"], conv) == \"RUN_STATE_RUNNING\"]", "        running = [e[\"vals\"] for e in live]", "test_daemon_discovery_windows"),
+ ("agyd several running guessed", "agent_bus/adapters/agy.py", "        if len(running) == 1:\n            return running[0]\n", "        if live:\n            return live[0][\"vals\"]\n", "test_daemon_discovery_windows"),
+ ("agyd hook trusts running", "agent_bus/hooks.py", "agy.resolve_token(root, conv, require_lock=True)", "agy.resolve_token(root, conv)", "test_daemon_discovery_windows"),
+ ("agyd live env not first", "agent_bus/adapters/agy.py", "        if vals and token_alive(vals):\n            return vals\n", "", "test_send_agy_auto_discovers"),
+ ("agyd vanished file hides all", "agent_bus/adapters/agy.py", "        except OSError:  # an agy that ends deletes its file: do not lose the others\n            return 0.0", "        except ZeroDivisionError:\n            return 0.0", "test_daemon_file_that_vanishes"),
+ ("agyd recover has no token", "agent_bus/ops.py", "has_tok = adapters.agy.daemon_for_pid(pid) is not None", "has_tok = False", "test_liveness_state_identity"),
 ]
 import os
 ALLOW_SKIPPED = "--allow-skipped" in sys.argv[1:]

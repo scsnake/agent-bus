@@ -1228,7 +1228,7 @@ Tests `test_a_*`, fault rows `a *`. 375 tests pass on macOS (3 skipped); fault c
 
 The agy rule read all 9 local agy-review conversations (pinned to Neon Medium) as `~gemini-4-neon-medium`. Tests `test_m_*`, fault rows `m *`; 377 tests. The two `m agy` rows of the executor fix were checked by hand.
 
-**agy token after a resume.** The sweep deletes an agy token only when its agy process ended (Rule 2), which is correct: the token belongs to one agy process. A conversation that is resumed in a new agy process therefore has no token until it runs `bus join`, `bus lead` or `bus agy-capture` again; until then every wake to it fails ("no token"). Seen on the first host: an agy orchestrator resumed on 12-09 had 154 failed wakes in 3 days (it still read its reports by polling).
+**agy token after a resume.** The sweep deletes an agy token only when its agy process ended (Rule 2), which is correct: the token belongs to one agy process. A conversation that is resumed in a new agy process therefore has no token until it runs `bus join`, `bus lead` or `bus agy-capture` again; until then every wake to it fails ("no token"). Since 2026-12-22 this applies only where 13.6 finds no proof (mostly Windows). Seen on the first host: an agy orchestrator resumed on 12-09 had 154 failed wakes in 3 days (it still read its reports by polling).
 
 Live test 2026-12-12 (agy 1.5.28, print mode, lowest model): a `PostInvocation` hook gets only `ANTIGRAVITY_CONVERSATION_ID` in its environment, not `ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_CSRF_TOKEN`. So a hook cannot save the token, and no hook was added. The hook input (stdin JSON) has `conversationId`, `rootConversationId`, `modelName`, `transcriptPath`, `cwd`, `invocationNum` and more; its parent process is agy. Options not built: a hook that records `modelName` (an exact agy model for `bus ls`), or one that warns when the conversation is a node with no live token.
 
@@ -1528,6 +1528,24 @@ User-only (`user:*`) service operation `ops.recover(bus, actor, apply=False, wak
 2. Add `"agy"` to `reopen.AGENTS` using `~/.gemini/antigravity-cli/conversations/<id>.db` (or saved `agy_dir`) as the resumable check and `agents.agy_titles` / `agy_first_prompt` for titles.
 3. In `reopen.line(e)`, do a read-only SQLite check on `~/.agent-bus/bus.db` (if present) for `agy` sessions: when the conversation is a joined `agent-bus` node, append `-i "Run bus agy-capture so agent-bus can reach this session, then wait."` so the resumed `agy` tab captures its wake token immediately.
 4. After `reopen_tabs` launches tabs, trigger a non-blocking, best-effort `bus recover --apply` (after a short settle delay) when the `bus` CLI and `~/.agent-bus/bus.db` exist.
+
+### 13.6 agy zero-capture discovery (`daemon/cli_*.json`, 2026-12-22)
+
+Each `agy` CLI process writes `<agy-cli-dir>/daemon/cli_<httpPort>.json` with `pid`, `httpPort` and `csrfToken` (checked on agy 1.6.1, macOS). Its token differs from `ANTIGRAVITY_CSRF_TOKEN` of the shell tool, but the language server accepts both. So a resumed conversation needs no `bus agy-capture` (this ends the problem in 11.12, "agy token after a resume").
+
+`adapters/agy.py`:
+
+1. `resolve_token`: a live captured `.env` file first, then `discover_daemon`.
+2. `discover_daemon` needs proof that the daemon serves the conversation. All agy processes of one profile read the same conversation database: a wrong daemon answers `GetConversation` with `RUN_STATE_IDLE`, and `agentapi send-message` returns 0 even for an unknown id. A guess thus loses the wake and records it as delivered.
+   - macOS and Linux: the daemon PID holds `presence/<conv>.lock` open (13.3).
+   - Windows, or when `lsof` fails: only a single `RUN_STATE_RUNNING` daemon. An idle conversation has no proof, not even with one live daemon. The send fails and the message stays queued.
+3. `bus hook agy-pre` accepts only the lock proof (`require_lock=True`). The hook runs inside a turn, so `RUN_STATE_RUNNING` is always true there. On Windows it thus still reminds the agent to run `bus agy-capture`.
+4. `AGY_DAEMON_DIR` sets one agy-cli dir for the lookup; empty turns it off. The tests use it so that they never read a real session.
+5. The bus never changes or deletes `cli_*.json` (Rule 8) and never prints its token.
+
+Not checked: the shared `agy server` mode. If its process does not hold the lock, discovery finds nothing and `bus agy-capture` stays necessary. Option not built, for Windows: the `agy-pre` hook finds its parent agy PID and saves the token from that PID's `cli_*.json`.
+
+Tests: `tests/test_agy_capture.py`; fault rows `agyd *`.
 
 ## 14. Sources
 

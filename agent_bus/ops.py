@@ -1246,9 +1246,10 @@ def discover_live_sessions(bus: Bus, procs=None, files_of=None, hover_dir: Path 
     for conv, pid in adapters.agy.running_conversations(procs=procs, files_of=files_of).items():
         if ("agy", conv) not in found:
             h = hover_slots.get(("agy", conv))
+            has_tok = adapters.agy.daemon_for_pid(pid) is not None
             found[("agy", conv)] = {
                 "kind": "agy", "native_id": conv, "cwd": h["cwd"] if h else None, "pid": pid,
-                "term_slot": slot_for("agy", conv, pid), "has_token": False,
+                "term_slot": slot_for("agy", conv, pid), "has_token": has_tok,
             }
 
     for tid, pid in adapters.codex.running_threads(procs=procs, files_of=files_of).items():

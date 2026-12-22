@@ -53,3 +53,4 @@ def no_real_claude_sessions(tmp_path_factory, monkeypatch):
     A test that needs a registry or AGY_PROFILE_REAL_HOME sets it itself."""
     monkeypatch.delenv("AGY_PROFILE_REAL_HOME", raising=False)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path_factory.mktemp("no-claude")))
+    monkeypatch.setenv("AGY_DAEMON_DIR", str(tmp_path_factory.mktemp("no-agy")))
