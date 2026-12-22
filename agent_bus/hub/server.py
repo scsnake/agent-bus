@@ -20,7 +20,7 @@ from .. import oslayer
 from ..address import check_device_id
 from ..envelope import SHA256_RE
 from ..store import MAX_REPORT_CHARS, BusError
-from .board import HubStore
+from .board import HubFull, HubStore
 
 # 256 KiB comfortably holds a 16,384-char Unicode task body + JSON escaping + envelope metadata.
 MAX_JSON_BODY = 256 * 1024
@@ -195,7 +195,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/health":
-            return self._send_json(200, {"ok": True, "device_id": self.server.store.device_id})
+            return self._send_json(200, {"ok": True, "device_id": self.server.store.device_id,
+                                         "files": True})
         dev = self._auth_device()
         if not dev:
             return self._send_json(401, {"error": "unauthorized"})
@@ -255,6 +256,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 rec = json.loads(self._read_body(MAX_JSON_BODY).decode("utf-8") or "{}")
                 self.server.store.publish_presence(dev, rec)
                 return self._send_json(200, {"ok": True})
+        except HubFull as e:  # 5xx: the device tries again later
+            return self._send_json(507, {"error": str(e)[:300]})
         except (BusError, ValueError) as e:
             return self._send_json(400, {"error": str(e)[:300]})
         return self._send_json(404, {"error": "not found"})

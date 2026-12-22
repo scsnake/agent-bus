@@ -156,6 +156,11 @@ class HubRelay(Relay):
         code, _, raw = self._req("GET", f"/v1/blobs/{sha256}", allow_404=True)
         return None if code == 404 else raw
 
+    def file_limit(self) -> int | None:
+        """A hub older than 0.3.0 deletes the chunks of a waiting file after an hour: it cannot keep files."""
+        data, _ = self._json_req("GET", "/health", auth=False)
+        return None if data.get("files") is True else 0
+
     def publish_presence(self, record: dict) -> None:
         self._json_req("PUT", "/v1/presence", obj=record)
 

@@ -3,11 +3,12 @@
 All cross-device traffic stays off unless `settings.cross_device` is True. Local session tokens never leave
 their device; only validated v1 envelopes and sha256-verified report blobs cross a `Relay`.
 """
+import json
 import os
 import uuid
 from pathlib import Path
 
-from . import delivery, oslayer
+from . import delivery, files, oslayer
 from .address import format_address, header, is_node, is_remote_address, parse_address, parse_task_ref, routable
 from .delivery import CUT_MARK
 from .envelope import blob_meta, make_envelope, validate_envelope, verify_blob
@@ -353,6 +354,7 @@ def flush_outbox(bus: Bus, relay: Relay, limit: int = 50, renew=None) -> dict:
     """Push due outbox envelopes (uploading referenced report blobs first). Never crashes on offline relay."""
     _require_enabled(bus)
     sent = failed = 0
+    file_end = files.deadline()
     for row in bus.outbox_due(limit=limit):
         if renew is not None and not renew():
             bus.log("flush_outbox_stopped", why="lock lost")
@@ -371,6 +373,8 @@ def flush_outbox(bus: Bus, relay: Relay, limit: int = 50, renew=None) -> dict:
             continue
         bus.mark_outbox_sent(env["id"])
         sent += 1
+        if env["kind"] == "file":  # its chunks now, so that a small file is there before the message about it
+            files.upload(bus, relay, file_end, renew=renew, only=env["payload"]["file"]["id"])
     return {"sent": sent, "failed": failed}
 
 
@@ -407,6 +411,33 @@ def _replay_seen(bus: Bus, my_dev: str, env: dict, seen: dict) -> str:
     return "replayed"
 
 
+def _apply_file(bus: Bus, relay: Relay, env: dict, end: float, renew, local_deliveries: list) -> str | None:
+    """One `file` envelope: 'applied', 'duplicate', 'rejected', or None to try again in the next cycle (the
+    envelope stays unacknowledged, so the relay keeps the chunks)."""
+    if bus.seen_envelope(env["id"], None) is not None:
+        return "duplicate"
+    try:
+        _check_message_origin(env)
+        complete, wake = files.receive(bus, relay, env, end, renew=renew)
+    except (RelayOffline, OSError) as e:
+        bus.log("file_waits", id=env["payload"]["file"]["id"], error=str(e)[:200])
+        return None
+    except BusError as e:
+        bus.log("file_refused", id=env["payload"]["file"]["id"], error=str(e)[:200])
+        with bus.tx():
+            files.refuse(bus, env, str(e))
+            bus.record_seen_envelope(env["id"], None, None, ttl_sec=env["ttl_sec"])
+        return "rejected"
+    if not complete:
+        return None
+    with bus.tx():
+        bus.record_seen_envelope(env["id"], None, None, ttl_sec=env["ttl_sec"])
+        for who, text in wake:
+            if routable(who):
+                local_deliveries.append(delivery.queue_message(bus, "bus", who, text, cut=True))
+    return "applied"
+
+
 def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "default",
                    allow_devices: set[str] | list[str] | None = None, renew=None) -> dict:
     """Pull inbound envelopes from `relay`, deduplicate atomically inside each tx, apply, and ack."""
@@ -422,6 +453,7 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
     had_retryable = False
     acked: list[str] = []
     local_deliveries: list[dict] = []
+    file_end = files.deadline()
 
     for raw in envs:
         if renew is not None and not renew():
@@ -446,6 +478,17 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
             continue
 
         kind = env["kind"]
+        if kind == "file":
+            done = _apply_file(bus, relay, env, file_end, renew, local_deliveries)
+            if done is None:
+                had_retryable = True
+                skipped += 1
+                continue
+            acked.append(env["id"])
+            applied += done == "applied"
+            duplicates += done == "duplicate"
+            rejected += done == "rejected"
+            continue
         try:
             # Fetch & verify any blob outside the SQLite write transaction.
             blob_bytes = _fetch_blob(relay, env.get("blob")) if kind in (
@@ -642,6 +685,11 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                     else:
                         bus.record_seen_envelope(env["id"], None, env.get("payload"), ttl_sec=env["ttl_sec"])
                         applied += 1
+                        bad = files.apply_receipt(bus, env)
+                        if bad and routable(bad["sender"]):
+                            local_deliveries.append(delivery.queue_message(
+                                bus, "bus", bad["sender"], f"file {bad['id']} {bad['name']} for {bad['recipient']} "
+                                f"was refused by {env['from_device']}: {bad['error']}", cut=True))
                 acked.append(env["id"])
 
         except BusError as e:
@@ -683,8 +731,10 @@ def publish_local_presence(bus: Bus, relay: Relay, state_fn=None) -> dict:
             "cwd": n.get("cwd"),
             "state": st,
         })
-    rec = {"device": my_dev, "pub_id": str(uuid.uuid4()), "sessions": sessions}
+    rec = {"device": my_dev, "pub_id": str(uuid.uuid4()), "sessions": sessions, "caps": [files.CAP]}
     relay.publish_presence(rec)
+    limit = relay.file_limit()
+    bus.meta_set("relay_file_max", str(-1 if limit is None else int(limit)))
     return rec
 
 
@@ -705,6 +755,9 @@ def sync_remote_presence(bus: Bus, relay: Relay, allow_devices: set[str] | list[
             continue  # unchanged record: do not extend stale presence indefinitely
         sessions = rec.get("sessions") or []
         bus.upsert_remote_presence(dev, sessions)
+        caps = rec.get("caps")
+        bus.meta_set(f"device_caps:{dev}", json.dumps([c for c in caps if isinstance(c, str)][:20]
+                                                      if isinstance(caps, list) else []))
         if pub_id is not None:
             bus.meta_set(meta_key, str(pub_id))
         count += len(sessions)

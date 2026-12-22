@@ -343,7 +343,8 @@ class FolderRelay(Relay):
         if not isinstance(record, dict):
             raise BusError("presence record must be a JSON object")
         now = self.now()
-        rec: dict = {"device": self.device_id, "pub_id": record.get("pub_id"), "updated_at": now}
+        rec: dict = {"device": self.device_id, "pub_id": record.get("pub_id"), "updated_at": now,
+                     "caps": list(record.get("caps") or [])}
         sessions = list(record.get("sessions") or [])
         if self.cipher is not None:
             raw_s = json.dumps(sessions, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -391,7 +392,8 @@ class FolderRelay(Relay):
                     continue
                 if not isinstance(sessions, list):
                     continue
-                rec = {"device": dev, "pub_id": rec.get("pub_id"), "updated_at": upd, "sessions": sessions}
+                rec = {"device": dev, "pub_id": rec.get("pub_id"), "updated_at": upd, "sessions": sessions,
+                       "caps": rec.get("caps")}
             out[dev] = rec
         return out
 
@@ -494,6 +496,7 @@ class FolderRelay(Relay):
                     b = r.get("blob")
                     if isinstance(b, dict) and isinstance(b.get("sha256"), str):
                         keep_shas.add(b["sha256"])
+                    keep_shas.update(c for c in r.get("chunks") or () if isinstance(c, str))
 
         # 2. Own ack day files older than retain_days
         own_acks = self.root / "acks" / self.device_id

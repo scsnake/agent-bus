@@ -29,6 +29,10 @@ class Relay(ABC):
     def get_blob(self, sha256: str) -> bytes | None:
         """Retrieve a report blob by sha256, or None when missing."""
 
+    def file_limit(self) -> int | None:
+        """The largest file this relay takes, in bytes. None: no limit of its own. 0: it cannot keep files."""
+        return None
+
     @abstractmethod
     def publish_presence(self, record: dict) -> None:
         """Publish this device's live session snapshot."""

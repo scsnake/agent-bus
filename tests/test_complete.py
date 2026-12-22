@@ -1,9 +1,10 @@
 """`bus complete`: session suggestions for $name and $device/name (DESIGN.md 15.1)."""
+import io
 import json
 
 import pytest
 
-from agent_bus import cli, complete, ops
+from agent_bus import cli, complete, hooks, ops
 from agent_bus.adapters import agy as ad_agy
 from agent_bus.store import Bus, Settings
 
@@ -86,3 +87,53 @@ def test_cp_cli_reads_only(xbus, capsys, monkeypatch):
     row, = json.loads(capsys.readouterr().out)
     assert row["description"] == "claude · worker · idle · /d/phd"
     assert xbus.db.total_changes == before
+
+
+# --- the prompt hook (Codex, Claude Code) and agy-pre ---
+
+@pytest.mark.parametrize("text,want", [
+    ("ask $server/phd-lead.", ["server/phd-lead"]), ("$server/@phd-lead, $server/@phd-lead", ["server/@phd-lead"]),
+    ("$server/phd- please", ["server/phd-"]), ("cd $server/phd.txt", []), ("$server/a/b", []), ("x$server/a", []),
+    ("$HOME/scripts $skill", []), (None, []), ("$a/1 $a/2 $a/3 $a/4 $a/5 $a/6", [f"a/{i}" for i in range(1, 6)])])
+def test_cp_mentions(text, want):
+    assert complete.mentions(text) == want
+
+
+def hook(kind, data, bus=None):
+    out = io.StringIO()
+    assert hooks.run(kind, io.StringIO(json.dumps(data)), out, bus=bus) == 0
+    return out.getvalue()
+
+
+def test_cp_prompt_hook_explains(xbus):
+    def ctx(prompt):
+        o = hook("prompt", {"hook_event_name": "UserPromptSubmit", "prompt": prompt}, xbus)
+        return json.loads(o)["hookSpecificOutput"]["additionalContext"] if o else None
+    assert ctx("tell $server/phd-lead to stop") == \
+        "[agent-bus] $server/phd-lead is the bus session server/@phd-lead (agy, busy)."
+    assert "server/@phd-lead, server/@phd-opus-1. Ask the user" in ctx("tell $server/phd- to stop")
+    assert "server/@phd-opus-1 (claude" in ctx("$server/phd-o")  # only one can be meant
+    assert "no bus session" in ctx("$server/nobody")
+    assert ctx("$build/out and $HOME") is None and ctx("hello") is None
+
+
+def test_cp_agy_pre_explains_in_the_first_call_only(xbus):
+    d = {"conversationId": "plain-conv", "invocationNum": 0, "lastUserInput": "ask $server/phd-lead"}
+    step, = json.loads(hook("agy-pre", d, xbus))["injectSteps"]
+    assert "server/@phd-lead" in step["systemMessage"]["systemMessage"]
+    assert json.loads(hook("agy-pre", {**d, "invocationNum": 1}, xbus)) == {}
+    assert json.loads(hook("agy-pre", {**d, "lastUserInput": "hi"}, xbus)) == {}
+
+
+def test_cp_agy_pre_keeps_the_messages_when_the_explanation_fails(xbus, monkeypatch):
+    conv = "0f0e0d0c-1111-2222-3333-444455556666"
+    ops.send_message(xbus, "@api-lead", f"agy:{conv}", "hello agy", deliver=lambda *a: None, wake=False)
+    monkeypatch.setattr(complete, "explain", lambda *a: 1 / 0)
+    out = json.loads(hook("agy-pre", {"conversationId": conv, "invocationNum": 0, "lastUserInput": "$server/a"}, xbus))
+    assert "hello agy" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_cp_hook_opens_no_bus_without_a_mention(tmp_path, monkeypatch):
+    monkeypatch.setattr(hooks, "Bus", lambda *a: 1 / 0)
+    monkeypatch.setattr(hooks, "bus_dir", lambda: tmp_path)
+    assert hook("prompt", {"prompt": "echo $HOME"}) == "" and hook("prompt", {"prompt": "$server/a"}) == ""
