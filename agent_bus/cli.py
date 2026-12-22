@@ -56,6 +56,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("ls", help="the nodes as a tree of groups, with their state now; then the sessions that "
                                   "did not join but have open tasks")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("complete", help="sessions whose name matches a `$name` or `$device/name` token (read only; "
+                                        "quote the $ in a shell)")
+    s.add_argument("token")
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("adopt", help="the user makes nodes of the sessions that did not join, from their open "
                                      "tasks (creators lead, assignees work). Dry run unless --apply")
     s.add_argument("--apply", action="store_true")
@@ -548,6 +553,15 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             return 1
     b = bus or Bus()  # a Bus that run() opened, run() closes (the caller closes its own)
     try:
+        if a.cmd == "complete":  # before the sweep and the sender: it runs on each key press and changes nothing
+            from . import complete
+            rows = complete.complete(b, a.token, a.limit)
+            if a.json:
+                out([{**r, "description": complete.describe(r)} for r in rows])
+            else:
+                for r in rows:
+                    print(r["address"])
+            return 0
         if a.cmd not in ("sweep", "gc", "agy-capture", "whoami") and not (a.cmd == "recover" and not a.apply):
             maybe_sweep(b, deliver=deliver)
         who = a.who or auto_sender(b)
