@@ -11,7 +11,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from . import oslayer
+from . import files, oslayer
 from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, Bus
 
 TMP_MARK = ".tmp"
@@ -325,6 +325,8 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             actions.append(("delete_blob", f.name))
             if not dry_run:
                 _unlink(f)
+
+    actions += files.sweep(bus, dry_run)  # sent and received files (DESIGN.md 15.2)
 
     # Rule 6: tmp files older than keep_tmp, anywhere under the bus dir.
     for f in bus.root.rglob(f"*{TMP_MARK}*"):

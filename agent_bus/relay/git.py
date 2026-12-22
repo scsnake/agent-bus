@@ -20,6 +20,7 @@ from ..store import BusError
 from .base import Relay, RelayOffline
 from .folder import SECTIONS, FolderRelay
 
+GIT_FILE_MAX = 5 * 1024 * 1024  # Git keeps every chunk in its history for ever
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
 REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 SCP_URL_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:.+")
@@ -357,6 +358,9 @@ class GitRelay(Relay):
             return data
         self.sync_pull()
         return self._folder.get_blob(sha256)
+
+    def file_limit(self) -> int | None:
+        return GIT_FILE_MAX
 
     def publish_presence(self, record: dict) -> None:
         self.ensure_repo()

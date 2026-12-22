@@ -1601,6 +1601,38 @@ Not checked: the shared `agy server` mode. If its process does not hold the lock
 
 Tests: `tests/test_agy_capture.py`; fault rows `agyd *`.
 
+## 15. Session suggestions and file sending (2026-12-22)
+
+### 15.1 `$name` suggestions
+
+`bus complete TOKEN [--json]` (`agent_bus/complete.py`) is read only and lists the sessions that `$name` or `$device/name` can mean. Order: sessions that can be woken, then `?`, `no token` and gone; then a match at the start of the name, of a later part (`$opus` finds `phd-opus-1`), or of the device.
+
+- **Claude Code:** the mod `plugins/bus-complete` answers `prompt.autocomplete` for `$` tokens. A row writes the real address, so the agent never sees `$`. Any error shows no rows.
+- **Codex (0.179.0):** `$` opens its own menu of skills and apps, and there is no API for more rows. `$device/name` matches nothing there and stays as text. `bus hook prompt` (`UserPromptSubmit`) then adds the address as context.
+- **agy (1.6.2):** no menu API. `PreInvocation` gets the prompt as `lastUserInput`, so `bus hook agy-pre` adds the address in the first model call of a turn.
+
+The hooks explain only a token whose device the bus knows, because `$build/out` is a normal shell path. If several sessions match, the agent gets the list and must not guess.
+
+### 15.2 File sending
+
+`agent_bus/files.py`. States: `ready` → `fetched` on one device; `sending` → `sent` → `fetched` or `refused` at the sender and `receiving` → `ready` → `fetched` at the receiver; `expired` after `keep_files`.
+
+1. `put` checks the source (`check_source`) and copies the file into `files/<id>/`. The message or task text gets one line per file: id, name, size, SHA-256. If the message is refused, the files are taken back.
+2. To another device, `put` queues a `file` envelope before the message. The daemon pushes the envelope first and then the 512 KB chunks as normal relay blobs.
+3. The envelope has a plain-text `chunks` list. The payload can be encrypted, and without the list a relay would delete the chunks after its blob grace (1 h).
+4. The receiver does not ack the envelope until it has all chunks and the SHA-256 of the whole file is right. The relay keeps the chunks until this ack.
+5. A daemon cycle uses at most 5 s for uploads and 5 s for downloads, then goes on with messages. An interrupted transfer continues at the next chunk.
+6. The message does not wait for a large file. `file_get` then returns `receiving` and the percentage, and a message wakes the caller when the file is there.
+7. `fetched` and `refused` go back in an `ack` envelope, which older versions ignore.
+
+**Old versions.** They reject an unknown envelope kind and ack it, so a file would be lost with no error. So each device publishes `caps: ["files"]` in its presence, and the hub says `"files": true` in `/health`. The sender refuses when one is missing.
+
+**Safety.** The MCP server reads files outside the agent's permission rules. A prompt injection could ask it to send a key. `check_source` therefore works on the real path (after links) and allows only the project of the session or `send_dirs`; `never_send`, the bus folder and secret names always win. The home folder is never a project, also when it is a Git repo. The receiver makes the name safe again, checks the size, the total and the id, and binds the sender to its device. It cannot stop an agent that has a shell.
+
+Not built: folders (send an archive), and encryption from device to device through the HTTPS hub.
+
+Tests: `tests/test_complete.py`, `tests/test_files.py`; fault rows `cp *` and `f *`.
+
 ## 14. Sources
 
 - Claude Code cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging

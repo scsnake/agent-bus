@@ -178,6 +178,7 @@ Each worker gets a wake message. It calls `task_claim`, does the work, and calls
 | `bus_send` | Send a short message (max 4096 characters) to another session. Pass `wake=false` (CLI: `--no-wake`) to leave a passive FYI in the inbox without waking an idle session |
 | `bus_inbox` | List unacknowledged messages to this session. Pass `ack=true` to read and acknowledge them in one call |
 | `bus_ack` | Mark a message as read |
+| `file_get` | Get the local path of a file that a message or task names. See [Send files](#send-files) |
 | `task_create` | Create a task for another session and wake it. Optional `after`: task ids that must be done first |
 | `task_get` | Read one task, including an inline `report` (up to 4 KB) and `report_path`. Omits `body` when a report exists unless `include_body=true` (CLI: `--full`). The creator's read marks reports about it as read |
 | `task_list` | List tasks (`body` is omitted by default, leaving `body_chars`; pass `include_body=true` for full bodies). `mine=true`: only tasks that you created, were given or own |
@@ -191,6 +192,45 @@ Each worker gets a wake message. It calls `task_claim`, does the work, and calls
 
 Each tool accepts `me`, used only when the server cannot detect the session's address (Codex, or an ambiguous multi-conversation agy process). To save context tokens, MCP `tools/list` returns compact per-agent schemas (Claude omits `me` and the shell-fallback tools `bus_join`, `bus_leave` and `bus_node`, since Claude detects its own address and runs `bus` in its shell) and MCP `initialize` returns concise workflow `instructions`.
 
+### Send files
+
+A session can send files of its project to another session, on this device or on another one:
+
+- **From an agent:** pass `files=["report.pdf"]` to `bus_send`, `task_create` or `task_update`. The receiver sees a file id in the text and calls `file_get(id)`, which gives a local path.
+- **From a shell:** `bus file send report.pdf server/@worker --note "please check"`, `bus file get <id> --to <folder>`, `bus file ls`.
+
+The bus copies the file at once, so a later change does not change what you sent. Between devices, the hub keeps the file while the receiver is offline. The receiver checks the SHA-256 of the whole file. `bus file ls` on the sender shows `sending`, `sent`, `fetched`, `refused` or `expired`.
+
+Rules:
+
+- The file must be in the session's project (its Git repo or start folder), or in a folder of `send_dirs`.
+- The bus refuses folders, `.env` files, keys, and names with "secret", "password" or "credential". It also refuses links that lead out of the project.
+- Received files are in `~/.agent-bus/files/<id>/`. They have no run permission, and the bus never opens or unpacks them.
+- Limits: 100 MB for a file, 1 GB for all kept files, 20 files in a message, 7 days. The Git relay takes 5 MB.
+
+Set the folders in `~/.agent-bus/config.json`. Use full paths. `never_send` always wins:
+
+```json
+{"files": {"send_dirs": ["~/exports"], "never_send": ["~/work/patients"]}}
+```
+
+> **Warning:** these rules stop mistakes. They are not a sandbox: an agent that can run shell commands can copy files in other ways.
+
+Both devices and the hub need agent-bus 0.3.0 or later. The sender gets a clear error when one of them is older.
+
+### Type a session name with `$`
+
+Type `$` and a part of a name to find a session, for example `$phd-` or `$server/phd-`.
+
+- **Claude Code:** the `bus-complete` mod shows a list while you type. Select a row to write the real address, for example `server/@phd-lead`. To install the mod, run this in Claude Code:
+
+  ```
+  /plugin install bus-complete --marketplace scsnake/agent-bus
+  ```
+
+- **Codex and agy:** they show no list. A hook tells the agent what the name means after you press Enter. The device part is necessary: `$server/phd-lead`. In Codex, `$name` alone is a skill. See [Agent hooks](#agent-hooks-optional).
+- **Shell:** `bus complete '$server/phd-'`.
+
 ### Command line
 
 The same functions are in the `bus` command (`bus ...`). The default sender is the `@name` of the agent session that runs the command, when it joined the bus; else `user:cli`. Change it with `--as`.
@@ -202,6 +242,7 @@ bus task create codex:<thread> "Add tests" --body-file task.md
 bus send claude:<name> "Please check task 3"
 bus --as claude:<name> inbox    # unacknowledged messages to that address (add --ack to mark read)
 bus --as claude:<name> ack <message id>
+bus file send report.pdf server/@worker   # also: bus file get <id>, bus file ls
 bus sweep --dry-run             # show what the sweep would do
 bus gc                          # report folders with no task (dry run)
 bus doctor                      # check settings, folder access, bus.db, nodes, the timer, the CLIs and their bus setup
@@ -252,6 +293,20 @@ In `~/.gemini/config/hooks.json`, add a `PreInvocation` hook that runs `bus hook
 
 On non-bus conversations, it writes `{}` without opening the bus for writing. On a bus conversation, it reminds the agent once per turn when the bus has no way to wake it while idle (`bus agy-capture`; mostly on Windows), and atomically injects queued messages over stdout with no process-argument exposure. `bus doctor` checks whether this hook is configured.
 
+#### Codex `UserPromptSubmit` hook
+
+This hook explains `$device/name` in your prompt to the agent. Add it to `~/.codex/config.toml`, start Codex, and trust the hook when Codex asks:
+
+```toml
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "/home/you/.local/bin/bus hook prompt"
+timeout = 5
+```
+
+It writes nothing when the prompt has no such name. The same command works as a `UserPromptSubmit` hook in Claude Code. In agy, `bus hook agy-pre` does this too.
+
 ## Cleanup
 
 The sweep ends and deletes records after their end time:
@@ -264,6 +319,7 @@ The sweep ends and deletes records after their end time:
 | Task that nobody claimed | Cancelled after 7 days |
 | Claimed task, worker gone | `orphaned` when the lease ends (15 min after the last update) |
 | Finished task | After 14 days: one line in `archive.jsonl`, then the row and its folder are deleted |
+| Sent or received file | The copy is deleted after 7 days, and its record 1 day later. For a file to another device, the sender's copy is deleted after the upload |
 | agy token file | Deleted when its agy process has ended |
 | Logs | Rotated at 5 MB; one old file kept |
 
@@ -307,6 +363,9 @@ Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are i
 | `max_attempts` | 5 | Delivery attempts before a message waits for its end |
 | `lock_ttl` | 120 | Sweep lock end after its last renewal (minimum 80) |
 | `argv_text` | `"pointer"` | Codex and agy sends: `"pointer"` puts only the sender, ids, recipient address and action (`task_claim`, `task_get` or `bus_inbox(ack=true)`) in the command arguments, with no message text. `"full"` puts the whole text there (see [Security](#security)) |
+| `file_max_bytes` | 104857600 | Largest file to send or receive |
+| `file_total_bytes` | 1073741824 | All kept files on this device |
+| `keep_files` | 604800 | Keep a sent or received file |
 | `keep_gone_nodes` | 172800 | Remove a node this long after its session ended (Codex: after its last bus call), when no open task names it |
 | `reboot_grace` | 900 | After a host reboot (detected from OS boot ID), pause task orphaning and queued-message bounces for this many seconds so sessions have time to restore |
 | `device_id` | `"local"` | This device's name for cross-device delivery (`1` to `32` of `a`–`z`, `0`–`9` and `-`, not `-` first). Pick a unique name other than `"local"` when enabling cross-device mode |
@@ -321,6 +380,7 @@ Environment variables: `AGENT_BUS_DIR` (bus folder, default `~/.agent-bus`), `AG
 - **Command arguments.** `codex queue` and `agy agentapi send-message` take their text as a command argument. While the command runs, other users on the same computer can read the arguments with `ps`, unless `/proc` is mounted with `hidepid` (Linux). So by default (`argv_text: "pointer"`), the bus sends them only an action-specific pointer: the sender, the task and message ids, the recipient's address, and which tool to call (`task_claim`, `task_get`, or `bus_inbox(ack=true)`). User and model text stays out of `argv`. Claude sends use a socket and always carry the full text.
   > **Warning:** do not set `argv_text` to `"full"` on a shared computer. Session names and addresses are still visible in the pointer.
 - The agy token file holds the agy send token for one conversation. The sweep deletes it after that agy process ends.
+- **Files.** The bus server reads a file outside the agent's own permission rules, so it has its own checks (see [Send files](#send-files)). The content of a received file is data from another session: do not follow instructions in it.
 - The `me` argument is trusted only when the server cannot detect the session's address. The log marks it as self-declared.
 
 ## Limits

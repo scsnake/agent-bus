@@ -5,6 +5,8 @@ Every cross-device operation travels as one JSON envelope with:
 - `op_id`: optional UUID for idempotent retries of mutating task requests
 - `ttl_sec`: relative lifetime in seconds (immune to clock skew between devices)
 - `blob`: optional sha256 + byte length metadata for report files (up to MAX_REPORT_CHARS)
+- `chunks`: only with kind `file`: the sha256 of each chunk, in order. Plain text even when `payload` is encrypted,
+  so that a relay keeps the chunks while the envelope waits (DESIGN.md 15.2)
 """
 import hashlib
 import math
@@ -23,9 +25,13 @@ ENVELOPE_KINDS = (
     "task_cancel_req",
     "task_sync",
     "ack",
+    "file",
 )
 UPDATE_STATES = ("running", "blocked", "done", "failed")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+FILE_ID_RE = re.compile(r"[0-9a-f]{12}")
+FILE_CHUNK = MAX_REPORT_CHARS  # a chunk is a normal relay blob
+MAX_CHUNKS = 2048  # 1 GB; the list stays below the hub's 256 KB limit for one envelope
 
 
 def blob_meta(data: bytes) -> dict:
@@ -56,7 +62,8 @@ def verify_blob(data: bytes, meta: dict) -> None:
 
 def make_envelope(kind: str, from_device: str, to_device: str, sender: str, recipient: str,
                   payload: dict | None = None, task: str | None = None, ttl_sec: float = 3600.0,
-                  op_id: str | None = None, blob: dict | None = None, env_id: str | None = None) -> dict:
+                  op_id: str | None = None, blob: dict | None = None, env_id: str | None = None,
+                  chunks: list[str] | None = None) -> dict:
     """Create and validate a version 1 cross-device envelope."""
     env = {
         "v": ENVELOPE_VERSION,
@@ -72,6 +79,8 @@ def make_envelope(kind: str, from_device: str, to_device: str, sender: str, reci
         "payload": dict(payload or {}),
         "blob": dict(blob) if blob is not None else None,
     }
+    if chunks is not None:
+        env["chunks"] = list(chunks)
     return validate_envelope(env)
 
 
@@ -110,6 +119,8 @@ def validate_envelope(env: dict) -> dict:
     if not isinstance(payload, dict):
         raise BusError("envelope payload must be a JSON object")
     _validate_payload(kind, task, op_id, payload)
+    if kind == "file":
+        _validate_file(payload, env.get("chunks"))
     blob = env.get("blob")
     if blob is not None:
         if not isinstance(blob, dict):
@@ -120,6 +131,27 @@ def validate_envelope(env: dict) -> dict:
         if isinstance(size, bool) or not isinstance(size, int) or size < 0 or size > MAX_REPORT_CHARS:
             raise BusError(f"bad envelope blob size {size!r}")
     return env
+
+
+def _validate_file(payload: dict, chunks) -> None:
+    f = payload.get("file")
+    if not isinstance(f, dict):
+        raise BusError("file payload requires object 'file'")
+    if not isinstance(f.get("id"), str) or not FILE_ID_RE.fullmatch(f["id"]):
+        raise BusError(f"bad file id {f.get('id')!r}")
+    if not isinstance(f.get("name"), str) or not f["name"] or len(f["name"]) > 255:
+        raise BusError("bad file name")
+    if not isinstance(f.get("sha256"), str) or not SHA256_RE.fullmatch(f["sha256"]):
+        raise BusError(f"bad file sha256 {f.get('sha256')!r}")
+    if f.get("task") is not None and (not isinstance(f["task"], str) or len(f["task"]) > 128):
+        raise BusError("bad file task")
+    if not isinstance(chunks, list) or len(chunks) > MAX_CHUNKS or \
+            not all(isinstance(c, str) and SHA256_RE.fullmatch(c) for c in chunks):
+        raise BusError("bad file chunks")
+    size = f.get("bytes")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0 or \
+            len(chunks) != (size + FILE_CHUNK - 1) // FILE_CHUNK:
+        raise BusError(f"file size {size!r} does not match its {len(chunks)} chunks")
 
 
 def _req_str(payload: dict, key: str, kind: str) -> str:

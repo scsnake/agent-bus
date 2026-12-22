@@ -186,6 +186,22 @@ What happens automatically:
 
 ---
 
+## Sending files between devices
+
+`bus file send` and the `files` parameter of the MCP tools work with `<device>/@<name>` addresses (README, "Send files").
+
+**Upgrade order:** upgrade the hub first, then each device. Restart the hub service and each sync daemon after its upgrade. A hub older than 0.3.0 deletes the chunks of a waiting file after about 1 hour, so a sender refuses to use it.
+
+| Relay | File limit | Who can read the content |
+|---|---|---|
+| HTTPS hub | 100 MB (`file_max_bytes`). The hub keeps at most 4 GB for all devices | The hub host |
+| Sync folder | 100 MB | Nobody else with `age` (default) |
+| Private Git | 5 MB: Git keeps every file in its history | Nobody else with `age` (default) |
+
+With `age`, the file name and content are encrypted. The relay can still see the number and size of the chunks and a SHA-256 of each chunk.
+
+---
+
 ## Security and reliability rules
 
 - **Local tokens never leave their device.** Claude `.key` files, `agy` CSRF tokens, and Codex sockets stay on their own host. Only bus envelopes cross the relay.

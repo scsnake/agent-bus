@@ -52,6 +52,13 @@ def _check_sender_device(auth_device: str, env: dict) -> None:
         raise BusError(f"envelope sender {sender!r} does not belong to authenticated device {auth_device!r}")
 
 
+MAX_BLOB_BYTES = 4 * 1024 ** 3  # all blobs of the hub: file chunks and reports
+
+
+class HubFull(BusError):
+    """The hub has no room for one more blob now."""
+
+
 class _HubInternalRelay(Relay):
     """In-process Relay adapter used by the hub's own authoritative task board."""
 
@@ -90,6 +97,7 @@ class HubStore:
         self.device_id = check_device_id(device_id)
         self.cleanup_interval = float(cleanup_interval)
         self.presence_ttl = float(presence_ttl)
+        self.max_blob_bytes = MAX_BLOB_BYTES
         self.root.mkdir(parents=True, exist_ok=True)
         oslayer.private_dir(self.root, top=True)
         (self.root / "blobs").mkdir(exist_ok=True)
@@ -185,6 +193,10 @@ class HubStore:
             raise BusError("blob sha256 mismatch")
         dst = self.root / "blobs" / f"{sha256}.bin"
         if not dst.exists():
+            with self._lock:
+                used = self.db.execute("SELECT COALESCE(SUM(bytes), 0) FROM hub_blobs").fetchone()[0]
+            if used + len(data) > self.max_blob_bytes:
+                raise HubFull(f"hub is full ({used} of {self.max_blob_bytes} bytes)")
             tmp = dst.with_name(f".{sha256}.tmp.{uuid.uuid4().hex[:8]}")
             tmp.write_bytes(data)
             if not oslayer.IS_WINDOWS:
@@ -192,7 +204,8 @@ class HubStore:
             oslayer.replace(tmp, dst)
         with self._lock:
             self.db.execute(
-                "INSERT OR IGNORE INTO hub_blobs (sha256, bytes, created_at) VALUES (?, ?, ?)",
+                "INSERT INTO hub_blobs (sha256, bytes, created_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(sha256) DO UPDATE SET created_at=excluded.created_at",  # a new grace time
                 (sha256, len(data), self.now()),
             )
         return {"sha256": sha256, "bytes": len(data)}
@@ -253,14 +266,17 @@ class HubStore:
                 "(SELECT device_id FROM hub_devices WHERE revoked_at IS NOT NULL)",
                 (now - self.presence_ttl,),
             ).rowcount
-            rows = self.db.execute("SELECT envelope FROM hub_envelopes").fetchall()
+            rows = self.db.execute("SELECT envelope, acked_at FROM hub_envelopes").fetchall()
             blob_rows = {r["sha256"]: r["created_at"] for r in self.db.execute("SELECT sha256, created_at FROM hub_blobs").fetchall()}
         keep_shas: set[str] = set()
         for r in rows:
             try:
-                blob = json.loads(r["envelope"]).get("blob")
+                env = json.loads(r["envelope"])
+                blob = env.get("blob")
                 if isinstance(blob, dict) and isinstance(blob.get("sha256"), str):
                     keep_shas.add(blob["sha256"])
+                if r["acked_at"] is None:  # the receiver acks a file when it has all of it
+                    keep_shas.update(env.get("chunks") or ())
             except ValueError:
                 pass
         deleted_blobs = 0

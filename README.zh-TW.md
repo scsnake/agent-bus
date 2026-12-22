@@ -178,6 +178,7 @@ agy：代理在 shell 工具中執行 `bus join` 時，也會一併儲存傳送�
 | `bus_send` | 傳一則短訊息（最多 4096 字元）給另一個工作階段。傳入 `wake=false`（CLI：`--no-wake`）可留作被動 FYI 放進收件匣，不喚醒閒置中的工作階段 |
 | `bus_inbox` | 列出給此工作階段、尚未確認的訊息。傳入 `ack=true` 可在同一次呼叫中讀取並標為已讀 |
 | `bus_ack` | 把訊息標為已讀 |
+| `file_get` | 取得訊息或任務所提檔案的本機路徑。見[傳送檔案](#傳送檔案) |
 | `task_create` | 為另一個工作階段建立任務並喚醒它。可選 `after`：須先完成的任務 id |
 | `task_get` | 讀取一個任務，內嵌最多 4 KB 的 `report` 與 `report_path`。已有報告時預設省略 `body`，傳入 `include_body=true`（CLI：`--full`）可一併回傳。建立者讀取時，相關回報會標為已讀 |
 | `task_list` | 列出任務（預設省略 `body`，只回傳 `body_chars`；傳入 `include_body=true` 可取得完整內容）。`mine=true`：只列你建立、被指派或持有的任務 |
@@ -191,6 +192,45 @@ agy：代理在 shell 工具中執行 `bus join` 時，也會一併儲存傳送�
 
 每個工具也接受 `me`，只在伺服器無法偵測工作階段位址時使用（Codex，或無法消歧的多對話 agy 程序）。為了節省 context token，MCP `tools/list` 會依代理回傳精簡後的 schema（Claude 會省略 `me` 與 shell 備用工具 `bus_join`、`bus_leave`、`bus_node`，因為 Claude 能自行偵測位址並在 shell 執行 `bus`），MCP `initialize` 也會回傳精簡的工作流程 `instructions`。
 
+### 傳送檔案
+
+工作階段可以把專案中的檔案傳給另一個工作階段，同一台或另一台裝置都可以：
+
+- **代理：** 在 `bus_send`、`task_create` 或 `task_update` 傳入 `files=["report.pdf"]`。接收端會在文字中看到檔案 id，再呼叫 `file_get(id)` 取得本機路徑。
+- **Shell：** `bus file send report.pdf server/@worker --note "請檢查"`、`bus file get <id> --to <資料夾>`、`bus file ls`。
+
+匯流排會立刻複製檔案，之後的修改不會影響已傳送的內容。跨裝置時，接收端離線期間由 hub 保存檔案。接收端會檢查整個檔案的 SHA-256。傳送端的 `bus file ls` 會顯示 `sending`、`sent`、`fetched`、`refused` 或 `expired`。
+
+規則：
+
+- 檔案必須在工作階段的專案（Git repo 或起始資料夾）中，或在 `send_dirs` 列出的資料夾中。
+- 匯流排拒絕資料夾、`.env`、金鑰，以及名稱含 "secret"、"password"、"credential" 的檔案，也拒絕指向專案外的連結。
+- 收到的檔案放在 `~/.agent-bus/files/<id>/`，沒有執行權限。匯流排不會開啟或解壓縮它們。
+- 上限：單檔 100 MB、保存的檔案合計 1 GB、每則訊息 20 個檔案、保存 7 天。Git 中繼上限 5 MB。
+
+在 `~/.agent-bus/config.json` 設定資料夾，請用完整路徑。`never_send` 一律優先：
+
+```json
+{"files": {"send_dirs": ["~/exports"], "never_send": ["~/work/patients"]}}
+```
+
+> **警告：** 這些規則能防止失誤，但不是沙箱。能執行 shell 命令的代理仍可用其他方式複製檔案。
+
+兩台裝置與 hub 都需要 agent-bus 0.3.0 以上。其中一方較舊時，傳送端會得到清楚的錯誤訊息。
+
+### 用 `$` 輸入工作階段名稱
+
+輸入 `$` 加上部分名稱來尋找工作階段，例如 `$phd-` 或 `$server/phd-`。
+
+- **Claude Code：** `bus-complete` mod 會在你輸入時顯示清單。選一列就會寫入真正的位址，例如 `server/@phd-lead`。在 Claude Code 中執行以下命令安裝：
+
+  ```
+  /plugin install bus-complete --marketplace scsnake/agent-bus
+  ```
+
+- **Codex 與 agy：** 不會顯示清單。按下 Enter 後，hook 會告訴代理這個名稱指的是誰。必須寫出裝置：`$server/phd-lead`。在 Codex 中，單獨的 `$name` 是 skill。見[代理 hooks](#代理-hooks選用)。
+- **Shell：** `bus complete '$server/phd-'`。
+
 ### 命令列
 
 同樣的功能也在 `bus` 命令中（`bus ...`）。預設寄件者是執行命令的代理工作階段的 `@name`（已加入匯流排時），否則是 `user:cli`。可用 `--as` 改。
@@ -202,6 +242,7 @@ bus task create codex:<thread> "Add tests" --body-file task.md
 bus send claude:<name> "Please check task 3"
 bus --as claude:<name> inbox    # 給該位址、尚未確認的訊息（加 --ack 一併標為已讀）
 bus --as claude:<name> ack <訊息 id>
+bus file send report.pdf server/@worker   # 另有 bus file get <id>、bus file ls
 bus sweep --dry-run             # 顯示清理程序會做什麼
 bus gc                          # 沒有對應任務的報告資料夾（試跑）
 bus doctor                      # 檢查設定、資料夾權限、bus.db、節點、計時器、各 CLI 與其匯流排設定
@@ -251,6 +292,20 @@ bus daemon install --apply      # 安裝背景同步常駐程式（systemd / lau
 ```
 
 非匯流排對話會直接輸出 `{}`，不會以寫入模式開啟資料庫。匯流排對話閒置時若無法被喚醒（多半發生在 Windows），每回合提醒一次執行 `bus agy-capture`，並透過 stdout 原子性注入尚未送達的佇列訊息，不經過命令參數。`bus doctor` 會檢查這項設定。
+
+#### Codex `UserPromptSubmit` hook
+
+這個 hook 會向代理說明提示中的 `$裝置/名稱`。把它加入 `~/.codex/config.toml`，啟動 Codex，並在 Codex 詢問時信任這個 hook：
+
+```toml
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "/home/you/.local/bin/bus hook prompt"
+timeout = 5
+```
+
+提示中沒有這種名稱時，它不輸出任何內容。同一個命令也能當作 Claude Code 的 `UserPromptSubmit` hook。在 agy 中，`bus hook agy-pre` 也會做這件事。
 
 ## 清理
 
@@ -307,6 +362,9 @@ bus daemon install --apply      # 安裝背景同步常駐程式（systemd / lau
 | `max_attempts` | 5 | 訊息改為等待到期前的傳送次數 |
 | `lock_ttl` | 120 | 清理鎖在最後一次續約後的有效時間（最小 80） |
 | `argv_text` | `"pointer"` | 傳給 Codex 與 agy 的內容：`"pointer"` 只在命令參數中放寄件者、編號、收件者位址與對應動作（`task_claim`、`task_get` 或 `bus_inbox(ack=true)`），不含訊息本文；`"full"` 放入全文（見[安全](#安全)） |
+| `file_max_bytes` | 104857600 | 可傳送或接收的單檔上限 |
+| `file_total_bytes` | 1073741824 | 本裝置保存的檔案合計上限 |
+| `keep_files` | 604800 | 已傳送或收到的檔案保留時間 |
 | `keep_gone_nodes` | 172800 | 節點的工作階段結束後（Codex：最後一次呼叫匯流排後）經過這段時間，且沒有未結束任務提到它，就移除 |
 | `reboot_grace` | 900 | 主機重開機後（依作業系統開機識別碼偵測），暫停任務孤立與佇列訊息退回這段時間，讓工作階段有時間恢復 |
 | `device_id` | `"local"` | 跨裝置傳送時本裝置的名稱（1 到 32 個 `a`–`z`、`0`–`9` 與 `-`，首字不可為 `-`）；開啟跨裝置時請選用 `"local"` 以外的唯一名稱 |
@@ -321,6 +379,7 @@ bus daemon install --apply      # 安裝背景同步常駐程式（systemd / lau
 - **命令參數。** `codex queue` 與 `agy agentapi send-message` 把文字當成命令參數。命令執行期間，同一台電腦的其他使用者可以用 `ps` 看到參數，除非 `/proc` 以 `hidepid` 掛載（Linux）。所以預設（`argv_text: "pointer"`）只傳一個依動作區分的指標給它們：寄件者、任務與訊息編號、收件者位址，以及該呼叫的工具（`task_claim`、`task_get` 或 `bus_inbox(ack=true)`），使用者與模型文字絕不出現在 `argv`。Claude 走 socket，一律傳送全文。
   > **警告：** 在共用電腦上不要把 `argv_text` 設為 `"full"`。指標中仍看得到工作階段名稱與位址。
 - agy token 檔存有一個對話的 agy 傳送 token。該 agy 程序結束後，清理程序會刪除它。
+- **檔案。** 匯流排伺服器讀取檔案時不受代理本身的權限規則限制，所以有自己的檢查（見[傳送檔案](#傳送檔案)）。收到的檔案內容是另一個工作階段的資料，不要照其中的指示行動。
 - 只有伺服器無法偵測工作階段位址時，才採用 `me` 參數，日誌會標記為自行宣告。
 
 ## 限制

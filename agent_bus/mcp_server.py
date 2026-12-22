@@ -22,6 +22,7 @@ from .store import Bus, BusError
 from .sweep import maybe_sweep
 
 ME = {"me": {"type": "string", "description": "Own address when undetected (Codex / multi-conv agy)."}}
+FILES = {"files": {"type": "array", "items": {"type": "string"}}}  # INSTRUCTIONS says what it takes
 TASK_ID = {"task_id": {"type": ["integer", "string"]}}
 CLAUDE_OMIT_TOOLS = frozenset(("bus_join", "bus_leave", "bus_node"))
 # Strictly read-only tools (zero DB writes or acks under any arguments) for agy 1.6.0+ auto-mode approval.
@@ -35,25 +36,28 @@ INSTRUCTIONS = (
     "- Report wake: call task_get(task_id) (returns state, note, inline report up to 4 KB, report_path; omits body when report exists; acks notices).\n"
     "- Plain message wake: call bus_inbox(ack=true) to read and ack in one call; reply with bus_send(to, text, task_id?, wake?). Pass wake=false for passive FYIs.\n"
     "- Orchestrator: call task_create(to, title, body, after?), then end your turn immediately; reports wake you.\n"
+    "- Files: pass files=[paths in your project] to send; file_get(id) gives the local path of one sent to you.\n"
     "- Pass me='@your-node' only when identity is unknown (Codex or multi-conversation agy)."
 )
 
 _TOOL_SPECS = [
     ("bus_whoami", "Show this session's bus address and node.", None, ()),
     ("bus_send", "Send message (<=4 KB) to @name or address (wake=false: passive FYI).",
-     {"to": {"type": "string"}, "text": {"type": "string"}, **TASK_ID, "wake": {"type": "boolean"}}, ("to", "text")),
+     {"to": {"type": "string"}, "text": {"type": "string"}, **TASK_ID, "wake": {"type": "boolean"}, **FILES},
+     ("to", "text")),
+    ("file_get", "Local path of a file that a message or task names by id.", {"id": {"type": "string"}}, ("id",)),
     ("bus_inbox", "List unread messages; ack=true reads and acks atomically.", {"ack": {"type": "boolean"}}, ()),
     ("bus_ack", "Mark one message read.", {"message_id": {"type": "string"}}, ("message_id",)),
     ("task_create", "Create a task and wake the worker (after: dependency task ids).",
      {"to": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"},
-      "after": {"type": "array", "items": {"type": "integer"}}}, ("to", "title")),
+      "after": {"type": "array", "items": {"type": "integer"}}, **FILES}, ("to", "title")),
     ("task_get", "Read task + report (<=4 KB), ack reports (include_body overrides).",
      {**TASK_ID, "include_body": {"type": "boolean"}}, ("task_id",)),
     ("task_list", "List tasks (summary; include_body for bodies; mine=true acks reports).",
      {"state": {"type": "string"}, "mine": {"type": "boolean"}, "include_body": {"type": "boolean"}}, ()),
     ("task_claim", "Claim a queued task, return its full body, and ack its wake.", TASK_ID, ("task_id",)),
     ("task_update", "Update a claimed task: state=running|blocked|done|failed, note, optional report.",
-     {**TASK_ID, "state": {"type": "string"}, "note": {"type": "string"}, "report": {"type": "string"}},
+     {**TASK_ID, "state": {"type": "string"}, "note": {"type": "string"}, "report": {"type": "string"}, **FILES},
      ("task_id", "state")),
     ("task_cancel", "Cancel a task you created and notify its worker.", {**TASK_ID, "note": {"type": "string"}},
      ("task_id",)),
@@ -207,14 +211,17 @@ class Server:
                     "node": {k: node[k] for k in ("name", "role", "lead", "label")} if node else None}
         if name == "bus_send":
             wake = True if args.get("wake") is None else bool(args["wake"])
-            return ops.send_message(b, me, args["to"], args["text"], task_id=args.get("task_id"), deliver=d, wake=wake)
+            return ops.send_message(b, me, args["to"], args["text"], task_id=args.get("task_id"), deliver=d, wake=wake,
+                                    paths=args.get("files"))
+        if name == "file_get":
+            return ops.get_file(b, me, args["id"])
         if name == "bus_inbox":
             return ops.inbox(b, me, ack=bool(args.get("ack")))
         if name == "bus_ack":
             return ops.ack(b, me, args["message_id"])
         if name == "task_create":
             return ops.create_task(b, me, args["to"], args["title"], args.get("body", ""), args.get("after") or (),
-                                   deliver=d)
+                                   deliver=d, paths=args.get("files"))
         if name == "task_get":
             return ops.read_task(b, me, args["task_id"], include_body=args.get("include_body"))
         if name == "task_list":
@@ -223,7 +230,8 @@ class Server:
         if name == "task_claim":
             return ops.claim_task(b, me, args["task_id"])
         if name == "task_update":
-            return ops.update_task(b, me, args["task_id"], args["state"], args.get("note", ""), args.get("report"), deliver=d)
+            return ops.update_task(b, me, args["task_id"], args["state"], args.get("note", ""), args.get("report"), deliver=d,
+                                   paths=args.get("files"))
         if name == "task_cancel":
             return ops.cancel_task(b, me, args["task_id"], args.get("note", ""), deliver=d)
         if name == "bus_list":

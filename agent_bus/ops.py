@@ -12,14 +12,15 @@ queued tasks whose start was never handled.
 import re
 from pathlib import Path
 
-from . import adapters, oslayer, servers
+from . import adapters, files, oslayer, servers
 from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, check_node_name, is_node,
                       is_remote_address, parse_address, parse_task_ref, routable, split_address)
 from .delivery import (CUT_MARK, attempt, native_address_of, native_model, node_cwd, node_model, node_state,
                        queue_message, send)
 from .store import (ACTIVE_TASK_STATES, FINAL_TASK_STATES, INLINE_REPORT_CHARS, MAX_MESSAGE_CHARS,
-                    MAX_TEAM_NAME_CHARS, Bus, BusError)
+                    MAX_TASK_BODY_CHARS, MAX_TEAM_NAME_CHARS, Bus, BusError)
 
+MAX_FILE_NOTE = 3500  # a task note with a file list: the creator's notice must not cut the file ids at its end
 NOTIFY_STATES = ("blocked", "done", "failed")
 INBOX_FIELDS = ("id", "sender", "task_id", "body", "state", "created_at", "expires_at")
 
@@ -74,7 +75,14 @@ def _hub_authority(bus: Bus) -> str | None:
     return None
 
 
-def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=None, wake: bool = True) -> dict:
+def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=None, wake: bool = True,
+                 paths=None) -> dict:
+    """paths: files to send with the message (DESIGN.md 15.2)."""
+    if paths:
+        who = caller(bus, who)
+        with files.attached(bus, who, _file_target(bus, to), paths, text, MAX_MESSAGE_CHARS,
+                            task=task_id) as (full, sent):
+            return {**send_message(bus, who, to, full, task_id=task_id, deliver=deliver, wake=wake), "files": sent}
     who = caller(bus, who)
     if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
         dev, local = parse_address(to, allow_device=True)
@@ -89,6 +97,16 @@ def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=N
         to = local
     m = send(bus, who, canonical(bus, check_address(to)), text, task_id=task_id, deliver=deliver, wake=wake)
     return {"id": m["id"], "state": m["state"], "error": m["error"]}
+
+
+def _file_target(bus: Bus, to: str) -> str:
+    """Refuse a bad or unknown local address before a file is copied. A remote one is checked by its device."""
+    if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
+        dev, local = parse_address(to, allow_device=True)
+        if dev != bus.settings.device_id:
+            return to
+        to = local
+    return canonical(bus, check_address(to))
 
 
 def inbox(bus: Bus, who: str, ack: bool = False) -> list[dict]:
@@ -201,11 +219,15 @@ def deliver_events(bus: Bus, events, deliver=None, gate=None) -> list[dict]:
     return out
 
 
-def create_task(bus: Bus, creator: str, to: str, title: str, body: str = "", after=(), deliver=None) -> dict:
+def create_task(bus: Bus, creator: str, to: str, title: str, body: str = "", after=(), deliver=None,
+                paths=None) -> dict:
     """The insert and the start (the reserved wake and its queued message, or the stuck mark) are one
     transaction: a crash or an error between them leaves no task that waits for the sweep to wake it.
     The delivery attempt comes after the commit, as for every change (DESIGN.md 7.6)."""
     creator = caller(bus, creator)
+    if paths:
+        with files.attached(bus, creator, _file_target(bus, to), paths, body, MAX_TASK_BODY_CHARS) as (full, sent):
+            return {**create_task(bus, creator, to, title, full, after, deliver=deliver), "files": sent}
     if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
         dev, local = parse_address(to, allow_device=True)
         if dev is not None and dev != bus.settings.device_id:
@@ -266,6 +288,10 @@ def _resolve_task_ref(bus: Bus, task_id) -> tuple[dict, bool]:
     return t, auth not in ("local", bus.settings.device_id)
 
 
+def get_file(bus: Bus, who: str, file_id: str) -> dict:
+    return files.get(bus, caller(bus, who), file_id)
+
+
 def claim_task(bus: Bus, who: str, task_id) -> dict:
     who = caller(bus, who)
     if isinstance(task_id, str) and "/" in task_id:
@@ -278,8 +304,13 @@ def claim_task(bus: Bus, who: str, task_id) -> dict:
 
 
 def update_task(bus: Bus, who: str, task_id, state: str, note: str = "", report: str | None = None,
-                deliver=None, if_updated_at: float | None = None) -> dict:
+                deliver=None, if_updated_at: float | None = None, paths=None) -> dict:
     who = caller(bus, who)
+    if paths:
+        t, _ = _resolve_task_ref(bus, task_id)
+        with files.attached(bus, who, t["creator"], paths, note, MAX_FILE_NOTE,
+                            task=t.get("global_id") or t["id"]) as (full, sent):
+            return {**update_task(bus, who, task_id, state, full, report, deliver, if_updated_at), "files": sent}
     if isinstance(task_id, str) and "/" in task_id:
         t, remote = _resolve_task_ref(bus, task_id)
         if remote:

@@ -12,6 +12,9 @@ TRIGGER = "$"
 LIMIT = 20
 # Lowercase only, as the names are: $HOME and $PATH never match a session.
 QUERY_RE = re.compile(r"(?:(?P<device>[a-z0-9][a-z0-9-]*)/)?@?(?P<name>[a-z0-9_-]*)")
+# In a sent prompt (Codex and agy have no popup for it). The device is required: Codex uses `$name` for skills.
+MENTION_RE = re.compile(r"(?<![\w$/])\$([a-z0-9][a-z0-9-]{0,31}/@?[a-z0-9_-]+)(?![\w/-]|\.\w)")
+MAX_MENTIONS = 5
 GONE = "gone"
 # Sessions that the bus can wake now come first (rank 0), then an unknown state (Codex), then an agy session
 # with no token, then a gone session.
@@ -65,3 +68,30 @@ def complete(bus: Bus, token: str, limit: int = LIMIT) -> list[dict]:
 def describe(row: dict) -> str:
     """The dim text beside a suggestion."""
     return " · ".join(str(x) for x in (row["kind"], row["role"], row["state"], row["cwd"]) if x)
+
+
+def mentions(text) -> list[str]:
+    """The `$device/name` tokens of a prompt, in order, each once. No bus: most prompts have none."""
+    return list(dict.fromkeys(MENTION_RE.findall(text)))[:MAX_MENTIONS] if isinstance(text, str) else []
+
+
+def explain(bus: Bus, tokens: list[str]) -> str:
+    """What the tokens mean, for the agent. A token whose device the bus does not know is left alone: it can be a
+    shell variable."""
+    out = []
+    known = {r["device"] for r in _rows(bus)}
+    for tok in tokens:
+        dev, _, name = tok.partition("/")
+        if dev not in known:
+            continue
+        found = complete(bus, tok)
+        exact = [r for r in found if r["name"] == name.lstrip("@")]
+        if exact or len(found) == 1:
+            r = (exact or found)[0]
+            out.append(f"${tok} is the bus session {r['address']} ({r['kind']}, {r['state']}).")
+        elif found:
+            out.append(f"${tok} matches these bus sessions: {', '.join(r['address'] for r in found)}. "
+                       f"Ask the user which one, if the prompt does not say it.")
+        else:
+            out.append(f"${tok}: no bus session has this name.")
+    return "[agent-bus] " + " ".join(out) if out else ""

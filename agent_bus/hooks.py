@@ -1,4 +1,5 @@
 """Claude Code hooks for bus workers (DESIGN.md 7.12): a worker must not wait on the user.
+Also `agy-pre` (12.2) and `prompt` (15.1: `$device/name` in a prompt, for Codex and Claude Code).
 
 Run as `bus hook pretool` (PreToolUse, matcher AskUserQuestion) and `bus hook stop` (Stop). Both read the
 hook JSON on stdin. Neither may break the session: any error is logged and the hook exits 0 with no output.
@@ -26,6 +27,7 @@ import time
 import traceback
 from pathlib import Path
 
+from . import complete
 from .adapters import agy, claude
 from .address import TARGET_RE, routable
 from .ops import deliver_hook, update_task
@@ -288,6 +290,15 @@ def agy_pre(bus: Bus | None, data: dict, plan=None) -> tuple[dict, Bus | None]:
     return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts)}}]}, bus
 
 
+def mention_text(bus: Bus | None, prompt) -> tuple[str, Bus | None]:
+    """The explanation of `$device/name` in a prompt, or "". Opens the bus only when the prompt has such a token."""
+    tokens = complete.mentions(prompt)
+    if not tokens or (bus is None and not (bus_dir() / "bus.db").exists()):
+        return "", bus
+    bus = bus or Bus()
+    return complete.explain(bus, tokens), bus
+
+
 def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
     """Entry for `bus hook <kind>`. Always exit 0: a hook error must never stop the session.
     A Bus that this function opens, it closes (also after an error); the caller closes its own."""
@@ -310,9 +321,22 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
             if plan:
                 b = b or Bus()
                 stop(b, data, deliver=deliver, plan=plan)
+        elif kind == "prompt":
+            text, b = mention_text(b, data.get("prompt"))
+            if text:
+                stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                                "additionalContext": text}}, ensure_ascii=False) + "\n")
         elif kind == "agy-pre":
             plan = agy_pre_plan(data, b)
             out, b = agy_pre(b, data, plan=plan) if plan else ({}, b)
+            if data.get("invocationNum", 0) == 0:  # the first model call of a turn
+                try:
+                    text, b = mention_text(b, data.get("lastUserInput"))
+                except Exception as e:  # `out` can hold messages that are marked as delivered: always write it
+                    text = ""
+                    b.log("hook_error", kind=kind, error=str(e)[:300]) if b else None
+                if text:
+                    out = {"injectSteps": [*out.get("injectSteps", ()), {"systemMessage": {"systemMessage": text}}]}
             stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
     except Exception as e:  # never break the session
         if kind == "agy-pre":

@@ -70,6 +70,10 @@ class Settings:
     # Keep the last record of an offline device's sessions this long, and a lead change for its workers.
     keep_remote_sessions: float = 7 * 86400
     outbox_retry_after: float = 120
+    # File sending (DESIGN.md 15.2): one file, all kept copies on this device, and how long a copy is kept.
+    file_max_bytes: int = 100 * 1024 * 1024
+    file_total_bytes: int = 1024 ** 3
+    keep_files: float = 7 * 86400
 
     @classmethod
     def load(cls, root: Path) -> "Settings":
@@ -900,7 +904,7 @@ class Bus:
         now = self.now()
         rows = self.db.execute(
             "SELECT * FROM outbox WHERE state='queued' AND next_try_at <= ? AND expires_at >= ?"
-            " ORDER BY created_at LIMIT ?",
+            " ORDER BY created_at, rowid LIMIT ?",  # rowid: a file goes before the message that names it
             (now, now, int(limit)),
         ).fetchall()
         out = []
@@ -1099,6 +1103,30 @@ CREATE TABLE IF NOT EXISTS remote_sessions (
     updated_at REAL NOT NULL,
     expires_at REAL NOT NULL,
     PRIMARY KEY (device, address)
+);
+CREATE TABLE IF NOT EXISTS files (
+    id TEXT PRIMARY KEY,
+    direction TEXT NOT NULL,
+    device TEXT,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    name TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    chunks TEXT NOT NULL DEFAULT '[]',
+    done INTEGER NOT NULL DEFAULT 0,
+    task TEXT,
+    state TEXT NOT NULL,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS file_wants (
+    id TEXT NOT NULL,
+    who TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (id, who)
 );
 CREATE TABLE IF NOT EXISTS relay_cursors (
     relay TEXT PRIMARY KEY,

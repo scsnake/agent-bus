@@ -773,6 +773,9 @@ def test_xd9_offline_worker_learns_lead_changes_when_it_returns(tmp_path):
         def ack(self, ids):
             self.store.ack(self.device, ids)
 
+        def file_limit(self):
+            return None
+
         def publish_presence(self, rec):
             self.store.publish_presence(self.device, rec)
 

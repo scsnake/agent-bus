@@ -11,7 +11,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import ops
+from . import files, ops
 from .servers import RECONNECT
 from .delivery import shell_identity, shell_native
 from .oslayer import check_platform
@@ -36,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--task")
     s.add_argument("--no-wake", dest="wake", action="store_false", default=True,
                    help="store as passive FYI in recipient inbox without waking an idle session")
+    s.add_argument("--file", action="append", default=[], metavar="PATH", help="send this file too (repeat for more)")
     s = sub.add_parser("inbox", help="unacknowledged messages to --as")
     s.add_argument("--ack", action="store_true", help="mark the returned messages as read")
     s = sub.add_parser("ack", help="acknowledge a message to --as (after you acted on it)")
@@ -108,6 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--body", default="")
     c.add_argument("--body-file", type=Path)
     c.add_argument("--after", type=int, nargs="+", default=[], help="task ids that must be done first")
+    c.add_argument("--file", action="append", default=[], metavar="PATH", help="send this file too (repeat for more)")
     g = t.add_parser("get")
     g.add_argument("id")
     g.add_argument("--full", dest="include_body", action="store_true", default=None,
@@ -123,6 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("state", choices=("running", "blocked", "done", "failed"))
     u.add_argument("--note", default="")
     u.add_argument("--report-file", type=Path)
+    u.add_argument("--file", action="append", default=[], metavar="PATH", help="send this file too (repeat for more)")
     x = t.add_parser("cancel")
     x.add_argument("id")
     x.add_argument("--note", default="")
@@ -131,14 +134,25 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("to")
     x.add_argument("--force", action="store_true")
 
+    f = sub.add_parser("file", help="send a file to a session, get one, or list them").add_subparsers(dest="fcmd",
+                                                                                                     required=True)
+    x = f.add_parser("send", help="copy a file of this project to a session and wake it")
+    x.add_argument("path")
+    x.add_argument("to")
+    x.add_argument("--note", default="")
+    x.add_argument("--task")
+    x = f.add_parser("get", help="the local path of a file that was sent; --to copies it into a folder")
+    x.add_argument("id")
+    x.add_argument("--to", metavar="DIR", help="an existing folder; a file with the same name there is never replaced")
+    f.add_parser("ls", help="files sent and received, newest first")
     w = sub.add_parser("sweep", help="run the automatic sweep now (end and delete records past their end time)")
     w.add_argument("--dry-run", action="store_true")
     w.add_argument("--quiet", action="store_true", help="print nothing (for an OS timer)")
     tm = sub.add_parser("timer", help="optional OS timer that runs the sweep every minute. Dry run unless --apply")
     tm.add_argument("action", choices=("install", "uninstall", "status"))
     tm.add_argument("--apply", action="store_true")
-    hk = sub.add_parser("hook", help="hooks for bus sessions (Claude Code pretool/stop, agy agy-pre): reads JSON on stdin; always exits 0")
-    hk.add_argument("kind", choices=("pretool", "stop", "agy-pre"))
+    hk = sub.add_parser("hook", help="hooks for bus sessions (Claude Code pretool/stop, agy agy-pre, Codex prompt): reads JSON on stdin; always exits 0")
+    hk.add_argument("kind", choices=("pretool", "stop", "agy-pre", "prompt"))
     sub.add_parser("agy-capture", help="agy only: register this agy conversation (run from the agy agent's shell tool)")
     s = sub.add_parser("doctor", help="check this device's bus: settings, folder access, bus.db, nodes, timer, the "
                                       "CLIs and their bus setup. Exit 1 when a check fails")
@@ -518,6 +532,11 @@ def auto_sender(b: Bus) -> str:
     return f"@{node['name']}" if node else "user:cli"
 
 
+def _here(paths) -> list[str]:
+    """Paths as the shell means them: from its folder, not from the folder where the session started."""
+    return [os.path.abspath(os.path.expanduser(p)) for p in paths]
+
+
 def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
     a = build_parser().parse_args(argv)
     if a.cmd == "hook":  # before Bus(): the hook handles its own errors and must never fail the session
@@ -635,7 +654,21 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         elif a.cmd == "status":
             out(ops.status(b))
         elif a.cmd == "send":
-            out(ops.send_message(b, who, a.to, a.text, task_id=_task_ref(a.task), deliver=deliver, wake=a.wake))
+            out(ops.send_message(b, who, a.to, a.text, task_id=_task_ref(a.task), deliver=deliver, wake=a.wake,
+                                 paths=_here(a.file)))
+        elif a.cmd == "file":
+            if a.fcmd == "send":
+                out(ops.send_message(b, who, a.to, a.note or "I send you a file.", task_id=_task_ref(a.task),
+                                     deliver=deliver, paths=_here([a.path])))
+            elif a.fcmd == "ls":
+                out(files.rows(b))
+            else:
+                r = ops.get_file(b, who, a.id)
+                if a.to:
+                    if "path" not in r:
+                        raise BusError(f"file {a.id} is not here: its state is {r['state']}")
+                    r["copied_to"] = str(files.copy_to(r, a.to))
+                out(r)
         elif a.cmd == "inbox":
             out(ops.inbox(b, who, ack=a.ack))
         elif a.cmd == "ack":
@@ -643,7 +676,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         elif a.cmd == "task":
             if a.tcmd == "create":
                 body = a.body_file.read_text(encoding="utf-8") if a.body_file else a.body
-                out(ops.create_task(b, who, a.to, a.title, body, a.after, deliver=deliver))
+                out(ops.create_task(b, who, a.to, a.title, body, a.after, deliver=deliver, paths=_here(a.file)))
             elif a.tcmd == "get":
                 out(ops.read_task(b, who, _task_ref(a.id), include_body=a.include_body))
             elif a.tcmd == "list":
@@ -652,7 +685,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
                 out(ops.claim_task(b, who, _task_ref(a.id)))
             elif a.tcmd == "update":
                 report = a.report_file.read_text(encoding="utf-8") if a.report_file else None
-                out(ops.update_task(b, who, _task_ref(a.id), a.state, a.note, report, deliver=deliver))
+                out(ops.update_task(b, who, _task_ref(a.id), a.state, a.note, report, deliver=deliver, paths=_here(a.file)))
             elif a.tcmd == "cancel":
                 out(ops.cancel_task(b, who, _task_ref(a.id), a.note, deliver=deliver))
             elif a.tcmd == "reassign":
