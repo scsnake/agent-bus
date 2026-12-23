@@ -5,7 +5,7 @@ address kind, so it does not change when a CLI is added.
 """
 import sqlite3
 
-from . import adapters
+from . import adapters, oslayer
 from .address import check_address, header, is_node, split_address
 from .store import MAX_MESSAGE_CHARS, Bus, BusError
 
@@ -167,6 +167,35 @@ def shell_identity(bus: Bus, env=None, chain=None, allow_subagent: bool = False)
         if slot:
             ident = {**ident, "term_slot": slot}
     return ident
+
+
+AGENT_SHELL_ENV = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_LS_ADDRESS",
+)
+
+
+def in_agent_shell(env=None, chain=None) -> bool:
+    """True when this command runs inside an agent session's shell, or when detection is inconclusive."""
+    import os
+    env = os.environ if env is None else env
+    if any(env.get(k) for k in AGENT_SHELL_ENV):
+        return True
+    chain = oslayer.parent_chain() if chain is None else chain
+    if not chain:
+        return True  # fail closed when parent processes cannot be inspected
+    for _, comm in chain:
+        if comm.rsplit("/", 1)[-1].lower() in ("claude", "codex", "agy", "antigravity"):
+            return True
+    try:
+        adapters.shell_session(chain)
+    except BusError:
+        return False
+    return True
 
 
 def shell_native(env=None, chain=None) -> tuple[str, str] | None:

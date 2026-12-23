@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import files, ops
 from .servers import RECONNECT
-from .delivery import shell_identity, shell_native
+from .delivery import in_agent_shell, shell_identity, shell_native
 from .oslayer import check_platform
 from .store import Bus, BusError
 from .sweep import gc, maybe_sweep, run_sweep
@@ -537,6 +537,31 @@ def _here(paths) -> list[str]:
     return [os.path.abspath(os.path.expanduser(p)) for p in paths]
 
 
+def _can_prompt_outside() -> bool:
+    """True only when a human runs `bus` on a real terminal, not inside an agent shell or pipe."""
+    return not in_agent_shell() and sys.stdin.isatty() and sys.stderr.isatty()
+
+
+def _confirm_outside(real: Path, to: str) -> bool:
+    size = files.size_text(real.stat().st_size)
+    target = f" to {to}" if to else ""
+    print(f"bus: {str(real)!r} is outside the project folder and files.send_dirs.", file=sys.stderr)
+    print(f"Send {real.name!r} ({size}){target}? [y/N] ", end="", file=sys.stderr, flush=True)
+    try:
+        ans = sys.stdin.readline()
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return False
+    return ans.strip().casefold() in ("y", "yes")
+
+
+def _cli_files(raw_paths: list[str]):
+    if not raw_paths:
+        return []
+    confirm = _confirm_outside if _can_prompt_outside() else None
+    return files.Outgoing(_here(raw_paths), None, confirm_outside=confirm, use_caller_cwd=True)
+
+
 def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
     a = build_parser().parse_args(argv)
     if a.cmd == "hook":  # before Bus(): the hook handles its own errors and must never fail the session
@@ -661,11 +686,11 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             out(ops.status(b))
         elif a.cmd == "send":
             out(ops.send_message(b, who, a.to, a.text, task_id=_task_ref(a.task), deliver=deliver, wake=a.wake,
-                                 paths=_here(a.file)))
+                                 paths=_cli_files(a.file)))
         elif a.cmd == "file":
             if a.fcmd == "send":
                 out(ops.send_message(b, who, a.to, a.note or "I send you a file.", task_id=_task_ref(a.task),
-                                     deliver=deliver, paths=_here([a.path])))
+                                     deliver=deliver, paths=_cli_files([a.path])))
             elif a.fcmd == "ls":
                 out(files.rows(b))
             else:
@@ -682,7 +707,8 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         elif a.cmd == "task":
             if a.tcmd == "create":
                 body = a.body_file.read_text(encoding="utf-8") if a.body_file else a.body
-                out(ops.create_task(b, who, a.to, a.title, body, a.after, deliver=deliver, paths=_here(a.file)))
+                out(ops.create_task(b, who, a.to, a.title, body, a.after, deliver=deliver,
+                                    paths=_cli_files(a.file)))
             elif a.tcmd == "get":
                 out(ops.read_task(b, who, _task_ref(a.id), include_body=a.include_body))
             elif a.tcmd == "list":
@@ -691,7 +717,8 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
                 out(ops.claim_task(b, who, _task_ref(a.id)))
             elif a.tcmd == "update":
                 report = a.report_file.read_text(encoding="utf-8") if a.report_file else None
-                out(ops.update_task(b, who, _task_ref(a.id), a.state, a.note, report, deliver=deliver, paths=_here(a.file)))
+                out(ops.update_task(b, who, _task_ref(a.id), a.state, a.note, report, deliver=deliver,
+                                    paths=_cli_files(a.file)))
             elif a.tcmd == "cancel":
                 out(ops.cancel_task(b, who, _task_ref(a.id), a.note, deliver=deliver))
             elif a.tcmd == "reassign":

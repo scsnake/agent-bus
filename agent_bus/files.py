@@ -19,6 +19,7 @@ import stat
 import time
 import unicodedata
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +37,7 @@ MAX_NAME = 120
 BUDGET = 5.0  # seconds of chunk transfer in one daemon cycle and direction: messages must not wait for large files
 PART = ".part"
 NO_PROJECT = "the folder of this session is not known: run `bus join` in its shell first"
+HOME_NOT_PROJECT = "the home folder is not a project folder"
 
 # Matched without case against each part of the path below the allowed folder, and against the name given.
 SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", "*.keystore", "*.jks", "id_rsa*",
@@ -117,7 +119,8 @@ def _secret(parts) -> str | None:
     return None
 
 
-def check_source(bus: Bus, path: str, cwd: str | os.PathLike | None) -> Path:
+def check_source(bus: Bus, path: str, cwd: str | os.PathLike | None,
+                 confirm_outside: Callable[[Path, str], bool] | None = None, to: str = "") -> Path:
     """The real path of a file that this session may send, or BusError with the reason."""
     send_dirs, never = _config(bus)
     given = Path(os.path.expanduser(path))
@@ -139,7 +142,14 @@ def check_source(bus: Bus, path: str, cwd: str | os.PathLike | None) -> Path:
     root = project_root(cwd) if cwd is not None else None
     below = [b for b in (_below(real, d) for d in (*([root] if root else []), *send_dirs)) if b is not None]
     if not below:
-        raise BusError(f"cannot send {path!r}: it is not in this session's project folder ({root or NO_PROJECT}). "
+        if confirm_outside is not None:
+            bad = _secret((given.name, *real.parts[1:]))
+            if bad:
+                raise BusError(f"cannot send {path!r}: {bad!r} looks like a key or a secret")
+            if confirm_outside(real, to):
+                return real
+        why = root if root is not None else (NO_PROJECT if cwd is None else HOME_NOT_PROJECT)
+        raise BusError(f"cannot send {path!r}: it is not in this session's project folder ({why}). "
                        f"The user can add its folder to files.send_dirs in {bus.root / 'config.json'}")
     bad = _secret((given.name, *min(below, key=lambda b: len(b.parts)).parts)) or \
         next((p for p in real.parts if p.casefold() in SECRET_DIRS), None)
@@ -256,10 +266,13 @@ def _check_peer(bus: Bus, device: str, size: int, name: str) -> None:
 
 @dataclass
 class Outgoing:
-    """Paths from an MCP call, with the project folder of the session that the server itself verified. None: not
-    verified, so only send_dirs count. The `me` argument is not proof: a model writes it."""
+    """Paths from a call, with the project folder that the caller verified. None: not verified, so only
+    send_dirs count. The `me` argument is not proof: a model writes it.
+    confirm_outside and use_caller_cwd are CLI-only; MCP leaves both at their defaults."""
     paths: list
     cwd: str | None
+    confirm_outside: Callable[[Path, str], bool] | None = None
+    use_caller_cwd: bool = False
 
 
 class Batch:
@@ -301,8 +314,15 @@ def lines(sent: list[dict]) -> str:
 def staged(bus: Bus, who: str, to: str, paths, text: str, limit: int, task: str | int | None = None):
     """Copy the files, then give (the text with its file lines, the Batch to commit). After an error, the copies
     that were not committed are deleted."""
+    confirm = None
     if isinstance(paths, Outgoing):
-        paths, cwd = paths.paths, paths.cwd
+        confirm = paths.confirm_outside
+        if paths.use_caller_cwd:
+            node = bus.node(who[1:]) if is_node(who) else None
+            cwd = (node or {}).get("cwd") or os.getcwd()
+        else:
+            cwd = paths.cwd
+        paths = paths.paths
     else:
         node = bus.node(who[1:]) if is_node(who) else None
         cwd = (node or {}).get("cwd") or os.getcwd()
@@ -313,7 +333,7 @@ def staged(bus: Bus, who: str, to: str, paths, text: str, limit: int, task: str 
     try:
         if paths:
             try:
-                _stage(bus, who, to, paths, cwd, None if task is None else str(task), items)
+                _stage(bus, who, to, paths, cwd, None if task is None else str(task), items, confirm=confirm)
             except OSError as e:  # not readable, gone since the check, or the disk is full
                 raise BusError(f"cannot copy a file to send: {e}") from None
             text = (text or "") + lines(items)
@@ -327,7 +347,8 @@ def staged(bus: Bus, who: str, to: str, paths, text: str, limit: int, task: str 
         raise
 
 
-def _stage(bus: Bus, who: str, to: str, paths: list, cwd: str | None, task: str | None, items: list[dict]) -> None:
+def _stage(bus: Bus, who: str, to: str, paths: list, cwd: str | None, task: str | None, items: list[dict],
+           confirm: Callable[[Path, str], bool] | None = None) -> None:
     if len(paths) > MAX_FILES:
         raise BusError(f"too many files ({len(paths)} > {MAX_FILES}): send an archive")
     if not all(isinstance(p, str) and p for p in paths):
@@ -336,7 +357,7 @@ def _stage(bus: Bus, who: str, to: str, paths: list, cwd: str | None, task: str 
     if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
         dev, _ = parse_address(to, allow_device=True)
         dev = None if dev == bus.settings.device_id else dev
-    sources = [check_source(bus, p, cwd) for p in paths]  # all of them, before the first copy
+    sources = [check_source(bus, p, cwd, confirm_outside=confirm, to=to) for p in paths]  # all of them, before the first copy
     for src in sources:
         name, size = safe_name(src.name), src.stat().st_size
         _check_room(bus, size, repr(name), staged=sum(r["bytes"] for r in items))

@@ -271,9 +271,113 @@ def test_f_home_is_not_a_project(pair, tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / "work").mkdir(parents=True)
     (home / ".git").mkdir()  # a dotfiles repository in the home folder
+    (home / "note.txt").write_text("hi")
     monkeypatch.setattr(files.oslayer, "user_home", lambda: home)
     assert files.project_root(home) is None and files.project_root(tmp_path) is None
     assert files.project_root(home / "work") == Path(os.path.realpath(home / "work"))
+    # Error message explains home is not a project instead of asking to run `bus join`.
+    with pytest.raises(BusError, match="home folder is not a project folder"):
+        files.check_source(pair, str(home / "note.txt"), home)
+
+
+def test_f_cli_tty_interactive_outside_override(pair, outbox, proj, tmp_path, monkeypatch, capsys):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    doc = outside / "ballot.json"
+    doc.write_text('{"ok": true}')
+    secret = outside / ".env"
+    secret.write_text("API_KEY=123")
+    blocked_dir = tmp_path / "private"
+    blocked_dir.mkdir()
+    blocked_file = blocked_dir / "patient.txt"
+    blocked_file.write_text("phi")
+    write_config(pair, never_send=[str(blocked_dir)])
+
+    class FakeTTY:
+        def __init__(self, answer="", tty=True):
+            self._answer, self._tty, self.buf = answer, tty, []
+
+        def isatty(self):
+            return self._tty
+
+        def readline(self):
+            return self._answer
+
+        def write(self, s):
+            self.buf.append(s)
+            return len(s)
+
+        def flush(self):
+            pass
+
+    # Non-TTY CLI refuses without prompting.
+    monkeypatch.setattr(cli, "in_agent_shell", lambda: False)
+    monkeypatch.setattr(cli.sys, "stdin", FakeTTY("y\n", tty=False))
+    monkeypatch.setattr(cli.sys, "stderr", FakeTTY(tty=False))
+    assert cli.run(["file", "send", str(doc), "@w1"], bus=pair, deliver=outbox) == 1
+    assert files.rows(pair) == []
+
+    # Agent shell refuses even on a TTY and even when session ID is missing (shell_native() is None).
+    from agent_bus import delivery
+    monkeypatch.setattr(cli, "shell_native", lambda: None)
+    assert delivery.in_agent_shell(env={}, chain=[]) is True  # inconclusive parent chain fails closed
+    assert delivery.in_agent_shell(env={"CLAUDECODE": "1"}, chain=[(10, "zsh")]) is True
+    assert delivery.in_agent_shell(env={}, chain=[(10, "zsh"), (20, "/usr/bin/claude")]) is True
+    assert delivery.in_agent_shell(env={}, chain=[(10, "zsh"), (20, "codex")]) is True
+    assert delivery.in_agent_shell(env={}, chain=[(10, "zsh"), (1, "launchd")]) is False
+    monkeypatch.setattr(delivery.oslayer, "parent_chain", lambda: [(10, "zsh"), (20, "codex")])
+    monkeypatch.setattr(cli, "in_agent_shell", lambda: delivery.in_agent_shell(env={}))
+    monkeypatch.setattr(cli.sys, "stdin", FakeTTY("y\n", tty=True))
+    monkeypatch.setattr(cli.sys, "stderr", FakeTTY(tty=True))
+    assert cli.run(["file", "send", str(doc), "@w1"], bus=pair, deliver=outbox) == 1
+    assert files.rows(pair) == []
+
+    # Human on TTY declining ('n' or empty Enter) refuses.
+    monkeypatch.setattr(cli, "in_agent_shell", lambda: False)
+    for ans in ("n\n", "\n"):
+        monkeypatch.setattr(cli.sys, "stdin", FakeTTY(ans, tty=True))
+        monkeypatch.setattr(cli.sys, "stderr", FakeTTY(tty=True))
+        assert cli.run(["file", "send", str(doc), "@w1"], bus=pair, deliver=outbox) == 1
+    assert files.rows(pair) == []
+
+    # Human on TTY confirming ('y') succeeds for normal outside file.
+    capsys.readouterr()
+    monkeypatch.setattr(cli.sys, "stdin", FakeTTY("y\n", tty=True))
+    monkeypatch.setattr(cli.sys, "stderr", FakeTTY(tty=True))
+    assert cli.run(["file", "send", str(doc), "@w1"], bus=pair, deliver=outbox) == 0
+    sent = json.loads(capsys.readouterr().out)["files"]
+    assert len(sent) == 1 and sent[0]["name"] == "ballot.json"
+
+    # Secrets and never_send are still refused without prompting even on a human TTY.
+    prompted = []
+    monkeypatch.setattr(cli, "_confirm_outside", lambda *a: prompted.append(a) or True)
+    monkeypatch.setattr(cli.sys, "stdin", FakeTTY("y\n", tty=True))
+    monkeypatch.setattr(cli.sys, "stderr", FakeTTY(tty=True))
+    assert cli.run(["file", "send", str(secret), "@w1"], bus=pair, deliver=outbox) == 1
+    assert cli.run(["file", "send", str(blocked_file), "@w1"], bus=pair, deliver=outbox) == 1
+    assert prompted == []
+
+    # MCP never sets confirm_outside even if stdin/stderr are TTY.
+    srv = Server(bus=pair, agent="claude", deliver=outbox)
+    assert srv.outgoing([str(doc)]).confirm_outside is None
+    assert srv.outgoing([str(doc)]).use_caller_cwd is False
+    r = srv.handle({"method": "tools/call", "params": {
+        "name": "bus_send", "arguments": {"to": "@w1", "text": "x", "files": [str(doc)]}}})
+    assert r["isError"] and "not in this session's project" in r["content"][0]["text"]
+
+
+def test_f_cli_native_sender_uses_registered_project(pair, outbox, proj, tmp_path, monkeypatch):
+    """--as codex:<id> resolves to @w1 before selecting the project folder, not os.getcwd()."""
+    other = tmp_path / "other_proj"
+    (other / ".git").mkdir(parents=True)
+    (other / "foreign.txt").write_text("secret-ish")
+    monkeypatch.chdir(other)
+    monkeypatch.setattr(cli, "in_agent_shell", lambda: True)
+    # File in the current directory (other_proj) is rejected because @w1's project is `proj`.
+    assert cli.run(["--as", "codex:t1", "file", "send", "foreign.txt", "@boss"], bus=pair, deliver=outbox) == 1
+    # File in @w1's registered project (`proj`) succeeds without prompting.
+    assert cli.run(["--as", "codex:t1", "file", "send", str(proj / "report.pdf"), "@boss"],
+                   bus=pair, deliver=outbox) == 0
 
 
 @posix_only
