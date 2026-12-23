@@ -600,6 +600,18 @@ def test_m_model_readers(tmp_path, monkeypatch, bus):
     con.close()
     assert agy.model_native(bus, "c-1") == "~gemini-4-neon-low" and agy.model_native(bus, "c-2") is None
 
+    for cid, payload, expected in (
+        ("c-helium", b"\x0agemini-3.5-flash-lite\x12gemini-helium-tiered-xhigh\x1agemini-helium-high", "~gemini-helium-high"),
+        ("c-claude", b"\x0agemini-4-hydrogen-tiered-high\x12claude-opus-5-5-high", "~claude-opus-5-5-high"),
+        ("c-orch", b"\x0agemini-helium-tiered-xhigh\x12gemini-pro-orchestrator-neon", "~gemini-pro-orchestrator-neon"),
+    ):
+        con = sqlite3.connect(conv / f"{cid}.db")
+        con.execute("CREATE TABLE executor_metadata (idx INTEGER, data BLOB)")
+        con.execute("INSERT INTO executor_metadata VALUES (0, ?)", (payload,))
+        con.commit()
+        con.close()
+        assert agy.model_native(bus, cid) == expected
+
 
 def test_m_ls_shows_the_model(group, outbox, monkeypatch, capsys):
     monkeypatch.setattr(delivery, "node_model", lambda bus, n: {"boss": "claude-opus-5-5 high"}.get(n["name"]))

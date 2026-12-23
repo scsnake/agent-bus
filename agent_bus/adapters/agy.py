@@ -426,10 +426,15 @@ def process_running(native_id: str, procs=None, files_of=None) -> int | None:
 # ---------- the model of a session (bus ls; DESIGN.md 11.12) ----------
 
 # The conversation database keeps the model only inside protobuf blobs. executor_metadata lists a fixed set of
-# internal tiers and the selected model: the first id with a plain effort suffix (gemini-4-neon-low).
-# gen_metadata is not used: it also holds the conversation text, which can name any model. Not documented:
-# best effort, shown with a "~".
-AGY_MODEL_RE = rb"gemini-[0-9.]+-[a-z]+-(?:low|medium|high|xhigh)\b"
+# internal tiers (e.g. gemini-3.5-flash-lite, gemini-4-hydrogen-tiered-high, gemini-helium-tiered-xhigh) and the
+# selected model: the first id with a plain effort suffix (gemini-4-neon-low, gemini-helium-high,
+# claude-opus-5-5-high) or orchestrator id. gen_metadata is not used: it also holds the conversation text, which
+# can name any model. Not documented: best effort, shown with a "~".
+AGY_MODEL_RE = (
+    rb"(?:gemini-(?:[0-9.]+-)?(?!tiered\b)[a-z]+-(?:low|medium|high|xhigh)"
+    rb"|gemini-pro-orchestrator(?:-neon)?"
+    rb"|claude-[a-z]+-[0-9]+(?:-[0-9]+)*-(?:low|medium|high|xhigh))\b"
+)
 
 
 def _agy_cli_dirs() -> list[Path]:
