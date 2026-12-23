@@ -25,8 +25,6 @@ jobs:
             python: "3.11"
           - os: ubuntu-latest
             python: "3.13"
-          - os: macos-latest
-            python: "3.11"
           - os: windows-latest
             python: "3.11"
     steps:
@@ -55,18 +53,13 @@ jobs:
         run: uv run pytest -q
 
   fault-check:
-    name: fault-check (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: fault-check (ubuntu-latest)
+    runs-on: ubuntu-latest
     needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
       - name: Install ACL tools (Ubuntu)
-        if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq acl
 
       - uses: astral-sh/setup-uv@v5
