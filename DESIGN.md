@@ -1270,7 +1270,7 @@ Changed on 2026-12-22: servers refresh themselves on macOS and Linux (16).
 |---|---|---|
 | Claude | The last assistant entry of the transcript (`projects/*/<sessionId>.jsonl`, read back from the end in steps of 256 KB, 2 MB and 16 MB: large attachment entries can follow the last answer): `message.model` and `effort`; `<synthetic>` entries are skipped | `claude-opus-5-5 high` |
 | Codex | `threads.model` and `threads.reasoning_effort` in the newest `$CODEX_HOME/state_*.sqlite` | `gpt-6.1-sol medium` |
-| agy | Not documented: the conversation database (`conversations/<id>.db`) keeps the model only in protobuf blobs. The newest `executor_metadata` row lists fixed internal tiers and the selected model: the first id with a plain effort suffix. `gen_metadata` is not used: it also holds the conversation text, which can name any model (a first version read it and showed a model named in a prompt). Shown with `~` | `~gemini-4-neon-medium` |
+| agy | Not documented: the conversation database (`conversations/<id>.db`) keeps the model only in protobuf blobs. The newest `executor_metadata` row lists fixed internal tiers (`-tiered-*`) and the selected model: the first id with a plain effort suffix (`gemini-4-neon-medium`, `gemini-helium-high`, `claude-opus-5-5-high`, `claude-sonnet-5-5-medium`) or orchestrator id (`gemini-pro-orchestrator`, `gemini-pro-orchestrator-neon`). `gen_metadata` is not used: it also holds the conversation text, which can name any model (a first version read it and showed a model named in a prompt). Shown with `~` | `~gemini-4-neon-medium` |
 
 The agy rule read all 9 local agy-review conversations (pinned to Neon Medium) as `~gemini-4-neon-medium`. Tests `test_m_*`, fault rows `m *`; 377 tests. The two `m agy` rows of the executor fix were checked by hand.
 
@@ -1599,7 +1599,14 @@ Each `agy` CLI process writes `<agy-cli-dir>/daemon/cli_<httpPort>.json` with `p
 4. `AGY_DAEMON_DIR` sets one agy-cli dir for the lookup; empty turns it off. The tests use it so that they never read a real session.
 5. The bus never changes or deletes `cli_*.json` (Rule 8) and never prints its token.
 
-Not checked: the shared `agy server` mode. If its process does not hold the lock, discovery finds nothing and `bus agy-capture` stays necessary. Option not built, for Windows: the `agy-pre` hook finds its parent agy PID and saves the token from that PID's `cli_*.json`.
+**Shared `agy server` mode (live-verified 2026-12-23, `agy` 1.6.3, macOS):**
+
+- The shared server (`agy server start`) writes `daemon/cli_<httpPort>.json` (with the server PID) and holds `presence/<conv>.lock` for every attached `agy --server` tab. Attached terminal client processes hold no presence locks and write no `cli_*.json`.
+- Both `run_command` (`bus lead` / `bus join`) and MCP (`agent-bus-mcp`) execute under the shared server PID, so `discover_daemon()`, `bus ls`, and zero-capture `bus send` work across attached tabs.
+- `identity()` merges live `.env` files and `_daemon_identity_hits(pids)` (deduped by conversation id, `.env` first) so a zero-capture tab is never misidentified as a sibling tab that has a `.env` file on the same server PID. When two tabs on the same server run turns concurrently, `identity()` returns `None` (`agy:?`) and the agent passes `me` (12.1).
+- Exiting an attached client releases its `presence/<conv>.lock` (zero-capture discovery stops matching while closed, while a captured `.env` stays valid as long as the shared server runs); `/detach` keeps the lock while detached.
+
+Option not built, for Windows: the `agy-pre` hook finds its parent agy PID and saves the token from that PID's `cli_*.json`.
 
 Tests: `tests/test_agy_capture.py`; fault rows `agyd *`.
 

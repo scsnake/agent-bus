@@ -271,7 +271,7 @@ F = [
  ("m ls without model", "agent_bus/cli.py", "f\"{n.get('model') or '-':<24} {short_path(n['cwd'])}\"", "f\"{short_path(n['cwd'])}\"", "test_m_ls_shows"),
  # Same-device v2 improvements (DESIGN.md 12).
  ("v1 agy detected cached", "agent_bus/mcp_server.py", "        if self.agent == \"agy\":", "        if not self.detected and self.agent == \"agy\":", "test_v1_agy_mcp_switches"),
- ("v1 multi-env picks first", "agent_bus/adapters/agy.py", "    if len(hits) == 1:\n        return f\"agy:{hits[0][0]}\"\n    running = [conv for conv, vals in hits if agy_run_state(vals, conv) == \"RUN_STATE_RUNNING\"]\n    return f\"agy:{running[0]}\" if len(running) == 1 else None", "    return f\"agy:{hits[0][0]}\"", "test_v1_agy_mcp_switches"),
+ ("v1 multi-env picks first", "agent_bus/adapters/agy.py", "    if len(hits) == 1:\n        return f\"agy:{hits[0][0]}\"\n    states = [(conv, agy_run_state(vals, conv)) for conv, vals in hits]\n    if any(st is None for _, st in states):\n        return None\n    running = [conv for conv, st in states if st == \"RUN_STATE_RUNNING\"]\n    return f\"agy:{running[0]}\" if len(running) == 1 else None", "    return f\"agy:{hits[0][0]}\"", "test_v1_agy_mcp_switches"),
  ("v1 non-loopback allowed", "agent_bus/adapters/agy.py", "if u.scheme != \"http\" or u.hostname not in LOOPBACK_HOSTS or port is None", "if False", "test_v1_agy_run_state"),
  ("v1 capture does not flush", "agent_bus/ops.py", "    sent = flush_inbox(bus, recs, deliver)", "    sent = []", "test_v1_capture_and_join_flush"),
  ("v1 join does not flush", "agent_bus/ops.py", "    flushed = flush_inbox(bus, [_addr(name)], deliver)", "    flushed = []", "test_v1_capture_and_join_flush"),
@@ -397,6 +397,9 @@ F = [
  ("agyd live env not first", "agent_bus/adapters/agy.py", "        if vals and token_alive(vals):\n            return vals\n", "", "test_send_agy_auto_discovers"),
  ("agyd vanished file hides all", "agent_bus/adapters/agy.py", "        except OSError:  # an agy that ends deletes its file: do not lose the others\n            return 0.0", "        except ZeroDivisionError:\n            return 0.0", "test_daemon_file_that_vanishes"),
  ("agyd recover has no token", "agent_bus/ops.py", "has_tok = adapters.agy.daemon_for_pid(pid) is not None", "has_tok = False", "test_liveness_state_identity"),
+ ("agyd server identity skips locks", "agent_bus/adapters/agy.py", "    if pids:\n        for conv, vals in _daemon_identity_hits(pids):", "    if not hits and pids:\n        for conv, vals in _daemon_identity_hits(pids):", "test_shared_agy_server_identity"),
+ ("agyd server identity ignores none", "agent_bus/adapters/agy.py", "    if any(st is None for _, st in states):\n        return None", "    if False:\n        return None", "test_shared_agy_server_identity"),
+ ("m agy misses helium", "agent_bus/adapters/agy.py", "    rb\"(?:gemini-(?:[0-9.]+-)?(?!tiered\\b)[a-z]+-(?:low|medium|high|xhigh)\"", "    rb\"(?:gemini-[0-9.]+-[a-z]+-(?:low|medium|high|xhigh)\"", "test_m_model_readers"),
  # Fixes from the review of 2026-12-22.
  ("rv git pace ignored", "agent_bus/daemon.py", "PACE = {\"git\": (15.0, 120.0)}", "PACE = {}", "test_p4g_daemon_pace"),
  ("rv given pace ignored", "agent_bus/daemon.py", "i if interval is None else float(interval)", "i", "test_p4g_daemon_pace"),

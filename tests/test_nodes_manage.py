@@ -603,7 +603,10 @@ def test_m_model_readers(tmp_path, monkeypatch, bus):
     for cid, payload, expected in (
         ("c-helium", b"\x0agemini-3.5-flash-lite\x12gemini-helium-tiered-xhigh\x1agemini-helium-high", "~gemini-helium-high"),
         ("c-claude", b"\x0agemini-4-hydrogen-tiered-high\x12claude-opus-5-5-high", "~claude-opus-5-5-high"),
-        ("c-orch", b"\x0agemini-helium-tiered-xhigh\x12gemini-pro-orchestrator-neon", "~gemini-pro-orchestrator-neon"),
+        ("c-sonnet", b"\x0agemini-helium-tiered-xhigh\x12claude-sonnet-5-5-medium", "~claude-sonnet-5-5-medium"),
+        ("c-orch-neon", b"\x0agemini-helium-tiered-xhigh\x12gemini-pro-orchestrator-neon", "~gemini-pro-orchestrator-neon"),
+        ("c-orch-carb", b"\x0agemini-4-hydrogen-tiered-high\x12gemini-pro-orchestrator", "~gemini-pro-orchestrator"),
+        ("c-tiered-only", b"\x0agemini-tiered-high\x12gemini-helium-tiered-xhigh", None),
     ):
         con = sqlite3.connect(conv / f"{cid}.db")
         con.execute("CREATE TABLE executor_metadata (idx INTEGER, data BLOB)")

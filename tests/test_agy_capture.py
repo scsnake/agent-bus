@@ -374,3 +374,71 @@ def test_liveness_state_identity_hooks_and_recover_via_daemon(tmp_path, monkeypa
         assert hit["pid"] == 4758
     finally:
         b.close()
+
+
+def test_shared_agy_server_identity_merges_env_and_daemon_locks(tmp_path, monkeypatch):
+    """Under shared `agy server`, one server PID holds locks for several conversations.
+
+    If only conv1 has a captured `.env` file while conv2 relies on zero-capture daemon discovery,
+    identity() must merge both sets and disambiguate via RUN_STATE_RUNNING instead of misidentifying
+    conv2 as conv1.
+    """
+    cli_dir = _make_cli_profile(tmp_path)
+    conv1 = "55555555-1111-2222-3333-444444444444"
+    conv2 = "66666666-1111-2222-3333-444444444444"
+    lock1 = str(cli_dir / "presence" / f"{conv1}.lock")
+    lock2 = str(cli_dir / "presence" / f"{conv2}.lock")
+    for c in (conv1, conv2):
+        (cli_dir / "conversations" / f"{c}.db").write_bytes(b"")
+        (cli_dir / "presence" / f"{c}.lock").write_bytes(b"")
+    _write_cli_daemon(cli_dir, 52094, 6482, "srv-tok")
+
+    open_locks = [lock1, lock2]
+    monkeypatch.setattr(oslayer, "pid_alive", lambda pid: int(pid) == 6482)
+    monkeypatch.setattr(oslayer, "proc_start", lambda pid: None)
+    monkeypatch.setenv("AGY_DAEMON_DIR", str(cli_dir))
+    monkeypatch.setattr(oslayer, "open_files", lambda pid: list(open_locks) if pid == 6482 else [])
+    monkeypatch.setattr(oslayer, "parent_chain", lambda *a, **k: [(9999, "python"), (6482, "agy"), (1, "launchd")])
+
+    run_states = {conv1: "RUN_STATE_IDLE", conv2: "RUN_STATE_RUNNING"}
+    probed = []
+
+    def fake_run_state(vals, conv, timeout=0.5):
+        probed.append(conv)
+        return run_states.get(conv)
+
+    monkeypatch.setattr(ad_agy, "agy_run_state", fake_run_state)
+
+    b = Bus(root=tmp_path / "bus")
+    try:
+        # Only conv1 has a .env file on the shared server PID; conv2 has no .env file.
+        agy_capture(b.root, env={
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:52094",
+            "ANTIGRAVITY_CSRF_TOKEN": "env-tok-1",
+            "ANTIGRAVITY_CONVERSATION_ID": conv1,
+        }, chain=[(6482, "agy")])
+
+        # conv2 is running, conv1 is idle -> must return conv2, not conv1.
+        assert ad_agy.identity(b) == f"agy:{conv2}"
+        # conv1 is running, conv2 is idle -> returns conv1.
+        run_states[conv1], run_states[conv2] = "RUN_STATE_RUNNING", "RUN_STATE_IDLE"
+        assert ad_agy.identity(b) == f"agy:{conv1}"
+        # Both running (concurrent turns on shared server) -> ambiguous, returns None.
+        run_states[conv2] = "RUN_STATE_RUNNING"
+        assert ad_agy.identity(b) is None
+        # Both idle -> returns None.
+        run_states[conv1], run_states[conv2] = "RUN_STATE_IDLE", "RUN_STATE_IDLE"
+        assert ad_agy.identity(b) is None
+        # Partial probe failure (one returns None, sibling returns RUNNING) -> fail closed (None).
+        run_states[conv1], run_states[conv2] = None, "RUN_STATE_RUNNING"
+        assert ad_agy.identity(b) is None
+        run_states[conv1], run_states[conv2] = "RUN_STATE_RUNNING", None
+        assert ad_agy.identity(b) is None
+
+        # Single conversation (conv2 closed, only conv1 lock + conv1 .env) -> deduped to 1 hit, no HTTP call.
+        open_locks[:] = [lock1]
+        probed.clear()
+        assert ad_agy.identity(b) == f"agy:{conv1}"
+        assert probed == []
+    finally:
+        b.close()

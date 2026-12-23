@@ -70,7 +70,7 @@ The full design is in [DESIGN.md](DESIGN.md).
 - One or more of these CLIs, logged in:
   - Claude Code 2.1.224 or later (cross-session messaging).
   - Codex CLI with `codex queue` (tested: 0.174.0).
-  - agy with `agy agentapi send-message` (tested: 1.5.25).
+  - agy with `agy agentapi send-message` (tested: 1.6.3).
 
 The package has no runtime dependencies. It uses only the Python standard library.
 

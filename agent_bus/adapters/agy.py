@@ -358,30 +358,41 @@ def shell_identity(bus: Bus, pid: int, env=None, allow_subagent: bool = False) -
 
 
 def identity(bus: Bus | None = None) -> str | None:
-    """agy:<conversation> of a live token file whose PID is a parent agy process (and whose START matches).
+    """agy:<conversation> of a live token file or daemon lock whose PID is a parent agy process.
 
-    One agy process can serve several conversations (TUI /new, /conversations, or agy --hub): when more
-    than one live token file shares the parent PID, query GetConversation for the single RUN_STATE_RUNNING
-    conversation. If zero or several are running, return None so the caller passes `me` (DESIGN.md 12.1).
+    One agy process can serve several conversations (TUI /new, /conversations, agy --hub, or shared
+    `agy server`): merge live `.env` files and `daemon/cli_*.json` lock hits for the parent PID so an
+    unjoined or zero-capture conversation is never misidentified as a sibling `.env` conversation. When
+    more than one conversation shares the parent PID, query GetConversation for the single
+    RUN_STATE_RUNNING conversation. If zero or several are running, return None so the caller passes
+    `me` (DESIGN.md 12.1, 13.6).
     """
     if bus is None:
         return None
     pids = {str(p) for p, comm in oslayer.parent_chain() if comm.endswith("agy")}
-    hits = []
+    hits: list[tuple[str, dict]] = []
+    seen: set[str] = set()
     for f in sorted((bus.root / "agy").glob("*.env")) if (bus.root / "agy").is_dir() else []:
         try:
             vals = read_env_file(f)
             if vals.get("PID") in pids and token_alive(vals):
                 hits.append((f.stem, vals))
+                seen.add(f.stem)
         except OSError:
             continue
-    if not hits and pids:
-        hits = _daemon_identity_hits(pids)
+    if pids:
+        for conv, vals in _daemon_identity_hits(pids):
+            if conv not in seen:
+                seen.add(conv)
+                hits.append((conv, vals))
     if not hits:
         return None
     if len(hits) == 1:
         return f"agy:{hits[0][0]}"
-    running = [conv for conv, vals in hits if agy_run_state(vals, conv) == "RUN_STATE_RUNNING"]
+    states = [(conv, agy_run_state(vals, conv)) for conv, vals in hits]
+    if any(st is None for _, st in states):
+        return None
+    running = [conv for conv, st in states if st == "RUN_STATE_RUNNING"]
     return f"agy:{running[0]}" if len(running) == 1 else None
 
 
