@@ -151,8 +151,8 @@ def build_parser() -> argparse.ArgumentParser:
     tm = sub.add_parser("timer", help="optional OS timer that runs the sweep every minute. Dry run unless --apply")
     tm.add_argument("action", choices=("install", "uninstall", "status"))
     tm.add_argument("--apply", action="store_true")
-    hk = sub.add_parser("hook", help="hooks for bus sessions (Claude Code pretool/stop, agy agy-pre, Codex prompt): reads JSON on stdin; always exits 0")
-    hk.add_argument("kind", choices=("pretool", "stop", "agy-pre", "prompt"))
+    hk = sub.add_parser("hook", help="hooks for bus sessions (Claude Code pretool/stop, agy agy-pre/agy-pretool, Codex prompt): reads JSON on stdin; always exits 0")
+    hk.add_argument("kind", choices=("pretool", "stop", "agy-pre", "agy-pretool", "prompt"))
     sub.add_parser("agy-capture", help="agy only: register this agy conversation (run from the agy agent's shell tool)")
     s = sub.add_parser("doctor", help="check this device's bus: settings, folder access, bus.db, nodes, timer, the "
                                       "CLIs and their bus setup. Exit 1 when a check fails")

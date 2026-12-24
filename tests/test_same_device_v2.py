@@ -267,11 +267,123 @@ def test_v2_doctor_checks_agy_hook(tmp_path, monkeypatch):
 
     hooks_file = home / ".gemini" / "config" / "hooks.json"
     hooks_file.parent.mkdir(parents=True)
+    # agy-pretool alone must not match agy-pre via substring.
+    hooks_file.write_text(json.dumps({"agent-bus": {"PreToolUse": [{"matcher": "ask_question",
+                                                                    "hooks": [{"command": "bus hook agy-pretool"}]}]}}),
+                          encoding="utf-8")
+    r_only_pretool = doctor.run(root=root, runner=lambda cmd, timeout=15: (0, "1.0.0\n"), home=home)
+    by_only = {c["check"]: c for c in r_only_pretool["checks"]}
+    assert by_only["agy hooks"]["ok"] is None
+
     hooks_file.write_text(json.dumps({"agent-bus": {"PreInvocation": [{"command": "bus hook agy-pre"}]}}),
                           encoding="utf-8")
     r2 = doctor.run(root=root, runner=lambda cmd, timeout=15: (0, "1.0.0\n"), home=home)
     by2 = {c["check"]: c for c in r2["checks"]}
     assert by2["agy hooks"]["ok"] is True
+    assert "agy-pretool" in by2["agy hooks"]["detail"]
+
+    # Wrong matcher (run_command) or disabled group must not report agy-pretool as installed.
+    hooks_file.write_text(json.dumps({
+        "agent-bus": {
+            "PreInvocation": [{"command": "bus hook agy-pre"}],
+            "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "bus hook agy-pretool"}]}],
+        },
+        "disabled-bus": {
+            "enabled": False,
+            "PreToolUse": [{"matcher": "ask_question", "hooks": [{"command": "bus hook agy-pretool"}]}],
+        },
+    }), encoding="utf-8")
+    r_bad_matcher = doctor.run(root=root, runner=lambda cmd, timeout=15: (0, "1.0.0\n"), home=home)
+    by_bm = {c["check"]: c for c in r_bad_matcher["checks"]}
+    assert by_bm["agy hooks"]["ok"] is True
+    assert "agy-pre and agy-pretool found" not in by_bm["agy hooks"]["detail"]
+
+    hooks_file.write_text(json.dumps({
+        "agent-bus": {
+            "PreInvocation": [{"command": "bus hook agy-pre"}],
+            "PreToolUse": [{"matcher": "ask_question", "hooks": [{"command": "bus hook agy-pretool"}]}],
+        }
+    }), encoding="utf-8")
+    r3 = doctor.run(root=root, runner=lambda cmd, timeout=15: (0, "1.0.0\n"), home=home)
+    by3 = {c["check"]: c for c in r3["checks"]}
+    assert by3["agy hooks"]["ok"] is True
+    assert "agy-pre and agy-pretool found" in by3["agy hooks"]["detail"]
+
+
+def test_v2_agy_pretool_non_bus_session_opens_no_bus(tmp_path, monkeypatch):
+    root = tmp_path / "never-created-bus"
+    monkeypatch.setenv("AGENT_BUS_DIR", str(root))
+    opened = []
+
+    def fail_open(*a, **k):
+        opened.append(1)
+        raise RuntimeError("agy-pretool must not open Bus() for a non-bus conversation")
+
+    monkeypatch.setattr(hooks, "Bus", fail_open)
+    payload = {"conversationId": "plain-conv", "rootConversationId": "plain-conv",
+               "toolCall": {"name": "ask_question", "args": {"questions": []}}}
+    out = io.StringIO()
+    assert hooks.run("agy-pretool", io.StringIO(json.dumps(payload)), out) == 0
+    assert json.loads(out.getvalue()) == {"decision": "allow"}
+    assert opened == [] and not root.exists()
+
+    # Malformed stdin and non-dict JSON still allow, exit 0, and stay strictly read-only.
+    for raw in ("not-json", "[]"):
+        o = io.StringIO()
+        assert hooks.run("agy-pretool", io.StringIO(raw), o) == 0
+        assert json.loads(o.getvalue()) == {"decision": "allow"}
+        assert opened == [] and not root.exists()
+
+
+def test_v2_agy_pretool_denies_ask_question_during_open_task(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "bus"
+    monkeypatch.setenv("AGENT_BUS_DIR", str(root))
+    b = Bus(root=root)
+    try:
+        ops.lead(b, {"kind": "claude", "native_id": "lead-1", "cwd": "/work", "raw": ["claude:boss"]}, "boss")
+        ops.join(b, {"kind": "agy", "native_id": "conv-w1", "cwd": "/work", "raw": ["agy:conv-w1"]}, "w1", lead="@boss")
+        t = ops.create_task(b, "@boss", "@w1", "do work", "body")["task"]
+        ops.claim_task(b, "@w1", t["id"])
+
+        # Non-ask tool is always allowed.
+        out_cmd = io.StringIO()
+        assert hooks.run("agy-pretool", io.StringIO(json.dumps({
+            "conversationId": "conv-w1", "toolCall": {"name": "run_command"},
+        })), out_cmd) == 0
+        assert json.loads(out_cmd.getvalue()) == {"decision": "allow"}
+
+        # Main worker calling ask_question is denied via read-only path (bus=None), including relative AGENT_BUS_DIR.
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("AGENT_BUS_DIR", "bus")
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+            "conversationId": "conv-w1", "rootConversationId": "conv-w1",
+            "toolCall": {"name": "ask_question"},
+        })))
+        assert cli.run(["hook", "agy-pretool"]) == 0
+        res = json.loads(capsys.readouterr().out)
+        assert res["decision"] == "deny"
+        assert f'task_update({t["id"]}, "blocked"' in res["reason"]
+        monkeypatch.setenv("AGENT_BUS_DIR", str(root))
+
+        # Subagent spawned by the worker is also denied via rootConversationId.
+        out_sub = io.StringIO()
+        assert hooks.run("agy-pretool", io.StringIO(json.dumps({
+            "conversationId": "sub-conv-99", "rootConversationId": "conv-w1",
+            "toolCall": {"name": "ask_question"},
+        })), out_sub, bus=b) == 0
+        sub_res = json.loads(out_sub.getvalue())
+        assert sub_res["decision"] == "deny" and f"task {t['id']}" in sub_res["reason"]
+
+        # Once the task finishes, ask_question is allowed again.
+        ops.update_task(b, "@w1", t["id"], "done", "finished")
+        out_done = io.StringIO()
+        assert hooks.run("agy-pretool", io.StringIO(json.dumps({
+            "conversationId": "conv-w1", "rootConversationId": "conv-w1",
+            "toolCall": {"name": "ask_question"},
+        })), out_done) == 0
+        assert json.loads(out_done.getvalue()) == {"decision": "allow"}
+    finally:
+        b.close()
 
 
 # ---------- 12.3 Part 3: one-call task start, inline reports and auto-ack inbox ----------

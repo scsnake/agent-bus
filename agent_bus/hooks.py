@@ -1,5 +1,6 @@
 """Claude Code hooks for bus workers (DESIGN.md 7.12): a worker must not wait on the user.
-Also `agy-pre` (12.2) and `prompt` (15.1: `$device/name` in a prompt, for Codex and Claude Code).
+Also `agy-pre` (12.2), `agy-pretool` (PreToolUse ask_question guardrail for agy 1.6.4+), and
+`prompt` (15.1: `$device/name` in a prompt, for Codex and Claude Code).
 
 Run as `bus hook pretool` (PreToolUse, matcher AskUserQuestion) and `bus hook stop` (Stop). Both read the
 hook JSON on stdin. Neither may break the session: any error is logged and the hook exits 0 with no output.
@@ -34,6 +35,8 @@ from .ops import deliver_hook, update_task
 from .store import FINAL_TASK_STATES, MAX_MESSAGE_CHARS, Bus, BusError, bus_dir
 
 ASK_TOOLS = ("AskUserQuestion",)
+AGY_ASK_TOOLS = ("ask_question",)
+OPEN_WORKER_STATES = ("claimed", "running", "blocked")
 QUESTION_TAIL = 400  # a question in the last 400 characters of the turn's text
 # A ? in code or in a URL is no question: fenced blocks (an unclosed one runs to the end), inline code,
 # and URLs. The URL match stops before closing punctuation, so the ? of "Use https://example.org?" stays.
@@ -98,19 +101,23 @@ def node_or(bus: Bus, session_id: str | None, address: str | None) -> str | None
     return f"@{node['name']}" if node else address
 
 
+def _deny_ask_reason(tasks: list[dict]) -> str:
+    t = tasks[0]
+    others = [x["id"] for x in tasks[1:]]
+    also = f" (you also own open tasks {', '.join(map(str, others))})" if others else ""
+    return (f"You are working on agent-bus task {t['id']} for {t['creator']}{also}, and nobody watches this "
+            f"session. Do not ask the user. Ask the task giver instead: task_update({t['id']}, \"blocked\", "
+            f"\"<your question and the options>\"), then end your turn. The answer comes back as a bus message.")
+
+
 def pretool(bus: Bus, data: dict, address: str | None = None) -> dict | None:
     if data.get("tool_name") not in ASK_TOOLS:
         return None
     address = node_or(bus, data.get("session_id"), address or session_address(data.get("session_id")) or None)
-    tasks = bus.owned_tasks(address, ("claimed", "running", "blocked")) if address else []
+    tasks = bus.owned_tasks(address, OPEN_WORKER_STATES) if address else []
     if not tasks:
         return None
-    t = tasks[0]
-    others = [x["id"] for x in tasks[1:]]
-    also = f" (you also own open tasks {', '.join(map(str, others))})" if others else ""
-    reason = (f"You are working on agent-bus task {t['id']} for {t['creator']}{also}, and nobody watches this "
-              f"session. Do not ask the user. Ask the task giver instead: task_update({t['id']}, \"blocked\", "
-              f"\"<your question and the options>\"), then end your turn. The answer comes back as a bus message.")
+    reason = _deny_ask_reason(tasks)
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                    "permissionDecisionReason": reason}}
 
@@ -290,6 +297,72 @@ def agy_pre(bus: Bus | None, data: dict, plan=None) -> tuple[dict, Bus | None]:
     return {"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(parts)}}]}, bus
 
 
+def agy_pretool_tasks(convs: list[str], root: Path | None = None, bus: Bus | None = None) -> list[dict]:
+    """Open worker tasks owned by any of these agy conversation IDs (or their @node names).
+
+    Read-only fast path when `bus` is None: opens no writable Bus and creates no files for
+    non-bus conversations.
+    """
+    valid = list(dict.fromkeys(c for c in convs if isinstance(c, str) and TARGET_RE["agy"].fullmatch(c)))
+    if not valid:
+        return []
+    if bus is not None:
+        owners = []
+        for conv in valid:
+            owners.append(f"agy:{conv}")
+            node = bus.node_by_native("agy", conv)
+            if node:
+                owners.append(f"@{node['name']}")
+        seen: dict[int, dict] = {}
+        for owner in dict.fromkeys(owners):
+            for t in bus.owned_tasks(owner, OPEN_WORKER_STATES):
+                seen[t["id"]] = t
+        return sorted(seen.values(), key=lambda t: (1 if t["state"] == "blocked" else 0, t["id"]))
+    db = (Path(root or bus_dir()) / "bus.db").resolve()
+    if not db.exists():
+        return []
+    try:
+        con = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            owners = [f"agy:{c}" for c in valid]
+            c_marks = ",".join("?" * len(valid))
+            try:
+                for (name,) in con.execute(
+                        f"SELECT name FROM nodes WHERE kind='agy' AND native_id IN ({c_marks})", valid):
+                    owners.append(f"@{name}")
+            except sqlite3.Error:
+                pass
+            owners = list(dict.fromkeys(owners))
+            o_marks = ",".join("?" * len(owners))
+            s_marks = ",".join("?" * len(OPEN_WORKER_STATES))
+            rows = con.execute(
+                f"SELECT id, creator, state FROM tasks WHERE owner IN ({o_marks}) AND state IN ({s_marks}) "
+                "ORDER BY CASE state WHEN 'blocked' THEN 1 ELSE 0 END, id",
+                (*owners, *OPEN_WORKER_STATES),
+            ).fetchall()
+            return [{"id": r[0], "creator": r[1], "state": r[2]} for r in rows]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+
+
+def agy_pretool(bus: Bus | None, data: dict) -> dict:
+    """Build agy PreToolUse hook decision (`allow`, or `deny` for ask_question during an open bus task)."""
+    tool_call = data.get("toolCall")
+    tool_name = tool_call.get("name") if isinstance(tool_call, dict) else ""
+    if tool_name not in AGY_ASK_TOOLS:
+        return {"decision": "allow"}
+    convs = [c for c in (data.get("conversationId"), data.get("rootConversationId"))
+             if isinstance(c, str) and TARGET_RE["agy"].fullmatch(c)]
+    if not convs:
+        return {"decision": "allow"}
+    tasks = agy_pretool_tasks(convs, root=bus.root if bus is not None else None, bus=bus)
+    if not tasks:
+        return {"decision": "allow"}
+    return {"decision": "deny", "reason": _deny_ask_reason(tasks)}
+
+
 def mention_text(bus: Bus | None, prompt) -> tuple[str, Bus | None]:
     """The explanation of `$device/name` in a prompt, or "". Opens the bus only when the prompt has such a token."""
     tokens = complete.mentions(prompt)
@@ -308,6 +381,8 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
         if not isinstance(data, dict):
             if kind == "agy-pre":
                 stdout.write("{}\n")
+            elif kind == "agy-pretool":
+                stdout.write('{"decision": "allow"}\n')
             return 0
         if kind == "pretool":
             address = pretool_address(data)
@@ -316,6 +391,9 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
                 out = pretool(b, data, address)
                 if out:
                     stdout.write(json.dumps(out) + "\n")
+        elif kind == "agy-pretool":
+            out = agy_pretool(b, data)
+            stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
         elif kind == "stop":
             plan = stop_plan(data)
             if plan:
@@ -341,6 +419,10 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
     except Exception as e:  # never break the session
         if kind == "agy-pre":
             stdout.write("{}\n")
+        elif kind == "agy-pretool":
+            stdout.write('{"decision": "allow"}\n')
+            if b is None:  # stay strictly read-only: never create bus.db on malformed input
+                return 0
         try:
             where = traceback.extract_tb(e.__traceback__)[-1]
             b = b or Bus()

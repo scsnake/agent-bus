@@ -8,6 +8,7 @@ that is not installed on this device, or no OS timer: both are optional).
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -201,6 +202,45 @@ def check_servers() -> dict:
     return check("mcp servers", True if s else None, f"{len(s)} running, all on this code")
 
 
+def _agy_matcher_covers(matcher, tool: str) -> bool:
+    if matcher in (None, "", "*"):
+        return True
+    if not isinstance(matcher, str):
+        return False
+    try:
+        return bool(re.fullmatch(matcher, tool))
+    except re.error:
+        return False
+
+
+def _agy_hooks_installed(cfg: dict | None) -> tuple[bool, bool]:
+    """Return (has_agy_pre, has_agy_pretool) from enabled entries in ~/.gemini/config/hooks.json."""
+    if not isinstance(cfg, dict):
+        return False, False
+    has_pre = False
+    has_pretool = False
+    for group in cfg.values():
+        if not isinstance(group, dict) or group.get("enabled") is False:
+            continue
+        pre_list = group.get("PreInvocation")
+        if isinstance(pre_list, list):
+            for item in pre_list:
+                handlers = item.get("hooks") if isinstance(item, dict) and isinstance(item.get("hooks"), list) else [item]
+                for h in handlers:
+                    if isinstance(h, dict) and re.search(r"\bhook\s+agy-pre\b", str(h.get("command") or "")):
+                        has_pre = True
+        pt_list = group.get("PreToolUse")
+        if isinstance(pt_list, list):
+            for entry in pt_list:
+                if not isinstance(entry, dict) or not _agy_matcher_covers(entry.get("matcher"), "ask_question"):
+                    continue
+                handlers = entry.get("hooks") if isinstance(entry.get("hooks"), list) else [entry]
+                for h in handlers:
+                    if isinstance(h, dict) and re.search(r"\bhook\s+agy-pretool\b", str(h.get("command") or "")):
+                        has_pretool = True
+    return has_pre, has_pretool
+
+
 def check_setup(root: Path, home: Path, installed: set[str]) -> list[dict]:
     out = [check_servers()]
     for kind, e in mcp_entries(home).items():
@@ -227,12 +267,16 @@ def check_setup(root: Path, home: Path, installed: set[str]) -> list[dict]:
                          if missing else "bus hook pretool and stop found"))
     if "agy" in installed:
         agy_dir = Path(os.environ["GEMINI_CONFIG_DIR"]) if os.environ.get("GEMINI_CONFIG_DIR") else home / ".gemini" / "config"
-        text = json.dumps(_json(agy_dir / "hooks.json") or {})
-        has = "hook agy-pre" in text
-        out.append(check("agy hooks", True if has else None,
-                         "bus hook agy-pre found" if has else
-                         "optional: add `bus hook agy-pre` to ~/.gemini/config/hooks.json (PreInvocation) for "
-                         "token-expiry reminders and mid-turn message delivery"))
+        has_pre, has_pretool = _agy_hooks_installed(_json(agy_dir / "hooks.json"))
+        if has_pre and has_pretool:
+            detail = "bus hook agy-pre and agy-pretool found"
+        elif has_pre:
+            detail = ("bus hook agy-pre found (optional: add PreToolUse ask_question -> `bus hook agy-pretool` "
+                      "to stop unattended agy workers from blocking on ask_question)")
+        else:
+            detail = ("optional: add `bus hook agy-pre` (PreInvocation) and `bus hook agy-pretool` "
+                      "(PreToolUse ask_question) to ~/.gemini/config/hooks.json")
+        out.append(check("agy hooks", True if has_pre else None, detail))
     if "codex" in installed:
         cfg = _toml(Path(os.environ.get("CODEX_HOME") or home / ".codex") / "config.toml") or {}
         roots = [str(Path(r).expanduser()) for r in (cfg.get("sandbox_workspace_write") or {}).get("writable_roots") or []]
