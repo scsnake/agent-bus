@@ -345,7 +345,7 @@ def windows_task_xml(launcher: Path, exe: str | None = None) -> str:
     """Task Scheduler XML: interactive user logon session (NOT Session 0), no 72 h kill, restart on failure."""
     cmd = timer._xml(windows_pythonw(exe))
     args = f"&quot;{timer._xml(str(launcher))}&quot;"
-    return f"""<?xml version="1.0" encoding="UTF-8"?>
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>agent-bus cross-device sync daemon</Description>

@@ -96,6 +96,21 @@ def test_p4w_schtasks_install_uninstall_status_stop_plans_and_apply(tmp_path, mo
     assert p_other["platform"] == "manual" and not p_other["commands"]
 
 
+def test_p4w_task_xml_is_utf16_on_disk(tmp_path):
+    """schtasks refused the UTF-8 file on a real Windows 10 host: the bytes must be UTF-16 with a BOM, as declared."""
+    root = tmp_path / "使用者" / ".agent-bus"
+    p = daemon.plan("install", home=tmp_path, platform="win32", root=root)
+    daemon.apply(p, runner=lambda cmd: (0, "SUCCESS"))
+    raw = (root / f"{daemon.TASK_NAME}.xml").read_bytes()
+    assert raw[:2] in (b"\xff\xfe", b"\xfe\xff")
+    assert raw.decode("utf-16").startswith('<?xml version="1.0" encoding="UTF-16"?>')
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    launcher = root / "daemon-launch.py"
+    assert ET.fromstring(raw).find(".//t:Exec/t:Arguments", ns).text == f'"{launcher}"'
+    # The launcher is Python source and stays UTF-8 without a BOM.
+    assert launcher.read_bytes().replace(b"\r\n", b"\n") == p["write"][str(launcher)].encode("utf-8")
+
+
 def test_p4w_daemon_stop_lock_pid_verification_and_cli(tmp_path, monkeypatch, capsys):
     # parse_daemon_owner preserves colons in macOS proc_start strings and rejects bad owners.
     assert daemon.parse_daemon_owner("pid:4242") == (4242, None)

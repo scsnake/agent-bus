@@ -144,6 +144,11 @@ def plan(action: str, home: Path | None = None, platform: str | None = None, uid
     return out
 
 
+def file_encoding(text: str) -> str:
+    """The encoding that the file declares: `schtasks /Create /XML` refuses a UTF-8 file ("unable to switch encoding")."""
+    return "utf-16" if text.startswith('<?xml version="1.0" encoding="UTF-16"?>') else "utf-8"
+
+
 def apply(p: dict, runner=None) -> list[dict]:
     """Do a plan. runner(cmd) -> (returncode, output) can be replaced in tests."""
     run = runner or (lambda cmd: (lambda r: (r.returncode, (r.stdout + r.stderr).strip()))(
@@ -153,7 +158,7 @@ def apply(p: dict, runner=None) -> list[dict]:
         f = Path(path)
         f.parent.mkdir(parents=True, exist_ok=True)
         tmp = f.with_name(f".{f.name}.tmp{os.getpid()}")
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_text(text, encoding=file_encoding(text))
         oslayer.replace(tmp, f)
         results.append({"wrote": path})
     for cmd in p["commands"]:

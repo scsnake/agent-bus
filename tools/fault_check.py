@@ -368,6 +368,7 @@ F = [
  # Cross-device Phase 4A (Windows logon schtasks daemon, daemon stop, Windows doctor checks).
  ("p4w win32 falls back to manual", "agent_bus/daemon.py", "    if p == \"win32\":\n        return \"schtasks\"", "    if False:\n        return \"schtasks\"", "test_p4w_schtasks"),
  ("p4w schtasks 72h timeout left", "agent_bus/daemon.py", "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", "    <ExecutionTimeLimit>PT72H</ExecutionTimeLimit>", "test_p4w_schtasks"),
+ ("p4w task xml written as utf-8", "agent_bus/timer.py", "encoding=file_encoding(text))", "encoding=\"utf-8\")", "test_p4w_task_xml"),
  ("p4w launcher calls 0-arg main", "agent_bus/daemon.py", "\"from agent_bus.cli import run\",\n        \"raise SystemExit(run(['daemon', 'run']))\",", "\"from agent_bus.cli import main\",\n        \"raise SystemExit(main(['daemon', 'run']))\",", "test_p4w_schtasks"),
  ("p4w stop kills unverified pid", "agent_bus/daemon.py", "    return now_start is not None and now_start == start", "    return True", "test_p4w_daemon_stop"),
  ("p4w doctor ignores disabled task", "agent_bus/doctor.py", "                elif st == \"disabled\":\n                    out.append(check(\"sync daemon\", False,", "                elif False:\n                    out.append(check(\"sync daemon\", False,", "test_p4w_doctor"),
