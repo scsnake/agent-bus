@@ -10,8 +10,10 @@ ARGV_TEXT = True  # the text is a command argument
 
 
 def send_codex(thread: str, text: str, sender: str) -> str:
-    r = subprocess.run(oslayer.command("codex", oslayer.which) + ["queue", "--thread", thread, "--message", text],
-                       capture_output=True, encoding="utf-8", errors="replace", timeout=DELIVERY_TIMEOUT)
+    r = oslayer.run_isolated(
+        oslayer.command("codex", oslayer.which) + ["queue", "--thread", thread, "--message", text],
+        timeout=DELIVERY_TIMEOUT,
+    )
     if r.returncode:
         raise BusError(f"codex queue failed ({r.returncode}): {(r.stderr or r.stdout).strip()[:300]}")
     return r.stdout.strip() or f"queued for Codex thread {thread}"

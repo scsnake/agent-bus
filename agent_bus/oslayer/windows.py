@@ -16,26 +16,75 @@ BOOL = ctypes.c_int
 LONG = ctypes.c_int32
 ULONG_PTR = ctypes.c_size_t
 FILETIME = ctypes.c_uint64  # two DWORDs, low part first: the same bytes as one little-endian uint64
+LARGE_INTEGER = ctypes.c_int64
+EPOCH_AS_FILETIME = 116_444_736_000_000_000  # 100-ns ticks between 1601-01-01 and 1970-01-01
+SYSTEM_TIMEOFDAY_INFORMATION = 3
+PROCESS_BASIC_INFORMATION_CLASS = 0
 
+PROCESS_VM_READ = 0x0010
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SYNCHRONIZE = 0x00100000
 STILL_ACTIVE = 259
+WAIT_OBJECT_0 = 0
 WAIT_TIMEOUT = 0x102
 TH32CS_SNAPPROCESS = 0x2
 INVALID_HANDLE_VALUE = HANDLE(-1).value
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 OPEN_EXISTING = 3
+FILE_FLAG_OVERLAPPED = 0x40000000
 ERROR_ACCESS_DENIED = 5
 ERROR_PIPE_BUSY = 231
+ERROR_IO_PENDING = 997
 MAX_PATH = 260
 REPLACE_TRIES, REPLACE_WAIT = 40, 0.025  # up to 1 s while a reader has the target open
+
+
+class OVERLAPPED(ctypes.Structure):
+    _fields_ = [("Internal", ULONG_PTR), ("InternalHigh", ULONG_PTR),
+                ("Offset", DWORD), ("OffsetHigh", DWORD), ("hEvent", HANDLE)]
 
 
 class PROCESSENTRY32W(ctypes.Structure):
     _fields_ = [("dwSize", DWORD), ("cntUsage", DWORD), ("th32ProcessID", DWORD), ("th32DefaultHeapID", ULONG_PTR),
                 ("th32ModuleID", DWORD), ("cntThreads", DWORD), ("th32ParentProcessID", DWORD),
                 ("pcPriClassBase", LONG), ("dwFlags", DWORD), ("szExeFile", ctypes.c_wchar * MAX_PATH)]
+
+
+class _SYSTEM_TIMEOFDAY_INFO(ctypes.Structure):
+    _fields_ = [
+        ("BootTime", LARGE_INTEGER),
+        ("CurrentTime", LARGE_INTEGER),
+        ("TimeZoneBias", LARGE_INTEGER),
+        ("TimeZoneId", DWORD),
+        ("Reserved", DWORD),
+        ("BootTimeBias", ctypes.c_uint64),
+        ("SleepTimeBias", ctypes.c_uint64),
+    ]
+
+
+class _PROCESS_BASIC_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("ExitStatus", ctypes.c_void_p),
+        ("PebBaseAddress", ctypes.c_void_p),
+        ("AffinityMask", ULONG_PTR),
+        ("BasePriority", ctypes.c_void_p),
+        ("UniqueProcessId", ULONG_PTR),
+        ("InheritedFromUniqueProcessId", ULONG_PTR),
+    ]
+
+
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", ctypes.c_uint16),
+        ("MaximumLength", ctypes.c_uint16),
+        ("Buffer", ctypes.c_void_p),
+    ]
+
+
+class _ExeOnlyStr(str):
+    """`str` marking a Windows `process_list()` entry whose full PEB `CommandLine` could not be read."""
+    has_args = False
 
 
 _SIGNATURES = {
@@ -50,8 +99,18 @@ _SIGNATURES = {
     "CreateFileW": (HANDLE, [ctypes.c_wchar_p, DWORD, DWORD, ctypes.c_void_p, DWORD, DWORD, HANDLE]),
     "WaitNamedPipeW": (BOOL, [ctypes.c_wchar_p, DWORD]),
     "WriteFile": (BOOL, [HANDLE, ctypes.c_char_p, DWORD, ctypes.POINTER(DWORD), ctypes.c_void_p]),
+    "CreateEventW": (HANDLE, [ctypes.c_void_p, BOOL, BOOL, ctypes.c_wchar_p]),
+    "ResetEvent": (BOOL, [HANDLE]),
+    "CancelIoEx": (BOOL, [HANDLE, ctypes.POINTER(OVERLAPPED)]),
+    "GetOverlappedResult": (BOOL, [HANDLE, ctypes.POINTER(OVERLAPPED), ctypes.POINTER(DWORD), BOOL]),
+}
+_OPT_SIGNATURES = {
+    "QueryFullProcessImageNameW": (BOOL, [HANDLE, DWORD, ctypes.c_wchar_p, ctypes.POINTER(DWORD)]),
+    "GetSystemTimeAsFileTime": (None, [ctypes.POINTER(FILETIME)]),
+    "ReadProcessMemory": (BOOL, [HANDLE, ctypes.c_void_p, ctypes.c_void_p, ULONG_PTR, ctypes.POINTER(ULONG_PTR)]),
 }
 _K32 = None
+_NTDLL = None
 
 
 def kernel32():
@@ -61,8 +120,28 @@ def kernel32():
         for name, (res, args) in _SIGNATURES.items():
             fn = getattr(k, name)
             fn.restype, fn.argtypes = res, args
+        for name, (res, args) in _OPT_SIGNATURES.items():
+            fn = getattr(k, name, None)
+            if fn is not None:
+                fn.restype, fn.argtypes = res, args
         _K32 = k
     return _K32
+
+
+def ntdll():
+    global _NTDLL
+    if _NTDLL is None:
+        nt = ctypes.WinDLL("ntdll")
+        fn = getattr(nt, "NtQuerySystemInformation", None)
+        if fn is not None:
+            fn.restype = LONG
+            fn.argtypes = [DWORD, ctypes.c_void_p, DWORD, ctypes.POINTER(DWORD)]
+        qip = getattr(nt, "NtQueryInformationProcess", None)
+        if qip is not None:
+            qip.restype = LONG
+            qip.argtypes = [HANDLE, DWORD, ctypes.c_void_p, DWORD, ctypes.POINTER(DWORD)]
+        _NTDLL = nt
+    return _NTDLL
 
 
 def last_error() -> int:
@@ -159,9 +238,122 @@ def _int(v) -> int | None:
         return None
 
 
+def read_process_cmdline(pid: int, *, k=None, nt=None) -> str | None:
+    """Read target process PEB `CommandLine` via `NtQueryInformationProcess` + `ReadProcessMemory` (same-user safe)."""
+    pid_val = _pid(pid)
+    if pid_val is None or pid_val <= 4:
+        return None
+    k = k or kernel32()
+    if not hasattr(k, "ReadProcessMemory") or k.ReadProcessMemory is None:
+        return None
+    if nt is None:
+        try:
+            nt = ntdll()
+        except (OSError, AttributeError):
+            return None
+    if not hasattr(nt, "NtQueryInformationProcess") or nt.NtQueryInformationProcess is None:
+        return None
+
+    h = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid_val)
+    if not h:
+        return None
+    try:
+        pbi = _PROCESS_BASIC_INFORMATION()
+        ret_len = DWORD(0)
+        st = nt.NtQueryInformationProcess(
+            h, PROCESS_BASIC_INFORMATION_CLASS, ctypes.byref(pbi), ctypes.sizeof(pbi), ctypes.byref(ret_len),
+        )
+        if st != 0 or not pbi.PebBaseAddress:
+            return None
+        ptr_sz = ctypes.sizeof(ctypes.c_void_p)
+        params_off = 0x20 if ptr_sz == 8 else 0x10
+        cmd_off = 0x70 if ptr_sz == 8 else 0x40
+
+        params_ptr = ctypes.c_void_p(0)
+        nread = ULONG_PTR(0)
+        if not k.ReadProcessMemory(
+            h, ctypes.c_void_p(int(pbi.PebBaseAddress) + params_off),
+            ctypes.byref(params_ptr), ctypes.sizeof(params_ptr), ctypes.byref(nread),
+        ) or not params_ptr.value:
+            return None
+
+        ustr = _UNICODE_STRING()
+        if not k.ReadProcessMemory(
+            h, ctypes.c_void_p(int(params_ptr.value) + cmd_off),
+            ctypes.byref(ustr), ctypes.sizeof(ustr), ctypes.byref(nread),
+        ) or not ustr.Buffer or ustr.Length == 0 or ustr.Length > 65534 or (ustr.Length % 2) != 0:
+            return None
+
+        raw = ctypes.create_string_buffer(ustr.Length)
+        if not k.ReadProcessMemory(
+            h, ctypes.c_void_p(int(ustr.Buffer)), raw, ustr.Length, ctypes.byref(nread),
+        ) or int(nread.value) < int(ustr.Length):
+            return None
+        text = raw.raw[:ustr.Length].decode("utf-16-le", errors="replace").strip("\x00").strip()
+        return text or None
+    finally:
+        k.CloseHandle(h)
+
+
 def process_list() -> list[tuple[int, int, int, str]] | None:
-    """Not built on Windows yet (it needs the command lines of other processes): None means "cannot check"."""
-    return None
+    """[(pid, ppid, age_s, args_or_exe), ...] via Toolhelp32 + PEB CommandLine (fallback image path)."""
+    k = kernel32()
+    snap = k.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return None
+    raw_entries: list[tuple[int, int, str]] = []
+    try:
+        e = PROCESSENTRY32W()
+        e.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = k.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            raw_entries.append((int(e.th32ProcessID), int(e.th32ParentProcessID), e.szExeFile))
+            ok = k.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k.CloseHandle(snap)
+
+    now_ft_obj = FILETIME()
+    if hasattr(k, "GetSystemTimeAsFileTime") and k.GetSystemTimeAsFileTime is not None:
+        k.GetSystemTimeAsFileTime(ctypes.byref(now_ft_obj))
+        now_ft = int(now_ft_obj.value)
+    else:
+        now_ft = int(time.time() * 10_000_000) + EPOCH_AS_FILETIME
+
+    has_query_img = hasattr(k, "QueryFullProcessImageNameW") and k.QueryFullProcessImageNameW is not None
+    nt_mod = None
+    if hasattr(k, "ReadProcessMemory") and k.ReadProcessMemory is not None:
+        try:
+            nt_mod = ntdll()
+        except (OSError, AttributeError):
+            nt_mod = None
+
+    out: list[tuple[int, int, int, str]] = []
+    for pid, ppid, exe_name in raw_entries:
+        age_s = 0
+        img_path = exe_name
+        got_cmdline = False
+        cmdline = None
+        if pid > 4:
+            h = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if h:
+                try:
+                    times = [FILETIME() for _ in range(4)]
+                    if k.GetProcessTimes(h, *(ctypes.byref(x) for x in times)) and times[0].value > 0:
+                        age_s = max(0, int((now_ft - int(times[0].value)) // 10_000_000))
+                    if has_query_img:
+                        buf = ctypes.create_unicode_buffer(4096)
+                        sz = DWORD(len(buf))
+                        if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)) and sz.value > 0:
+                            img_path = buf.value
+                finally:
+                    k.CloseHandle(h)
+            if nt_mod is not None:
+                cmdline = read_process_cmdline(pid, k=k, nt=nt_mod)
+                if cmdline:
+                    got_cmdline = True
+        cmd_val: str = cmdline if got_cmdline and cmdline else _ExeOnlyStr(img_path)
+        out.append((pid, ppid, age_s, cmd_val))
+    return out
 
 
 def parent_chain(start_pid: int | None = None, limit: int = 20) -> list[tuple[int, str]]:
@@ -184,31 +376,63 @@ def parent_chain(start_pid: int | None = None, limit: int = 20) -> list[tuple[in
 
 
 def post_local(endpoint: str, data: bytes, timeout: float) -> None:
-    """Write to a named pipe (\\\\.\\pipe\\...). A busy pipe is tried again until the time limit.
-
-    The time limit covers the open only: the write is synchronous. A message fits in the pipe buffer of a
-    live Claude Code session, so the write returns at once; a hung reader can still block it (DESIGN.md 10.3)."""
+    """Write to a named pipe (\\\\.\\pipe\\...) using overlapped I/O so a paused/full pipe never blocks past timeout."""
     k = kernel32()
     deadline = time.monotonic() + timeout
+    use_overlapped = all(hasattr(k, fn) for fn in ("CreateEventW", "CancelIoEx", "GetOverlappedResult"))
+    flags = FILE_FLAG_OVERLAPPED if use_overlapped else 0
     while True:
-        h = k.CreateFileW(endpoint, GENERIC_READ | GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+        h = k.CreateFileW(endpoint, GENERIC_READ | GENERIC_WRITE, 0, None, OPEN_EXISTING, flags, None)
         if h and h != INVALID_HANDLE_VALUE:
             break
         err, left = last_error(), deadline - time.monotonic()
         if err != ERROR_PIPE_BUSY or left <= 0:
             raise OSError(err, f"cannot open pipe {endpoint}: {_message(err)}")
         k.WaitNamedPipeW(endpoint, max(1, int(left * 1000)))
+    ev = None
     try:
+        if use_overlapped:
+            ev = k.CreateEventW(None, True, False, None)
+            if not ev:
+                err = last_error()
+                raise OSError(err, f"cannot create overlapped event for pipe {endpoint}: {_message(err)}")
         rest = bytes(data)
         while rest:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(WAIT_TIMEOUT, f"timed out writing to pipe {endpoint}")
             n = DWORD()
-            if not k.WriteFile(h, rest, len(rest), ctypes.byref(n), None):
-                err = last_error()
-                raise OSError(err, f"cannot write to pipe {endpoint}: {_message(err)}")
+            if use_overlapped:
+                if hasattr(k, "ResetEvent"):
+                    k.ResetEvent(ev)
+                ov = OVERLAPPED()
+                ov.hEvent = ev
+                ok = k.WriteFile(h, rest, len(rest), ctypes.byref(n), ctypes.byref(ov))
+                if not ok:
+                    err = last_error()
+                    if err != ERROR_IO_PENDING:
+                        raise OSError(err, f"cannot write to pipe {endpoint}: {_message(err)}")
+                    left_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                    if left_ms <= 0 or k.WaitForSingleObject(ev, left_ms) != WAIT_OBJECT_0:
+                        k.CancelIoEx(h, ctypes.byref(ov))
+                        aborted = DWORD()
+                        k.GetOverlappedResult(h, ctypes.byref(ov), ctypes.byref(aborted), True)
+                        raise TimeoutError(WAIT_TIMEOUT, f"timed out writing to pipe {endpoint}")
+                    if not k.GetOverlappedResult(h, ctypes.byref(ov), ctypes.byref(n), False):
+                        err = last_error()
+                        raise OSError(err, f"cannot write to pipe {endpoint}: {_message(err)}")
+                elif not n.value:
+                    k.GetOverlappedResult(h, ctypes.byref(ov), ctypes.byref(n), False)
+            else:
+                if not k.WriteFile(h, rest, len(rest), ctypes.byref(n), None):
+                    err = last_error()
+                    raise OSError(err, f"cannot write to pipe {endpoint}: {_message(err)}")
             if not n.value:  # never loop on a write that moves nothing
                 raise OSError(f"cannot write to pipe {endpoint}: 0 bytes written")
             rest = rest[n.value:]
     finally:
+        if ev:
+            k.CloseHandle(ev)
         k.CloseHandle(h)
 
 
@@ -216,13 +440,22 @@ def system32() -> Path:
     return Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32"  # never a program from PATH
 
 
-def user_sid() -> str:
+def user_identity() -> tuple[str | None, str]:
+    """Return `(domain_qualified_user, sid)` from `whoami.exe /user /fo csv /nh`."""
     r = subprocess.run([str(system32() / "whoami.exe"), "/user", "/fo", "csv", "/nh"], capture_output=True,
                        encoding="utf-8", errors="replace", timeout=20)
-    m = re.search(r'"(S-1-[0-9-]+)"', r.stdout or "")
-    if not m:
-        raise OSError(f"cannot read this user's SID with whoami: {(r.stderr or r.stdout).strip()[:200]}")
-    return m.group(1)
+    out = r.stdout or ""
+    m = re.search(r'"([^"]+)",\s*"(S-1-[0-9-]+)"', out)
+    if m:
+        return m.group(1).strip(), m.group(2).strip()
+    m_sid = re.search(r'"(S-1-[0-9-]+)"', out)
+    if not m_sid:
+        raise OSError(f"cannot read this user's SID with whoami: {(r.stderr or out).strip()[:200]}")
+    return None, m_sid.group(1)
+
+
+def user_sid() -> str:
+    return user_identity()[1]
 
 
 ACL_MARK = ".acl-set"
@@ -247,14 +480,119 @@ def private_dir(path, top: bool = False) -> None:
     mark.write_text("icacls /inheritance:r, this user and SYSTEM only\n", encoding="utf-8")
 
 
-def private_state(path, top: bool = False) -> tuple[bool | None, str]:
-    """bus doctor: only the mark of a done private_dir on the top folder is checked, not the ACL itself.
-    What is in the folder inherits its ACL and is not checked."""
+_SYSTEM_PRINCIPALS = frozenset({
+    "nt authority\\system",
+    "builtin\\administrators",
+    "*s-1-5-18",
+    "s-1-5-18",
+    "*s-1-5-32-544",
+    "s-1-5-32-544",
+})
+
+
+def verify_icacls_output(output: str, current_sid: str | None = None,
+                         current_user: str | None = None,
+                         current_domain: str | None = None) -> tuple[bool, str]:
+    """Verify `icacls <path>` output grants access only to the current user (exact domain/machine or SID), SYSTEM, and Administrators."""
+    allowed = set(_SYSTEM_PRINCIPALS)
+    if current_sid:
+        s_low = current_sid.strip().lower()
+        allowed.update({s_low, f"*{s_low}"})
+
+    raw_user = (current_user or "").strip().lower()
+    if "\\" in raw_user:
+        udom, uname = raw_user.split("\\", 1)
+    else:
+        uname = raw_user or (os.environ.get("USERNAME") or "").strip().lower()
+        udom = (
+            current_domain.strip().lower()
+            if current_domain is not None
+            else (os.environ.get("USERDOMAIN") or "").strip().lower()
+        )
+    comp = (os.environ.get("COMPUTERNAME") or "").strip().lower()
+    if uname:
+        if udom:
+            allowed.add(f"{udom}\\{uname}")
+            if not comp or udom == comp:
+                allowed.add(uname)
+        elif comp:
+            allowed.add(f"{comp}\\{uname}")
+            allowed.add(uname)
+        else:
+            allowed.add(uname)
+
+    principals: list[str] = []
+    unexpected: list[str] = []
+    first_path_stripped = False
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith("successfully processed"):
+            continue
+        if not first_path_stripped:
+            first_path_stripped = True
+            # First line begins with `<path> <PRINCIPAL>:(...)`; preserve drive colon (`C:\...`).
+            m_first = re.search(r"\s+([^\s:][^:]*:\()", raw_line)
+            if m_first:
+                line = raw_line[m_first.start(1):].strip()
+            else:
+                continue
+        if ":(" not in line:
+            continue
+        principal = line.split(":(", 1)[0].strip()
+        if not principal:
+            continue
+        principals.append(principal)
+        p_low = principal.lower()
+        if p_low not in allowed:
+            unexpected.append(principal)
+
+    if not principals:
+        return False, "icacls returned no readable ACE entries"
+    if unexpected:
+        return False, f"unexpected Windows ACL principal(s): {', '.join(dict.fromkeys(unexpected))}"
+    return True, f"private Windows ACL verified ({', '.join(dict.fromkeys(principals))})"
+
+
+def private_state(path, top: bool = False, runner=None, sid_fn=None) -> tuple[bool | None, str]:
+    """Verify Windows folder/file privacy via `.acl-set` and `icacls.exe` (when available on Windows)."""
+    p = Path(path)
+    icacls_exe = system32() / "icacls.exe"
+    can_run_icacls = runner is not None or (os.name == "nt" and icacls_exe.is_file())
+    under_marked_bus = any((parent / ACL_MARK).exists() for parent in p.parents)
+
     if not top:
-        return None, "not checked: inherits the ACL of the bus folder"
-    if not (Path(path) / ACL_MARK).exists():
-        return False, f"no {ACL_MARK} mark: the private ACL was not set (the next bus start sets it)"
-    return True, f"{ACL_MARK} mark found: the private ACL was set (the ACL itself is not read)"
+        if under_marked_bus and runner is None:
+            return None, "not checked: inherits the ACL of the bus folder"
+        if not can_run_icacls:
+            return None, "not checked: inherits the ACL of the bus folder"
+    else:
+        if not (p / ACL_MARK).exists():
+            return False, f"no {ACL_MARK} mark: the private ACL was not set (the next bus start sets it)"
+        if not can_run_icacls:
+            return True, f"{ACL_MARK} mark found: the private ACL was set (the ACL itself is not read)"
+
+    whoami_user = None
+    try:
+        if sid_fn is not None:
+            sid_val = sid_fn()
+        else:
+            whoami_user, sid_val = user_identity()
+    except OSError:
+        sid_val = None
+    try:
+        if runner is not None:
+            rc, out_txt = runner([str(icacls_exe), str(p)])
+        else:
+            r = subprocess.run(
+                [str(icacls_exe), str(p)],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=15,
+            )
+            rc, out_txt = r.returncode, (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"could not run icacls on {p}: {e}"[:250]
+    if rc != 0:
+        return False, f"icacls check failed ({rc}) on {p}"
+    return verify_icacls_output(out_txt, current_sid=sid_val, current_user=whoami_user)
 
 
 def write_private(path, text: str) -> None:
@@ -314,7 +652,24 @@ def extra_path() -> list[str]:
 
 
 def boot_id() -> str | None:
-    """Coarse boot timestamp on Windows via GetTickCount64 (60 s bucket), or None when unavailable."""
+    """Stable kernel boot timestamp via ntdll.NtQuerySystemInformation(3), falling back to GetTickCount64."""
+    try:
+        fn_nt = getattr(ntdll(), "NtQuerySystemInformation", None)
+        if fn_nt is not None:
+            info = _SYSTEM_TIMEOFDAY_INFO()
+            ret_len = DWORD()
+            status = fn_nt(
+                SYSTEM_TIMEOFDAY_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+                ctypes.byref(ret_len),
+            )
+            if status == 0 and info.BootTime > 0:
+                boot_sec = int(info.BootTime) // 10_000_000
+                if boot_sec > 0:
+                    return f"windows-nt:{boot_sec}"
+    except (OSError, AttributeError, ValueError, TypeError):
+        pass
     try:
         fn = getattr(kernel32(), "GetTickCount64", None)
         if fn is None:

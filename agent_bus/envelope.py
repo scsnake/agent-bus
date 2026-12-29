@@ -23,6 +23,7 @@ ENVELOPE_KINDS = (
     "task_claim_req",
     "task_update_req",
     "task_cancel_req",
+    "task_reassign_req",
     "task_sync",
     "ack",
     "file",
@@ -163,6 +164,29 @@ def _req_str(payload: dict, key: str, kind: str) -> str:
     return val
 
 
+MAX_AFTER_DEPS = 64
+
+
+def _validate_after(payload: dict, kind: str) -> None:
+    if "after" not in payload or payload["after"] is None:
+        return
+    after = payload["after"]
+    if not isinstance(after, list) or len(after) > MAX_AFTER_DEPS:
+        raise BusError(f"{kind} payload 'after' must be a list of at most {MAX_AFTER_DEPS} task refs")
+    for item in after:
+        if isinstance(item, bool):
+            raise BusError(f"{kind} payload 'after' item {item!r} cannot be a boolean")
+        if isinstance(item, int):
+            if item <= 0:
+                raise BusError(f"{kind} payload 'after' integer id must be > 0 (got {item})")
+        elif isinstance(item, str):
+            dev, _ = parse_task_ref(item)
+            if dev is None or item != item.strip():
+                raise BusError(f"{kind} payload 'after' string ref {item!r} must be '<device>/<id>'")
+        else:
+            raise BusError(f"{kind} payload 'after' item {item!r} must be a positive int or '<device>/<id>'")
+
+
 def _validate_payload(kind: str, task: str | None, op_id: str | None, payload: dict) -> None:
     if kind == "message":
         text = payload.get("text")
@@ -183,6 +207,11 @@ def _validate_payload(kind: str, task: str | None, op_id: str | None, payload: d
             raise BusError("task_create_req requires op_id")
         _req_str(payload, "creator", kind)
         _req_str(payload, "title", kind)
+        if payload.get("to") is not None and (not isinstance(payload["to"], str) or not payload["to"].strip()):
+            raise BusError("task_create_req payload 'to' must be a non-empty string or null")
+        _validate_after(payload, kind)
+        if "has_files" in payload and not isinstance(payload["has_files"], bool):
+            raise BusError("task_create_req payload 'has_files' must be a boolean")
     elif kind == "task_claim_req":
         if not task or not op_id:
             raise BusError("task_claim_req requires task and op_id")
@@ -197,6 +226,13 @@ def _validate_payload(kind: str, task: str | None, op_id: str | None, payload: d
         if not task or not op_id:
             raise BusError("task_cancel_req requires task and op_id")
         _req_str(payload, "actor", kind)
+    elif kind == "task_reassign_req":
+        if not task or not op_id:
+            raise BusError("task_reassign_req requires task and op_id")
+        _req_str(payload, "actor", kind)
+        _req_str(payload, "to", kind)
+        if "force" in payload and not isinstance(payload["force"], bool):
+            raise BusError("task_reassign_req payload 'force' must be a boolean")
     elif kind == "task_sync":
         if not task:
             raise BusError("task_sync requires task")
@@ -210,3 +246,14 @@ def _validate_payload(kind: str, task: str | None, op_id: str | None, payload: d
         _req_str(payload, "title", kind)
         _req_str(payload, "creator", kind)
         _req_str(payload, "state", kind)
+        for opt_actor in ("assignee", "owner"):
+            val = payload.get(opt_actor)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                raise BusError(f"task_sync payload {opt_actor!r} must be a non-empty string or null")
+        for opt_txt in ("body", "note"):
+            val = payload.get(opt_txt)
+            if val is not None and not isinstance(val, str):
+                raise BusError(f"task_sync payload {opt_txt!r} must be a string")
+        _validate_after(payload, kind)
+        if "has_files" in payload and not isinstance(payload["has_files"], bool):
+            raise BusError("task_sync payload 'has_files' must be a boolean")

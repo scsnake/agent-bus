@@ -110,7 +110,7 @@ def plan_init(root: Path | None, pathway: str, device_id: str | None = None, hub
     dev = check_device_id(device_id or default_device_id())
     if dev == "local":
         raise BusError("choose a unique device_id other than 'local' for cross-device mode")
-    allow = [check_device_id(d) for d in (allow_devices or [])]
+    allow = list(dict.fromkeys(check_device_id(d) for d in (allow_devices or [])))
 
     root_p = Path(root or bus_dir()).expanduser().resolve()
     relay_cfg: dict = {"pathway": pathway, "tier": SUPPORT_TIERS[pathway]}
@@ -122,6 +122,8 @@ def plan_init(root: Path | None, pathway: str, device_id: str | None = None, hub
         hdev = check_device_id(hub_device)
         if hdev == dev:
             raise BusError(f"device_id {dev!r} cannot equal hub_device {hdev!r}")
+        if allow and hdev not in allow:
+            allow.append(hdev)
         parsed = urllib.parse.urlsplit((hub_url or "").strip())
         if parsed.scheme not in ("https", "http") or not parsed.hostname:
             raise BusError("hub pathway requires --hub-url https://<host>:<port>")

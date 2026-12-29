@@ -22,6 +22,73 @@ from .store import ACTIVE_TASK_STATES, Bus, BusError, Settings, bus_dir
 
 CLIS = ("claude", "codex", "agy")
 VERSION_TIMEOUT = 15  # seconds; a CLI that starts slowly (agy, the first run after an update)
+BAD_LINUX_FS = frozenset({"drvfs", "9p", "cifs", "smb3", "smbfs", "nfs", "nfs4"})
+
+
+def _unescape_mount_path(raw: str) -> str:
+    return (
+        raw.replace(r"\040", " ")
+        .replace(r"\011", "\t")
+        .replace(r"\012", "\n")
+        .replace(r"\134", "\\")
+    )
+
+
+def _to_posix_mount_target(raw: str | Path) -> str:
+    s = str(raw).replace("\\", "/")
+    if len(s) >= 3 and s[1] == ":" and s[0].isalpha() and s[2] == "/":
+        s = s[2:]
+    if not s.startswith("/"):
+        s = "/" + s
+    while "//" in s:
+        s = s.replace("//", "/")
+    return s.rstrip("/") or "/"
+
+
+def check_filesystem(root: Path, mounts_path: Path = Path("/proc/mounts"),
+                     platform: str | None = None) -> list[dict]:
+    """Warn/fail on Linux/WSL when `bus_dir` lives on drvfs/9p (`/mnt/c`) or a network share (NFS/SMB)."""
+    plat = (platform or sys.platform).lower()
+    if not plat.startswith("linux") or not mounts_path.is_file():
+        return []
+    try:
+        raw_str = str(root)
+        if os.name == "nt" or "\\" in raw_str or (len(raw_str) >= 2 and raw_str[1] == ":" and raw_str[0].isalpha()):
+            resolved = _to_posix_mount_target(raw_str)
+        else:
+            probe = Path(root).expanduser()
+            cur = probe
+            while not cur.exists() and cur != cur.parent:
+                cur = cur.parent
+            if cur.exists() and cur != Path("/"):
+                resolved = _to_posix_mount_target(cur.resolve() / probe.relative_to(cur))
+            else:
+                resolved = _to_posix_mount_target(probe)
+        lines = mounts_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    best_mnt = ""
+    best_fs = ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mnt = _unescape_mount_path(parts[1])
+        fstype = parts[2].lower()
+        if resolved == mnt or (mnt == "/" and not best_mnt) or resolved.startswith(mnt.rstrip("/") + "/"):
+            if len(mnt) >= len(best_mnt):
+                best_mnt, best_fs = mnt, fstype
+    if not best_fs:
+        return []
+    if best_fs in BAD_LINUX_FS or best_fs.startswith("nfs"):
+        return [check(
+            "filesystem",
+            False,
+            f"{root} is mounted on {best_fs} ({best_mnt}): SQLite WAL locks break over WSL /mnt/* and network "
+            f"filesystems; move AGENT_BUS_DIR to a native Linux ext4/xfs home folder with its own device_id",
+        )]
+    return []
 
 
 def run_cmd(cmd: list[str], timeout: float = VERSION_TIMEOUT) -> tuple[int, str]:
@@ -194,12 +261,32 @@ def check_servers() -> dict:
     s = servers.mcp_servers()
     if s is None:
         return check("mcp servers", None, "this system cannot list processes: not checked")
-    old = [x for x in s if x["old"]]
-    if old:
-        return check("mcp servers", False, f"{len(old)} of {len(s)} run code older than this install: "
-                                           f"{'; '.join(x['session'] for x in old)}. A server of 0.3.1 or later takes over "
-                                           f"a new install by itself within a minute. If they stay in this list, {servers.RECONNECT}")
-    return check("mcp servers", True if s else None, f"{len(s)} running, all on this code")
+    inspect_svcs = not (
+        servers.mcp_servers is not servers._ORIG_MCP_SERVERS
+        and servers.service_processes is servers._ORIG_SERVICE_PROCESSES
+    )
+    svcs = (servers.service_processes() or []) if inspect_svcs else []
+    old_mcp = [x for x in s if x["old"]]
+    old_svc = [x for x in svcs if x["old"]]
+    if old_mcp or old_svc:
+        parts = []
+        if old_mcp:
+            parts.append(
+                f"{len(old_mcp)} of {len(s)} run code older than this install: "
+                f"{'; '.join(x['session'] for x in old_mcp)}. A server of 0.3.1 or later takes over "
+                f"a new install by itself within a minute. If they stay in this list, {servers.RECONNECT}"
+            )
+        if old_svc:
+            svc_desc = ", ".join(f"{x['kind']} pid {x['pid']}" for x in old_svc)
+            parts.append(
+                f"outdated background service(s): {svc_desc} "
+                f"(auto-refreshes on POSIX within ~30 s, or restart `bus daemon` / `bus hub`)"
+            )
+        return check("mcp servers", False, " | ".join(parts))
+    svc_names = ", ".join(f"{x['kind']} pid {x['pid']}" for x in svcs)
+    svc_tail = f"; background services current ({svc_names})" if svcs else ""
+    ok_val = True if (s or svcs) else None
+    return check("mcp servers", ok_val, f"{len(s)} running, all on this code{svc_tail}")
 
 
 def _agy_matcher_covers(matcher, tool: str) -> bool:
@@ -555,7 +642,7 @@ def run(root: Path | None = None, runner=None, now=time.time, apply: bool = Fals
     """All checks. runner(cmd) -> (returncode, output) can be replaced in tests. apply: the safe node fixes."""
     root = Path(root or bus_dir())
     runner = runner or run_cmd
-    checks = check_folder(root)
+    checks = check_filesystem(root, platform=platform) + check_folder(root)
     device = None
     try:
         settings = Settings.load(root)

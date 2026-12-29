@@ -78,7 +78,8 @@ def test_f_refused_message_or_task_takes_the_files_back(pair, outbox, proj):
                  lambda: ops.send_message(pair, "@boss", "@w1", "x", deliver=outbox, paths=[5])):
         with pytest.raises(BusError):
             call()
-        assert files.rows(pair) == [] and not list((pair.root / "files").glob("*"))
+        assert (files.rows(pair) == [] and not list((pair.root / "files").glob("*"))
+                and not list((pair.root / "bound_files").glob("*")))
     assert pair.inbox("@w1") == []
 
 
@@ -532,6 +533,7 @@ def test_f_x_large_file_goes_in_parts_and_wakes_who_asked(two, proj, monkeypatch
 
 def test_f_x_asked_before_the_offer_came(two):
     f, = two.send("report.pdf")
+    two.b.add_message("laptop/@boss", "@w1", f"out-of-order message mentioning - {f['id']} report.pdf")
     assert ops.get_file(two.b, "@w1", f["id"])["state"] == "waiting"
     two.both()
     assert any("is here" in b for _, b in two.woken)
@@ -614,6 +616,7 @@ def test_f_the_total_limit_counts_the_copies_of_the_same_batch(pair, outbox, mon
 
 def test_f_x_only_the_overdue_wait_ends(two, clock, monkeypatch):
     fid, ttl = "e" * 12, two.b.settings.message_ttl
+    two.b.add_message("laptop/@boss", "@w1", f"out-of-order ref - {fid} lost.bin")
     waits = lambda: [w["who"] for w in two.b.db.execute("SELECT who FROM file_wants ORDER BY who")]
     for who in ("user:old", "user:again"):
         ops.get_file(two.b, who, fid)
@@ -657,6 +660,7 @@ def test_f_a_delivery_error_keeps_the_files(pair, monkeypatch):
 
 def test_f_x_the_wait_is_one_step_with_the_state_check(two, monkeypatch):
     f, = two.send("report.pdf")
+    two.b.add_message("laptop/@boss", "@w1", f"out-of-order ref - {f['id']} report.pdf")
     real, seen = files.row, []
     monkeypatch.setattr(files, "row", lambda bus, i: (seen.append(bus.db.in_transaction), real(bus, i))[1])
     ops.get_file(two.b, "@w1", f["id"])
@@ -665,6 +669,7 @@ def test_f_x_the_wait_is_one_step_with_the_state_check(two, monkeypatch):
 
 def test_f_x_a_crash_after_the_last_chunk_loses_no_wake(two, monkeypatch):
     f, = two.send("report.pdf")
+    two.b.add_message("laptop/@boss", "@w1", f"out-of-order ref - {f['id']} report.pdf")
     ops.get_file(two.b, "@w1", f["id"])
     two.cycle(two.a, two.ra)
     real = Bus.record_seen_envelope
@@ -679,6 +684,7 @@ def test_f_x_a_crash_after_the_last_chunk_loses_no_wake(two, monkeypatch):
 def test_f_x_waiting_sessions_learn_that_a_file_failed(two, proj, clock, monkeypatch):
     two.b.settings.file_max_bytes = 5
     f, = two.send("report.pdf")
+    two.b.add_message("laptop/@boss", "@w1", f"out-of-order ref - {f['id']} report.pdf and - {'e' * 12} lost.txt")
     ops.get_file(two.b, "@w1", f["id"])
     two.both()
     assert any(to == "@w1" and "was refused here" in b and "too large" in b for to, b in two.woken)
@@ -704,6 +710,8 @@ def test_f_x_waiting_sessions_learn_that_a_file_failed(two, proj, clock, monkeyp
 def test_f_x_no_files_for_a_remote_creator_without_a_device(two):
     t = ops.create_task(two.a, "user:cli", "server/@w1", "t", "b", deliver=lambda *x: None)["task"]
     two.both()
+    # Simulate a legacy pre-upgrade mirror row whose creator lacked a device prefix (`user:cli`).
+    two.b.db.execute("UPDATE tasks SET creator='user:cli' WHERE global_id=?", (t["global_id"],))
     ops.claim_task(two.b, "@w1", t["global_id"])
     with pytest.raises(BusError, match="on another device"):
         ops.update_task(two.b, "@w1", t["global_id"], "done", "ok", paths=["report.pdf"])

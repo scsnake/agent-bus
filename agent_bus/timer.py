@@ -149,10 +149,17 @@ def file_encoding(text: str) -> str:
     return "utf-16" if text.startswith('<?xml version="1.0" encoding="UTF-16"?>') else "utf-8"
 
 
+def _default_runner(cmd: list[str]) -> tuple[int, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after 15 s: {' '.join(cmd)}"
+
+
 def apply(p: dict, runner=None) -> list[dict]:
     """Do a plan. runner(cmd) -> (returncode, output) can be replaced in tests."""
-    run = runner or (lambda cmd: (lambda r: (r.returncode, (r.stdout + r.stderr).strip()))(
-        subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")))
+    run = runner or _default_runner
     results = []
     for path, text in p["write"].items():
         f = Path(path)

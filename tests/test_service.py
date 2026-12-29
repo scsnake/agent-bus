@@ -190,9 +190,14 @@ def test_doc_open_folder_fails(doc_env):
 def test_doc_windows_acl_mark(tmp_path):
     ok, how = os_win.private_state(tmp_path, top=True)
     assert ok is False and "mark" in how
-    (tmp_path / os_win.ACL_MARK).write_text("x", encoding="utf-8")
-    ok, how = os_win.private_state(tmp_path, top=True)
-    assert ok is True and "not read" in how and "only this user" not in how
+    if os.name == "nt":
+        os_win.private_dir(tmp_path, top=True)
+        ok, how = os_win.private_state(tmp_path, top=True)
+        assert ok is True and "verified" in how and "only this user" not in how
+    else:
+        (tmp_path / os_win.ACL_MARK).write_text("x", encoding="utf-8")
+        ok, how = os_win.private_state(tmp_path, top=True)
+        assert ok is True and "not read" in how and "only this user" not in how
 
 
 def test_doc_windows_inherited_items_are_not_checked(doc_env, monkeypatch):

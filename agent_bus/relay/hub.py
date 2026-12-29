@@ -1,16 +1,16 @@
 """Stdlib HTTPS relay client for the self-hosted agent-bus hub (DESIGN.md 9.5, 9.8 Phase 2).
 
-Uses only Python stdlib (`urllib.request`, `ssl`, `email.utils`). Disables HTTP proxies and
-redirects so bearer tokens never leak off the configured hub endpoint.
+Uses only Python stdlib (`http.client`, `ssl`, `email.utils`). Pools a persistent HTTP/1.1 keep-alive
+connection directly to the configured hub host/port (never proxies or follows redirects) so bearer tokens
+never leak and 2 s sync loops do not repeat TLS handshakes every request.
 """
 import email.utils
 import http.client
 import json
 import ssl
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from ..envelope import SHA256_RE, validate_envelope
@@ -18,15 +18,12 @@ from ..store import MAX_REPORT_CHARS, BusError
 from .base import Relay, RelayOffline
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise BusError(f"hub returned unexpected redirect ({code}) to {newurl!r}: refused")
+REDIRECT_CODES = (301, 302, 303, 307, 308)
+FILE_LIMIT_TTL = 300.0
 
 
 class HubRelay(Relay):
-    """Per-device HTTPS client handle to an agent-bus hub."""
+    """Per-device HTTPS client handle to an agent-bus hub with HTTP/1.1 keep-alive connection pooling."""
 
     def __init__(self, url: str, token: str, cafile: str | Path | None = None,
                  timeout: float = 15.0, allow_http: bool = False):
@@ -35,6 +32,10 @@ class HubRelay(Relay):
         parsed = urllib.parse.urlsplit(url.strip())
         if parsed.scheme not in ("https", "http") or not parsed.hostname:
             raise BusError(f"bad hub url {url!r}: expected https://<host>:<port>")
+        try:
+            port = parsed.port
+        except ValueError as e:
+            raise BusError(f"bad hub url {url!r}: {e}") from None
         if parsed.scheme == "http":
             if not allow_http or parsed.hostname not in LOOPBACK_HOSTS:
                 raise BusError(f"plain http:// hub url refused ({url!r}): use https:// "
@@ -44,55 +45,104 @@ class HubRelay(Relay):
             raise BusError("hub bearer token is empty")
 
         self.base_url = url.strip().rstrip("/")
+        self._scheme = parsed.scheme
+        self._host = parsed.hostname
+        self._port = port or (443 if parsed.scheme == "https" else 80)
+        self._base_path = (parsed.path or "").rstrip("/")
         self._token = tok
         self.timeout = float(timeout)
-        handlers: list[urllib.request.BaseHandler] = [
-            urllib.request.ProxyHandler({}),
-            _NoRedirect(),
-        ]
+        self._ssl_context: ssl.SSLContext | None = None
         if parsed.scheme == "https":
             ca = str(Path(cafile).expanduser()) if cafile else None
             if ca and not Path(ca).is_file():
                 raise BusError(f"hub CA file not found: {ca}")
-            ctx = ssl.create_default_context(cafile=ca)
-            handlers.append(urllib.request.HTTPSHandler(context=ctx))
-        self._opener = urllib.request.build_opener(*handlers)
+            self._ssl_context = ssl.create_default_context(cafile=ca)
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._file_limit_cache: tuple[float, int | None] | None = None
+
+    def _new_connection(self) -> http.client.HTTPConnection:
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(
+                self._host, self._port, timeout=self.timeout, context=self._ssl_context,
+            )
+        return http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
+
+    def _drop_conn_locked(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._drop_conn_locked()
 
     def _req(self, method: str, path: str, body: bytes | None = None,
              content_type: str | None = None, auth: bool = True,
              allow_404: bool = False) -> tuple[int, dict[str, str], bytes]:
-        headers = {"Connection": "close"}
+        headers = {"Connection": "keep-alive"}
         if auth:
             headers["Authorization"] = f"Bearer {self._token}"
         if content_type:
             headers["Content-Type"] = content_type
-        req = urllib.request.Request(self.base_url + path, data=body, headers=headers, method=method)
-        try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
-                hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                return resp.status, hdrs, resp.read()
-        except urllib.error.HTTPError as e:
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+        full_path = (self._base_path + path) or "/"
+
+        with self._lock:
+            code = 0
+            hdrs: dict[str, str] = {}
             raw = b""
-            try:
-                raw = e.read()
-            except OSError:
-                pass
-            if allow_404 and e.code == 404:
-                return 404, {}, raw
-            msg = raw.decode("utf-8", errors="replace").strip()[:200] or str(e.reason)
-            if e.code in (401, 403):
-                raise BusError(f"hub authentication failed ({e.code}): {msg}") from None
-            if e.code in (408, 429) or e.code >= 500:
-                raise RelayOffline(f"hub temporary error ({e.code}): {msg}") from None
-            raise BusError(f"hub rejected request ({e.code}): {msg}") from None
-        except urllib.error.URLError as e:
-            if isinstance(e.reason, ssl.SSLCertVerificationError):
-                raise BusError(f"hub TLS verification failed: {e.reason}") from None
-            raise RelayOffline(f"hub unreachable: {e.reason}") from None
-        except ssl.SSLCertVerificationError as e:
-            raise BusError(f"hub TLS verification failed: {e}") from None
-        except (TimeoutError, OSError, http.client.HTTPException) as e:
-            raise RelayOffline(f"hub unreachable: {e}") from None
+            reason = ""
+            for attempt in range(2):
+                reused = self._conn is not None
+                conn = self._conn if reused else self._new_connection()
+                self._conn = conn
+                try:
+                    conn.request(method, full_path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    code = resp.status
+                    reason = resp.reason or ""
+                    hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    raw = resp.read()
+                    if resp.will_close or "close" in hdrs.get("connection", "").lower():
+                        self._drop_conn_locked()
+                    break
+                except ssl.SSLCertVerificationError as e:
+                    self._drop_conn_locked()
+                    raise BusError(f"hub TLS verification failed: {e}") from None
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.CannotSendRequest,
+                    http.client.ResponseNotReady,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    TimeoutError,
+                    ssl.SSLError,
+                    http.client.HTTPException,
+                    OSError,
+                ) as e:
+                    self._drop_conn_locked()
+                    if reused and attempt == 0:
+                        continue
+                    raise RelayOffline(f"hub unreachable: {e}") from None
+
+        if code in REDIRECT_CODES:
+            loc = hdrs.get("location", "")
+            raise BusError(f"hub returned unexpected redirect ({code}) to {loc!r}: refused")
+        if 200 <= code < 300:
+            return code, hdrs, raw
+        if allow_404 and code == 404:
+            return 404, {}, raw
+        msg = raw.decode("utf-8", errors="replace").strip()[:200] or reason
+        if code in (401, 403):
+            raise BusError(f"hub authentication failed ({code}): {msg}")
+        if code in (408, 429) or code >= 500:
+            raise RelayOffline(f"hub temporary error ({code}): {msg}")
+        raise BusError(f"hub rejected request ({code}): {msg}")
 
     def _json_req(self, method: str, path: str, obj: dict | None = None, auth: bool = True) -> tuple[dict, dict[str, str]]:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8") if obj is not None else None
@@ -158,8 +208,15 @@ class HubRelay(Relay):
 
     def file_limit(self) -> int | None:
         """A hub older than 0.3.0 deletes the chunks of a waiting file after an hour: it cannot keep files."""
-        data, _ = self._json_req("GET", "/health", auth=False)
-        return None if data.get("files") is True else 0
+        now = time.monotonic()
+        req_fn = self._json_req
+        cached = getattr(self, "_file_limit_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 3 and cached[0] == req_fn and now < cached[1]:
+            return cached[2]
+        data, _ = req_fn("GET", "/health", auth=False)
+        val = None if data.get("files") is True else 0
+        self._file_limit_cache = (req_fn, now + FILE_LIMIT_TTL, val)
+        return val
 
     def publish_presence(self, record: dict) -> None:
         self._json_req("PUT", "/v1/presence", obj=record)
@@ -168,3 +225,6 @@ class HubRelay(Relay):
         data, _ = self._json_req("GET", "/v1/presence")
         pres = data.get("presence")
         return pres if isinstance(pres, dict) else {}
+
+    def adjust_cursor(self, new_cursor: str | None, retry_envs: list[dict]) -> str | None:
+        return new_cursor

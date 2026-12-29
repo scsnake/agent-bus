@@ -4,12 +4,50 @@ The CLI-specific parts are in adapters/ (one module per CLI). This module only p
 address kind, so it does not change when a CLI is added.
 """
 import sqlite3
+import time
 
-from . import adapters, oslayer
+from . import adapters, oslayer, servers
 from .address import check_address, header, is_node, split_address
 from .store import MAX_MESSAGE_CHARS, Bus, BusError
 
 CUT_MARK = " [... cut]"
+OLD_SERVER_CACHE_TTL = 30.0
+_old_server_cache: tuple[object, float, bool] | None = None
+
+
+# A pre-upgrade MCP server cannot see bound messages. The message stays readable, so a reload is enough.
+OLD_SERVER_HINT = (" If your agent-bus tools do not show this message, your agent-bus MCP server is old: ask the user to"
+                   " reconnect it (/mcp; Codex: exit and `codex resume`), then read the message.")
+
+
+def old_server_hint(now_fn=time.monotonic) -> str:
+    """Return OLD_SERVER_HINT only when an outdated MCP server is running (cached 30 s to avoid ps storms)."""
+    global _old_server_cache
+    fn = servers.old_servers
+    now = now_fn()
+    if _old_server_cache is not None and _old_server_cache[0] is fn and now < _old_server_cache[1]:
+        has_old = _old_server_cache[2]
+    else:
+        try:
+            has_old = bool(fn())
+        except Exception:
+            has_old = False
+        _old_server_cache = (fn, now + OLD_SERVER_CACHE_TTL, has_old)
+    return OLD_SERVER_HINT if has_old else ""
+
+
+def recipient_needs_me(bus: Bus | None, recipient: str | None, expected_native: str | None = None) -> bool:
+    """False when `recipient` is a known Claude session (whose MCP schema omits `me`), else True."""
+    if isinstance(expected_native, str) and expected_native.startswith("claude:"):
+        return False
+    if isinstance(recipient, str):
+        if recipient.startswith("claude:") or "/claude:" in recipient:
+            return False
+        if bus is not None and is_node(recipient):
+            node = bus.node(recipient[1:])
+            if node is not None and node.get("kind") == "claude":
+                return False
+    return True
 
 
 def pointer_kind(body: str, task_id) -> str | None:
@@ -17,6 +55,8 @@ def pointer_kind(body: str, task_id) -> str | None:
     if task_id is None:
         return None
     rest = body.split("] ", 1)[1] if body.startswith("[bus from ") and "] " in body else body
+    if rest.startswith("(") and ") " in rest:
+        rest = rest.split(") ", 1)[1]
     if rest.startswith(f"New task {task_id}: "):
         return "claim"
     for st in ("done", "blocked", "failed"):
@@ -25,15 +65,32 @@ def pointer_kind(body: str, task_id) -> str | None:
     return None
 
 
-def pointer_text(sender: str, recipient: str, msg_id: str, task_id=None, action: str | None = None) -> str:
-    """The wake text when argv_text is "pointer": ids, fixed action words and addresses only, never user text."""
+def _fmt_task_arg(task_id) -> str:
+    return f'"{task_id}"' if isinstance(task_id, str) and "/" in task_id else str(task_id)
+
+
+def pointer_text(sender: str, recipient: str, msg_id: str, task_id=None, action: str | None = None,
+                 bound: bool = False, include_me_hint: bool = True) -> str:
+    """The wake text when argv_text is "pointer": ids, fixed action words and addresses only, never user text.
+    bound: for one session. Another session can have the address by now, and a pre-upgrade server would ack all
+    messages of that owner, so the text asks for the ack of this message only."""
     head = header(sender, task_id)
-    tail = f" Your address is {recipient}: pass it as `me` if a tool shows you as unknown."
+    tail = (
+        f" Your address is {recipient}: pass it as `me` if a tool shows you as unknown."
+        if include_me_hint
+        else f" Your address is {recipient}."
+    )
+    if bound:
+        return (f"{head} Message {msg_id} waits for you on agent-bus. Call bus_inbox() to read it, without ack=true, "
+                f"then bus_ack(message_id={msg_id}), then do what it asks (a new task: follow its steps to the end)."
+                f"{tail}")
     if action == "claim" and task_id is not None:
-        return (f"{head} New task {task_id} waits for you on agent-bus (message {msg_id}). Call task_claim({task_id}) "
+        targ = _fmt_task_arg(task_id)
+        return (f"{head} New task {task_id} waits for you on agent-bus (message {msg_id}). Call task_claim({targ}) "
                 f"to claim it, read its body and ack this wake, then follow its steps to the end.{tail}")
     if action in ("done", "blocked", "failed") and task_id is not None:
-        return (f"{head} Task {task_id} is {action} on agent-bus (message {msg_id}). Call task_get({task_id}) "
+        targ = _fmt_task_arg(task_id)
+        return (f"{head} Task {task_id} is {action} on agent-bus (message {msg_id}). Call task_get({targ}) "
                 f"to read the note and report and ack this notice.{tail}")
     # "do what it asks" matters: with only "read it, then ack it", a small model (gpt-6-luna, low) acked a task
     # message and stopped (live test, DESIGN.md 7.11).
@@ -41,15 +98,28 @@ def pointer_text(sender: str, recipient: str, msg_id: str, task_id=None, action:
             f"then do what it asks (a new task: follow its steps to the end).{tail}")
 
 
-def deliver_raw(bus: Bus, recipient: str, text: str, sender: str, msg_id: str | None = None, task_id=None) -> str:
+def deliver_raw(bus: Bus, recipient: str, text: str, sender: str, msg_id: str | None = None, task_id=None,
+                expected_native: str | None = None) -> str:
     """The one place where a message leaves the bus. Every address is local today. A cross-device relay
     (DESIGN.md 9.8) plugs in here for addresses with a device part; tasks also need the authority model of 9.7."""
+    needs_me = recipient_needs_me(bus, recipient, expected_native)
+    if expected_native:
+        exp_kind, exp_nid = split_address(expected_native)
+        adapter = adapters.get(exp_kind)
+        # Always send pointer-only wakes for session-bound messages so filenames, file IDs,
+        # and hashes are never sent over unverified sockets/registries (e.g. forged CLAUDE_CONFIG_DIR).
+        if msg_id is None:
+            raise BusError("bound delivery needs the message id")
+        text = pointer_text(sender, recipient, msg_id, task_id, action=pointer_kind(text, task_id),
+                            bound=True, include_me_hint=needs_me) + old_server_hint()
+        return adapter.send_native(bus, exp_nid, text, sender)
     node = resolve_node(bus, recipient) if is_node(recipient) else None
     adapter = adapters.get(node["kind"] if node else split_address(recipient)[0])
     if adapter.ARGV_TEXT and bus.settings.argv_text == "pointer":  # the text would be in process arguments
         if msg_id is None:
             raise BusError("pointer mode needs the message id")
-        text = pointer_text(sender, recipient, msg_id, task_id, action=pointer_kind(text, task_id))
+        text = pointer_text(sender, recipient, msg_id, task_id, action=pointer_kind(text, task_id),
+                            include_me_hint=needs_me)
     if node:
         return adapter.send_native(bus, node["native_id"], text, sender)
     return adapter.send(bus, split_address(recipient)[1], text, sender)
@@ -155,6 +225,15 @@ def detect_term_slot(env=None, run_tmux=None) -> str | None:
         cleaned = _clean_slot(uid)
         if cleaned:
             return f"iterm:{cleaned}"
+    wez_pane = _clean_slot(env.get("WEZTERM_PANE"))
+    if wez_pane:
+        import re
+        wez_sock = env.get("WEZTERM_UNIX_SOCKET") or ""
+        m = re.search(r"gui-sock-(\d+)", wez_sock)
+        return f"wezterm:{m.group(1)}:{wez_pane}" if m else f"wezterm:{wez_pane}"
+    wt = _clean_slot(env.get("WT_SESSION"))
+    if wt:
+        return f"wt:{wt}"
     return None
 
 
@@ -231,7 +310,8 @@ def detect_identity(agent: str, bus: Bus | None = None) -> str | None:
 
 
 def queue_message(bus: Bus, sender: str, recipient: str, text: str, task_id=None, cut: bool = False,
-                  state: str = "queued") -> dict:
+                  state: str = "queued", expected_native: str | None = None,
+                  task_ref: str | None = None) -> dict:
     """Record a message (state 'queued' or 'passive'), with no delivery yet. Can run inside bus.tx().
 
     cut=True: shorten the text to fit the message limit. Used for notices that the bus makes after a
@@ -241,12 +321,13 @@ def queue_message(bus: Bus, sender: str, recipient: str, text: str, task_id=None
     text of exactly the limit is accepted (README: bus_send takes up to 4096 characters).
     """
     check_address(recipient)
-    head = f"{header(sender, task_id)} "
+    head = f"{header(sender, task_ref or task_id)} "
     if len(text) > MAX_MESSAGE_CHARS:
         if not cut:
             raise BusError(f"message too long ({len(text)} > {MAX_MESSAGE_CHARS} chars): put it in a task report")
         text = text[:MAX_MESSAGE_CHARS - len(CUT_MARK)] + CUT_MARK
-    return bus.add_message(sender, recipient, head + text, task_id, limit=MAX_MESSAGE_CHARS + len(head), state=state)
+    return bus.add_message(sender, recipient, head + text, task_id, limit=MAX_MESSAGE_CHARS + len(head),
+                           state=state, expected_native=expected_native, task_ref=task_ref)
 
 
 def attempt(bus: Bus, m: dict, deliver=None) -> dict:
@@ -257,8 +338,27 @@ def attempt(bus: Bus, m: dict, deliver=None) -> dict:
     """
     if not bus.claim_attempt(m):
         return bus.message(m["id"])
-    fn = deliver or (lambda r, b, s: deliver_raw(bus, r, b, s, msg_id=m["id"], task_id=m["task_id"]))
     retry = m["attempts"] > 0
+    with bus.tx():
+        m = bus.message(m["id"])  # atomic with node lookup so concurrent rename_node() cannot split them
+        if m is None or m["state"] != "queued":
+            return m
+        exp_native = m.get("expected_native")
+        if exp_native and is_node(m["recipient"]):
+            node = bus.node(m["recipient"][1:])
+            if node is None:
+                err = f"no node {m['recipient']}"
+                bus.db.execute("UPDATE messages SET attempts = MAX(0, attempts - 1), error = ? WHERE id = ?",
+                               (err, m["id"]))
+                return bus.message(m["id"])
+            if f"{node['kind']}:{node['native_id']}" != exp_native:
+                err = f"{m['recipient']} now belongs to another session"
+                bus.mark_bounced(m["id"], err)
+                bus.log("deliver", id=m["id"], to=m["recipient"], ok=False, retry=retry, error=err)
+                return bus.message(m["id"])
+    tref = m.get("task_ref") or m["task_id"]
+    fn = deliver or (lambda r, b, s: deliver_raw(bus, r, b, s, msg_id=m["id"], task_id=tref,
+                                                 expected_native=exp_native))
     try:
         fn(m["recipient"], m["body"], m["sender"])
     except Exception as e:  # a send error: report it, never crash the caller

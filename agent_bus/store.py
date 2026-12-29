@@ -74,6 +74,7 @@ class Settings:
     file_max_bytes: int = 100 * 1024 * 1024
     file_total_bytes: int = 1024 ** 3
     keep_files: float = 7 * 86400
+    strict_session_binding: bool = True
 
     @classmethod
     def load(cls, root: Path) -> "Settings":
@@ -83,7 +84,16 @@ class Settings:
         # The declared type, not type(default): `message_ttl: float = 3600` has an int default, and int(0.5) is 0.
         types = {x.name: x.type for x in fields(cls)}
         if f.exists():
-            data = json.loads(f.read_text(encoding="utf-8")).get("settings", {})
+            raw_cfg = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(raw_cfg, dict):
+                raise ValueError(f"{f}: config.json must be a JSON object")
+            rcfg = raw_cfg.get("relay")
+            if isinstance(rcfg, dict) and "peers" in rcfg:
+                from . import policy
+                policy.validate_peers_config(rcfg.get("peers"), str(f))
+            data = raw_cfg.get("settings", {})
+            if not isinstance(data, dict):
+                raise ValueError(f"{f}: 'settings' must be a JSON object")
             for k, v in data.items():
                 if k not in types:
                     raise ValueError(f"{f}: unknown setting {k!r}")
@@ -128,6 +138,56 @@ class Settings:
                                  f"{DELIVERY_TIMEOUT} s + lock wait {BUSY_TIMEOUT} s + 10 s)")
 
 
+# A pre-upgrade process on the same bus.db does not know the bound_* states and `bound_files`. SQLite runs
+# these triggers for its writes too:
+# - a rename or a join moves the open bound messages of that session to its new address;
+# - a retry clears the error of the attempt before it, as claim_attempt does: an error with attempts > 0 says that
+#   the last attempt ended, and then a hook can claim the message while the old process still delivers it;
+# - one id is never in both file tables: a remote offer with the id of a bound file would hide its owner check;
+# - one `files` row holds the size of all bound copies, so its storage limit counts them. The id is not a
+#   valid file id: no client can fetch it. The row never ends by time.
+BOUND_RESERVE_ID = "bound-files"
+_OPEN_BOUND = "state IN ('bound_queued', 'bound_passive', 'bound_delivered')"
+_BOUND_RESERVE = f"""BEGIN
+    DELETE FROM files WHERE id = '{BOUND_RESERVE_ID}';
+    INSERT INTO files (id, direction, sender, recipient, name, bytes, sha256, state, created_at, updated_at, expires_at)
+        SELECT '{BOUND_RESERVE_ID}', 'local', '', '', '(files for one session)', SUM(bytes), '', 'ready',
+               MIN(created_at), MAX(updated_at), 1e12
+        FROM bound_files WHERE state IN ('bound_ready', 'bound_fetched') HAVING COUNT(*) > 0;
+END"""
+BOUND_TRIGGERS = (
+    ("bound_messages_rename", f"""CREATE TRIGGER bound_messages_rename AFTER UPDATE OF name ON nodes WHEN NEW.name <> OLD.name BEGIN
+    UPDATE messages SET recipient = '@' || NEW.name WHERE recipient = '@' || OLD.name AND {_OPEN_BOUND}
+        AND expected_native = NEW.kind || ':' || NEW.native_id;
+    UPDATE messages SET sender = '@' || NEW.name WHERE sender = '@' || OLD.name AND {_OPEN_BOUND};
+END"""),
+    ("bound_messages_join", f"""CREATE TRIGGER bound_messages_join AFTER INSERT ON nodes BEGIN
+    UPDATE messages SET recipient = '@' || NEW.name,
+        attempts = CASE WHEN state = 'bound_queued' AND error IS NOT NULL THEN 0 ELSE attempts END,
+        error = CASE WHEN state = 'bound_queued' AND error IS NOT NULL THEN NULL ELSE error END
+        WHERE {_OPEN_BOUND} AND expected_native = NEW.kind || ':' || NEW.native_id
+        AND (recipient <> '@' || NEW.name OR (state = 'bound_queued' AND error IS NOT NULL));
+END"""),
+    ("bound_messages_takeover", f"""CREATE TRIGGER bound_messages_takeover AFTER UPDATE OF kind, native_id ON nodes BEGIN
+    UPDATE messages SET recipient = '@' || NEW.name,
+        attempts = CASE WHEN state = 'bound_queued' AND error IS NOT NULL THEN 0 ELSE attempts END,
+        error = CASE WHEN state = 'bound_queued' AND error IS NOT NULL THEN NULL ELSE error END
+        WHERE {_OPEN_BOUND} AND expected_native = NEW.kind || ':' || NEW.native_id
+        AND (recipient <> '@' || NEW.name OR (state = 'bound_queued' AND error IS NOT NULL));
+END"""),
+    ("files_id_not_bound", """CREATE TRIGGER files_id_not_bound BEFORE INSERT ON files
+    WHEN EXISTS (SELECT 1 FROM bound_files WHERE id = NEW.id) BEGIN SELECT RAISE(ABORT, 'file id is in use'); END"""),
+    ("bound_files_id_not_plain", """CREATE TRIGGER bound_files_id_not_plain BEFORE INSERT ON bound_files
+    WHEN EXISTS (SELECT 1 FROM files WHERE id = NEW.id) BEGIN SELECT RAISE(ABORT, 'file id is in use'); END"""),
+    ("messages_retry_clears_error", """CREATE TRIGGER messages_retry_clears_error AFTER UPDATE OF attempts ON messages
+    WHEN NEW.attempts > OLD.attempts AND NEW.error IS NOT NULL AND NEW.error IS OLD.error BEGIN
+    UPDATE messages SET error = NULL WHERE id = NEW.id; END"""),
+    ("bound_files_reserve_insert", f"CREATE TRIGGER bound_files_reserve_insert AFTER INSERT ON bound_files {_BOUND_RESERVE}"),
+    ("bound_files_reserve_update", f"CREATE TRIGGER bound_files_reserve_update AFTER UPDATE OF state, bytes ON bound_files {_BOUND_RESERVE}"),
+    ("bound_files_reserve_delete", f"CREATE TRIGGER bound_files_reserve_delete AFTER DELETE ON bound_files {_BOUND_RESERVE}"),
+)
+
+
 def tmp_name(name: str) -> str:
     """Rule 6: unique between processes and threads; the sweep deletes old ones (".<name>.tmp...")."""
     return f".{name}.tmp{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
@@ -146,6 +206,7 @@ class Bus:
     root: Path = field(default_factory=bus_dir)
     settings: Settings | None = None
     now: callable = time.time
+    check_same_thread: bool = True
 
     def __post_init__(self):
         self.root = Path(self.root)
@@ -157,23 +218,47 @@ class Bus:
         oslayer.private_dir(self.root / "tasks")  # POSIX: a default ACL on a parent folder replaces the umask
         db = self.root / "bus.db"
         new = not db.exists()
-        self.db = sqlite3.connect(db, timeout=BUSY_TIMEOUT, isolation_level=None)  # autocommit; explicit BEGIN when needed
+        self.db = sqlite3.connect(
+            db, timeout=BUSY_TIMEOUT, isolation_level=None, check_same_thread=self.check_same_thread
+        )  # autocommit; explicit BEGIN when needed
         self.db.row_factory = sqlite3.Row
         if new:
             os.chmod(db, 0o600)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT * 1000}")
         self._after_tx = {"commit": [], "rollback": []}
+        self._strict_bind_cache: tuple[tuple[int, int] | None, bool] | None = None
         self.db.executescript(SCHEMA)
         self.migrate()
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_global_id ON tasks(global_id) WHERE global_id IS NOT NULL")
+        self.db.execute("CREATE INDEX IF NOT EXISTS messages_bound ON messages(state) WHERE expected_native IS NOT NULL")
+        self.db.execute("CREATE INDEX IF NOT EXISTS messages_task_ref ON messages(task_ref) WHERE task_ref IS NOT NULL")
+        self.ensure_triggers()  # after migrate(): they use expected_native
+
+    def ensure_triggers(self):
+        """Create or replace BOUND_TRIGGERS atomically when missing or outdated, without taking a write lock otherwise."""
+        def stale():
+            cur = {r["name"]: r["sql"] for r in self.db.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'")}
+            return [(name, sql) for name, sql in BOUND_TRIGGERS if cur.get(name) != sql]
+
+        if not stale():
+            return
+        with self.tx():
+            for name, sql in stale():
+                self.db.execute(f"DROP TRIGGER IF EXISTS {name}")
+                self.db.execute(sql)
 
     MIGRATIONS = (("tasks", "after", "TEXT NOT NULL DEFAULT '[]'"), ("tasks", "woken_at", "REAL"),
                   ("tasks", "stuck_at", "REAL"), ("tasks", "silent_at", "REAL"),
                   ("tasks", "global_id", "TEXT"), ("tasks", "authority", "TEXT NOT NULL DEFAULT 'local'"),
                   ("tasks", "version", "INTEGER NOT NULL DEFAULT 1"),
                   ("nodes", "term_slot", "TEXT"), ("nodes", "team_name", "TEXT"), ("nodes", "gone_at", "REAL"),
-                  ("remote_sessions", "lead", "TEXT"))
+                  ("nodes", "expose", "TEXT NOT NULL DEFAULT 'all'"),
+                  ("remote_sessions", "lead", "TEXT"), ("remote_sessions", "model", "TEXT"),
+                  ("remote_sessions", "team_name", "TEXT"),
+                  ("remote_sessions", "expose", "TEXT NOT NULL DEFAULT 'all'"),
+                  ("messages", "expected_native", "TEXT"), ("messages", "task_ref", "TEXT"),
+                  ("files", "expected_native", "TEXT"))
 
     def migrate(self):
         """Add columns that databases made by older versions lack.
@@ -249,11 +334,44 @@ class Bus:
 
     # ---------- messages ----------
 
+    @staticmethod
+    def _pub_msg(row) -> dict:
+        d = dict(row)
+        if isinstance(d.get("state"), str) and d["state"].startswith("bound_"):
+            d["state"] = d["state"][6:]
+        return d
+
+    def strict_session_binding(self) -> bool:
+        """True unless explicitly disabled in settings.strict_session_binding or files.strict_session_binding."""
+        if not self.settings.strict_session_binding:
+            return False
+        cfg_file = self.root / "config.json"
+        try:
+            st = cfg_file.stat()
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if self._strict_bind_cache is not None and self._strict_bind_cache[0] == sig:
+            return self._strict_bind_cache[1]
+        val = True
+        if sig is not None:
+            try:
+                raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+                fcfg = raw.get("files") if isinstance(raw, dict) else None
+                if isinstance(fcfg, dict) and isinstance(fcfg.get("strict_session_binding"), bool):
+                    val = fcfg["strict_session_binding"]
+            except (OSError, ValueError):
+                val = True
+        self._strict_bind_cache = (sig, val)
+        return val
+
     def add_message(self, sender: str, recipient: str, body: str, task_id=None, limit: int = MAX_MESSAGE_CHARS,
-                    ttl_sec: float | None = None, state: str = "queued") -> dict:
+                    ttl_sec: float | None = None, state: str = "queued",
+                    expected_native: str | None = None, task_ref: str | None = None) -> dict:
         """limit: deliver.queue_message passes the text limit plus the length of its header.
         ttl_sec: relative lifetime (overrides settings.message_ttl for inbound cross-device envelopes).
-        state: 'queued' (wake recipient) or 'passive' (FYI; sit in inbox without waking)."""
+        state: 'queued' (wake recipient) or 'passive' (FYI; sit in inbox without waking).
+        Session-bound records use 'bound_*' states in SQLite so older clients cannot read or deliver them."""
         if state not in ("queued", "passive"):
             raise BusError(f"bad initial message state {state!r}")
         if len(body) > limit:
@@ -261,25 +379,34 @@ class Bus:
         now = self.now()
         mid = str(uuid.uuid4())
         ttl = self.settings.message_ttl if ttl_sec is None else float(ttl_sec)
+        db_state = f"bound_{state}" if expected_native else state
         self.db.execute(
-            "INSERT INTO messages (id, sender, recipient, task_id, body, state, attempts, created_at, updated_at,"
-            " expires_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
-            (mid, sender, recipient, task_id, body, state, now, now, now + ttl))
+            "INSERT INTO messages (id, sender, recipient, task_id, task_ref, body, state, attempts, created_at,"
+            " updated_at, expires_at, expected_native) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+            (mid, sender, recipient, task_id, task_ref, body, db_state, now, now, now + ttl, expected_native))
         return self.message(mid)
 
     def message(self, mid: str) -> dict:
         row = self.db.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone()
         if row is None:
             raise BusError(f"no message {mid}")
-        return dict(row)
+        return self._pub_msg(row)
 
     def mark_delivered(self, mid: str):
         now = self.now()
-        self.db.execute("UPDATE messages SET state='delivered', delivered_at=?, updated_at=?,"
-                        " error=NULL WHERE id=? AND state='queued'", (now, now, mid))
+        self.db.execute(
+            "UPDATE messages SET state=CASE WHEN expected_native IS NOT NULL THEN 'bound_delivered' ELSE 'delivered' END,"
+            " delivered_at=?, updated_at=?, error=NULL WHERE id=? AND state IN ('queued','bound_queued')",
+            (now, now, mid),
+        )
 
     def mark_failed_attempt(self, mid: str, error: str):
-        self.db.execute("UPDATE messages SET error=?, updated_at=? WHERE id=? AND state='queued'",
+        self.db.execute("UPDATE messages SET error=?, updated_at=? WHERE id=? AND state IN ('queued','bound_queued')",
+                        (error[:500], self.now(), mid))
+
+    def mark_bounced(self, mid: str, error: str):
+        self.db.execute("UPDATE messages SET state='bounced', error=?, updated_at=?"
+                        " WHERE id=? AND state IN ('queued','bound_queued')",
                         (error[:500], self.now(), mid))
 
     def claim_attempt(self, m: dict) -> bool:
@@ -291,57 +418,167 @@ class Bus:
         """
         with self.tx():
             now = self.now()  # after BEGIN IMMEDIATE, which can wait: the time the attempt really starts
-            cur = self.db.execute("UPDATE messages SET updated_at=?, attempts=attempts+1 WHERE id=? AND state='queued'"
-                                  " AND attempts=? AND updated_at=?", (now, m["id"], m["attempts"], m["updated_at"]))
+            cur = self.db.execute(
+                "UPDATE messages SET updated_at=?, attempts=attempts+1, error=NULL"
+                " WHERE id=? AND state IN ('queued','bound_queued') AND attempts=? AND updated_at=?",
+                (now, m["id"], m["attempts"], m["updated_at"]),
+            )
         return cur.rowcount == 1
 
-    def ack(self, mid: str, who: str) -> dict:
-        m = self.message(mid)
-        if m["recipient"] != who:
-            raise BusError(f"message {mid} is for {m['recipient']}, not {who}")
-        now = self.now()
-        self.db.execute("UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE id=?"
-                        " AND state IN ('queued','passive','delivered')", (now, now, mid))
+    def ack(self, mid: str, who: str, caller_native: str | None = None,
+            require_verified: bool = False) -> dict:
+        with self.tx():
+            m = self.message(mid)
+            mine = caller_native is not None and m.get("expected_native") == caller_native  # as in inbox()
+            if m["recipient"] != who and not mine:
+                raise BusError(f"message {mid} is for {m['recipient']}, not {who}")
+            if not self._message_matches_recipient(m, caller_native=caller_native,
+                                                   require_verified=require_verified):
+                raise BusError(f"message {mid} was bound to a previous session of {who}")
+            now = self.now()
+            self.db.execute(
+                "UPDATE messages SET state=CASE WHEN expected_native IS NOT NULL THEN 'bound_acked' ELSE 'acked' END,"
+                " acked_at=?, updated_at=? WHERE id=?"
+                " AND state IN ('queued','passive','delivered','bound_queued','bound_passive','bound_delivered')",
+                (now, now, mid),
+            )
         return self.message(mid)
 
-    def ack_messages(self, mids: list[str], who: str):
+    def mark_bound_delivered(self, mids: list[str], caller_native: str | None) -> set[str]:
+        """Mark bound_queued / bound_passive messages read via verified inbox as bound_delivered."""
+        if not caller_native:
+            return set()
+        ids = [m for m in dict.fromkeys(mids) if m]
+        if not ids:
+            return set()
+        marks = ",".join("?" * len(ids))
+        rows = self.db.execute(
+            f"SELECT id FROM messages WHERE id IN ({marks}) AND expected_native = ?"
+            " AND state IN ('bound_queued', 'bound_passive')",
+            (*ids, caller_native),
+        ).fetchall()
+        hit_ids = [r["id"] for r in rows]
+        if not hit_ids:
+            return set()
+        now = self.now()
+        hmarks = ",".join("?" * len(hit_ids))
+        self.db.execute(
+            f"UPDATE messages SET state='bound_delivered', delivered_at=COALESCE(delivered_at, ?),"
+            f" updated_at=?, error=NULL WHERE id IN ({hmarks}) AND expected_native = ?"
+            " AND state IN ('bound_queued', 'bound_passive')",
+            (now, now, *hit_ids, caller_native),
+        )
+        return set(hit_ids)
+
+    def ack_messages(self, mids: list[str], who: str, caller_native: str | None = None,
+                     require_verified: bool = False):
         """Acknowledge specific message ids to who (used by ops.inbox(ack=True) inside a tx; DESIGN.md 12.3)."""
         ids = [m for m in dict.fromkeys(mids) if m]
         if not ids:
             return
         now = self.now()
         marks = ",".join("?" * len(ids))
+        rows = self.db.execute(
+            f"SELECT * FROM messages WHERE (recipient=? OR expected_native=?) AND id IN ({marks})"
+            " AND state IN ('queued','passive','delivered','bound_queued','bound_passive','bound_delivered')",
+            (who, caller_native, *ids),
+        ).fetchall()
+        allowed_ids = [
+            r["id"] for r in rows
+            if self._message_matches_recipient(dict(r), caller_native=caller_native,
+                                               require_verified=require_verified)
+        ]
+        if not allowed_ids:
+            return
+        amarks = ",".join("?" * len(allowed_ids))
         self.db.execute(
-            f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE recipient=? AND id IN ({marks})"
-            " AND state IN ('queued','passive','delivered')",
-            (now, now, who, *ids),
+            f"UPDATE messages SET state=CASE WHEN expected_native IS NOT NULL THEN 'bound_acked' ELSE 'acked' END,"
+            f" acked_at=?, updated_at=? WHERE id IN ({amarks})"
+            " AND state IN ('queued','passive','delivered','bound_queued','bound_passive','bound_delivered')",
+            (now, now, *allowed_ids),
         )
 
-    def ack_task_messages(self, task_id: int, who: str):
+    def ack_task_messages(self, task_id: int | None, who: str, task_ref: str | None = None):
         """Rule 5: a task_claim or task_update counts as reading the task's wake notices to that worker.
         Passive FYIs (state='passive') stay unread until the worker reads its inbox explicitly."""
         now = self.now()
-        self.db.execute("UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE task_id=? AND recipient=?"
-                        " AND state IN ('queued','delivered')", (now, now, task_id, who))
+        aliases = self.actor_aliases(who)
+        wmarks = ",".join("?" * len(aliases))
+        if task_id is not None and task_ref:
+            self.db.execute(
+                f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE recipient IN ({wmarks})"
+                " AND (task_id=? OR task_ref=?) AND state IN ('queued','delivered')",
+                (now, now, *aliases, int(task_id), str(task_ref)),
+            )
+        elif task_id is not None:
+            self.db.execute(
+                f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE task_id=? AND recipient IN ({wmarks})"
+                " AND state IN ('queued','delivered')",
+                (now, now, int(task_id), *aliases),
+            )
+        elif task_ref:
+            self.db.execute(
+                f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE task_ref=? AND recipient IN ({wmarks})"
+                " AND state IN ('queued','delivered')",
+                (now, now, str(task_ref), *aliases),
+            )
 
-    def ack_creator_messages(self, task_ids, who: str):
+    def ack_creator_messages(self, task_ids, who: str, task_refs: list[str] | tuple[str, ...] | None = None):
         """Rule 5: the creator reading a task counts as reading the reports about it.
 
         Call it inside the same tx() as the read of the tasks (ops.read_task), so a report that arrives
         after the read is not acked. Passive FYIs (state='passive') stay unread until read via inbox.
         """
-        ids = [int(i) for i in task_ids]
-        if not ids:
+        ids = [int(i) for i in (task_ids or ()) if i is not None]
+        refs = [str(r) for r in (task_refs or ()) if r]
+        if not ids and not refs:
             return
         now = self.now()
-        marks = ",".join("?" * len(ids))
-        self.db.execute(f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE recipient=? AND task_id IN"
-                        f" ({marks}) AND state IN ('queued','delivered')", (now, now, who, *ids))
+        aliases = self.actor_aliases(who)
+        wmarks = ",".join("?" * len(aliases))
+        clauses = []
+        params: list[object] = [now, now, *aliases]
+        if ids:
+            clauses.append(f"task_id IN ({','.join('?' * len(ids))})")
+            params.extend(ids)
+        if refs:
+            clauses.append(f"task_ref IN ({','.join('?' * len(refs))})")
+            params.extend(refs)
+        where_task = " OR ".join(clauses)
+        self.db.execute(
+            f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE recipient IN ({wmarks})"
+            f" AND ({where_task}) AND state IN ('queued','delivered')",
+            params,
+        )
 
-    def inbox(self, who: str) -> list[dict]:
-        rows = self.db.execute("SELECT * FROM messages WHERE recipient=? AND state IN ('queued','passive','delivered')"
-                               " ORDER BY created_at", (who,)).fetchall()
-        return [dict(r) for r in rows]
+    def _message_matches_recipient(self, row: dict, caller_native: str | None = None,
+                                   require_verified: bool = False) -> bool:
+        exp = row.get("expected_native")
+        if not exp:
+            return True
+        eff_require = require_verified and self.strict_session_binding()
+        if eff_require or caller_native is not None:
+            return caller_native == exp
+        rec = row.get("recipient") or ""
+        if not rec.startswith("@"):
+            return True
+        node = self.node(rec[1:])
+        return node is not None and f"{node['kind']}:{node['native_id']}" == exp
+
+    def inbox(self, who: str, caller_native: str | None = None,
+              require_verified: bool = False) -> list[dict]:
+        """caller_native also selects the messages bound to that session: another session can have its old name."""
+        rows = self.db.execute(
+            "SELECT * FROM messages WHERE (recipient=? OR expected_native=?)"
+            " AND state IN ('queued','passive','delivered','bound_queued','bound_passive','bound_delivered')"
+            " ORDER BY created_at",
+            (who, caller_native),
+        ).fetchall()
+        return [
+            self._pub_msg(d) for r in rows
+            if self._message_matches_recipient(d := dict(r), caller_native=caller_native,
+                                               require_verified=require_verified)
+        ]
 
     def queued_for(self, recipients: list[str], include_expired_since: float | None = None) -> list[dict]:
         """Queued messages to these recipients that are not expired (or expired during a reboot grace window
@@ -353,43 +590,51 @@ class Bus:
         cutoff = self.now() if include_expired_since is None else min(self.now(), include_expired_since)
         marks = ",".join("?" * len(recs))
         rows = self.db.execute(
-            f"SELECT * FROM messages WHERE recipient IN ({marks}) AND state='queued' AND expires_at >= ?"
-            " AND attempts < ? AND (attempts = 0 OR error IS NOT NULL) ORDER BY created_at",
+            f"SELECT * FROM messages WHERE recipient IN ({marks}) AND state IN ('queued','bound_queued')"
+            " AND expires_at >= ? AND attempts < ? AND (attempts = 0 OR error IS NOT NULL)"
+            " AND NOT (expected_native IS NOT NULL AND recipient LIKE '@%'"
+            " AND NOT EXISTS (SELECT 1 FROM nodes n WHERE '@' || n.name = messages.recipient))"
+            " ORDER BY created_at",
             (*recs, cutoff, self.settings.max_attempts),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._pub_msg(r) for r in rows]
 
     def renew_message_expiry(self, mid: str) -> None:
         """Give a recovered queued message a fresh message_ttl window before delivery (DESIGN.md 13.4)."""
         now = self.now()
         self.db.execute(
-            "UPDATE messages SET expires_at=?, updated_at=? WHERE id=? AND state='queued' AND expires_at < ?",
+            "UPDATE messages SET expires_at=?, updated_at=? WHERE id=? AND state IN ('queued','bound_queued')"
+            " AND expires_at < ?",
             (now + self.settings.message_ttl, now, mid, now),
         )
 
     def extend_task_leases(self, owner: str) -> list[int]:
-        """Extend lapsed leases on claimed/running tasks owned by `owner` after a reboot recovery (DESIGN.md 13.4)."""
+        """Extend lapsed leases on local authoritative claimed/running tasks owned by `owner` after reboot recovery."""
+        aliases = self.actor_aliases(owner)
+        omarks = ",".join("?" * len(aliases))
         with self.tx():
             now = self.now()
             new_lease = now + self.settings.lease
             rows = self.db.execute(
-                "SELECT id FROM tasks WHERE owner=? AND state IN ('claimed','running')"
-                " AND (lease_until IS NULL OR lease_until < ?) ORDER BY id",
-                (owner, now),
+                f"SELECT id FROM tasks WHERE owner IN ({omarks}) AND state IN ('claimed','running')"
+                " AND authority IN ('local', ?) AND (lease_until IS NULL OR lease_until < ?) ORDER BY id",
+                (*aliases, self.settings.device_id, now),
             ).fetchall()
             ids = [r["id"] for r in rows]
             if ids:
                 marks = ",".join("?" * len(ids))
                 self.db.execute(
                     f"UPDATE tasks SET lease_until=?, updated_at=? WHERE id IN ({marks})"
-                    " AND owner=? AND state IN ('claimed','running')",
-                    (new_lease, now, *ids, owner),
+                    f" AND owner IN ({omarks}) AND state IN ('claimed','running')",
+                    (new_lease, now, *ids, *aliases),
                 )
         return ids
 
-    def claim_hook_messages(self, recipients: list[str]) -> list[dict]:
+    def claim_hook_messages(self, recipients: list[str], caller_native: str | None = None,
+                            require_verified: bool = False, planned_native: str | None = None) -> list[dict]:
         """Atomically mark queued (undelivered) messages to these recipients as delivered so a hook injects
-        each message at most once (DESIGN.md 12.2)."""
+        each message at most once (DESIGN.md 12.2). planned_native: see ops.deliver_hook.
+        A bound message is returned but stays queued: see below."""
         recs = [r for r in dict.fromkeys(recipients) if r]
         if not recs:
             return []
@@ -397,15 +642,52 @@ class Bus:
         with self.tx():
             now = self.now()
             marks = ",".join("?" * len(recs))
+            # Skip queued messages with an active in-flight delivery attempt (attempts > 0, error IS NULL,
+            # within retry_after lease) so hooks and adapter attempts never deliver the same message twice.
+            # If an adapter attempt crashes, hooks and sweeps recover it once the lease expires.
             rows = self.db.execute(
-                f"SELECT * FROM messages WHERE recipient IN ({marks}) AND state IN ('queued','passive') AND expires_at >= ?"
+                f"SELECT * FROM messages WHERE recipient IN ({marks})"
+                " AND state IN ('queued','passive','bound_queued','bound_passive') AND expires_at >= ?"
+                " AND NOT (state IN ('queued','bound_queued') AND attempts > 0 AND error IS NULL AND updated_at > ?)"
                 " ORDER BY created_at",
-                (*recs, now),
+                (*recs, now, now - self.settings.retry_after),
             ).fetchall()
             for r in rows:
+                d = dict(r)
+                rec = d.get("recipient") or ""
+                if d.get("expected_native") and rec.startswith("@") and self.node(rec[1:]) is None:
+                    # Node temporarily absent (for example between `bus leave` and rejoining under a new name):
+                    # keep queued until rejoin or expiry rather than permanently bouncing.
+                    continue
+                # Bounce only when the recipient node's current binding belongs to a different session.
+                if not self._message_matches_recipient(d):
+                    err = f"{d['recipient']} now belongs to another session"
+                    self.db.execute(
+                        "UPDATE messages SET state='bounced', error=?, updated_at=?"
+                        " WHERE id=? AND state IN ('queued','passive','bound_queued','bound_passive')",
+                        (err[:500], now, d["id"]),
+                    )
+                    continue
+                # If a hook caller lost ownership of a @node between plan and claim, skip without bouncing
+                # so the new owner's messages remain queued for the new owner.
+                rec = d.get("recipient") or ""
+                owner = planned_native or caller_native
+                if owner is not None and rec.startswith("@"):
+                    node = self.node(rec[1:])
+                    if node is None or f"{node['kind']}:{node['native_id']}" != owner:
+                        continue
+                if not self._message_matches_recipient(d, caller_native=caller_native,
+                                                       require_verified=require_verified):
+                    continue
+                if d["expected_native"]:
+                    # Shown, not claimed: a shell command of the agent can run the hook too and drop its output. A claim
+                    # would end the wake retries, so only the session's own ack ends a bound message.
+                    claimed.append(self._pub_msg(d))
+                    continue
                 cur = self.db.execute(
-                    "UPDATE messages SET state='delivered', delivered_at=?, updated_at=?, error=NULL"
-                    " WHERE id=? AND state IN ('queued','passive')",
+                    "UPDATE messages SET state=CASE WHEN expected_native IS NOT NULL THEN 'bound_delivered' ELSE 'delivered' END,"
+                    " delivered_at=?, updated_at=?, error=NULL"
+                    " WHERE id=? AND state IN ('queued','passive','bound_queued','bound_passive')",
                     (now, now, r["id"]),
                 )
                 if cur.rowcount == 1:
@@ -416,7 +698,8 @@ class Bus:
                     m["error"] = None
                     claimed.append(m)
         for m in claimed:
-            self.log("deliver", id=m["id"], to=m["recipient"], ok=True, via="agy_hook")
+            if not m["expected_native"]:
+                self.log("deliver", id=m["id"], to=m["recipient"], ok=True, via="agy_hook")
         return claimed
 
     # ---------- tasks ----------
@@ -435,18 +718,60 @@ class Bus:
         return row["state"] if row else "gone"
 
     def unstarted_task_ids(self) -> list[int]:
-        """Queued tasks whose start was not handled yet: neither woken nor reported stuck (ops.start_ready).
+        """Authoritative queued tasks whose start was not handled yet: neither woken nor reported stuck (ops.start_ready).
         A woken task's dependencies are all done, and a stuck one's can never be: both are handled for good."""
-        return [r["id"] for r in self.db.execute("SELECT id FROM tasks WHERE state='queued' AND woken_at IS NULL"
-                                                 " AND stuck_at IS NULL ORDER BY id")]
+        return [
+            r["id"]
+            for r in self.db.execute(
+                "SELECT id FROM tasks WHERE state='queued' AND woken_at IS NULL AND stuck_at IS NULL"
+                " AND authority IN ('local', ?) ORDER BY id",
+                (self.settings.device_id,),
+            )
+        ]
 
     def owned_tasks(self, owner: str, states: tuple) -> list[dict]:
         """Open tasks of this owner in these states: claimed and running ones first, then blocked; oldest
         first in each (hooks.py)."""
+        aliases = self.actor_aliases(owner)
+        omarks = ",".join("?" * len(aliases))
         marks = ",".join("?" * len(states))
         return [dict(r) for r in self.db.execute(
-            f"SELECT * FROM tasks WHERE owner=? AND state IN ({marks}) "
-            "ORDER BY CASE state WHEN 'blocked' THEN 1 ELSE 0 END, id", (owner, *states))]
+            f"SELECT * FROM tasks WHERE owner IN ({omarks}) AND state IN ({marks}) "
+            "ORDER BY CASE state WHEN 'blocked' THEN 1 ELSE 0 END, id", (*aliases, *states))]
+
+    def add_task_files(self, task_id: int, file_ids: list[str] | tuple[str, ...]) -> None:
+        for fid in file_ids:
+            if fid:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO task_files (task_id, file_id) VALUES (?, ?)",
+                    (int(task_id), str(fid)),
+                )
+
+    def task_file_ids(self, task_id: int) -> list[str]:
+        return [
+            r["file_id"]
+            for r in self.db.execute(
+                "SELECT file_id FROM task_files WHERE task_id = ? ORDER BY file_id",
+                (int(task_id),),
+            ).fetchall()
+        ]
+
+    def _resolve_dep_id(self, item) -> int:
+        from .address import parse_task_ref
+        dev, num = parse_task_ref(item)
+        if dev is None:
+            return self.task(num)["id"]
+        gref = f"{dev}/{num}"
+        t_dep = self.task_by_global_id(gref)
+        if t_dep is not None:
+            return t_dep["id"]
+        if dev in ("local", self.settings.device_id):
+            row = self.task(num)
+            if (row.get("authority") or "local") in ("local", self.settings.device_id) and row.get("global_id") in (
+                None, gref, f"{self.settings.device_id}/{num}",
+            ):
+                return row["id"]
+        raise BusError(f"no task {gref}")
 
     def create_task(self, creator: str, assignee: str | None, title: str, body: str = "", after=()) -> dict:
         """The dependency check and the insert are one transaction: the sweep cannot archive a dependency between."""
@@ -460,9 +785,7 @@ class Bus:
             raise BusError(f"title too long ({len(title.strip())} > {MAX_TITLE_CHARS} chars): put details in the body")
         if len(body) > MAX_TASK_BODY_CHARS:
             raise BusError(f"task body too long ({len(body)} > {MAX_TASK_BODY_CHARS} chars)")
-        deps = sorted({int(i) for i in after or ()})
-        for d in deps:  # each dependency must exist already, so there can be no cycle
-            self.task(d)
+        deps = sorted({self._resolve_dep_id(i) for i in after or ()})
         now = self.now()
         cur = self.db.execute(
             "INSERT INTO tasks (title, body, creator, assignee, state, created_at, updated_at, after)"
@@ -470,18 +793,52 @@ class Bus:
         self.log("task_create", task=cur.lastrowid, creator=creator, assignee=assignee, after=deps)
         return self.task(cur.lastrowid)
 
-    def deps_state(self, t: dict) -> tuple[str, list[int]]:
+    def deps_state(self, t: dict) -> tuple[str, list]:
         """('ready', []) when every dependency is done; ('broken', ids) when one ended another way;
         else ('waiting', ids not done yet)."""
-        ids = t["after"] if isinstance(t["after"], list) else json.loads(t["after"] or "[]")
-        if not ids:
+        deps = t["after"] if isinstance(t["after"], list) else json.loads(t["after"] or "[]")
+        if not deps:
             return "ready", []
-        marks = ",".join("?" * len(ids))
-        rows = {r["id"]: r["state"] for r in self.db.execute(f"SELECT id, state FROM tasks WHERE id IN ({marks})", ids)}
-        broken = [i for i in ids if rows.get(i) in ("failed", "cancelled", "orphaned") or i not in rows]
+        is_mirror = (t.get("authority") or "local") not in ("local", self.settings.device_id)
+        int_ids = [d for d in deps if isinstance(d, int)]
+        rows: dict[int, str] = {}
+        if int_ids:
+            marks = ",".join("?" * len(int_ids))
+            rows = {r["id"]: r["state"] for r in self.db.execute(f"SELECT id, state FROM tasks WHERE id IN ({marks})", int_ids)}
+        broken = []
+        waiting = []
+        for d in deps:
+            if isinstance(d, int):
+                st = rows.get(d)
+                if st is None or st in ("failed", "cancelled", "orphaned"):
+                    broken.append(d)
+                elif st != "done":
+                    waiting.append(d)
+            elif isinstance(d, str) and "/" in d:
+                dep_row = self.task_by_global_id(d)
+                if dep_row is None:
+                    dev_part, _, num_part = d.partition("/")
+                    if dev_part in ("local", self.settings.device_id) and num_part.isdigit():
+                        cand = self.db.execute("SELECT * FROM tasks WHERE id = ?", (int(num_part),)).fetchone()
+                        if cand is not None and (cand["authority"] or "local") in ("local", self.settings.device_id) and (
+                            cand["global_id"] in (None, d, f"{self.settings.device_id}/{int(num_part)}")
+                        ):
+                            dep_row = dict(cand)
+                if dep_row is None:
+                    if is_mirror:
+                        waiting.append(d)
+                    else:
+                        broken.append(d)
+                else:
+                    st = dep_row["state"]
+                    if st in ("failed", "cancelled", "orphaned"):
+                        broken.append(d)
+                    elif st != "done":
+                        waiting.append(d)
+            else:
+                broken.append(d)
         if broken:
             return "broken", broken
-        waiting = [i for i in ids if rows.get(i) != "done"]
         return ("waiting", waiting) if waiting else ("ready", [])
 
     def reserve_wake(self, task_id: int) -> bool:
@@ -582,7 +939,7 @@ class Bus:
 
     def actor_aliases(self, who: str) -> tuple[str, ...]:
         """Local and device-qualified forms of `who` on this device (for creator/owner checks in cross-device mode)."""
-        if not self.settings.cross_device or not who or who == "bus" or who.startswith("user:"):
+        if not self.settings.cross_device or not who or who == "bus":
             return (who,)
         prefix = f"{self.settings.device_id}/"
         if who.startswith(prefix):
@@ -609,11 +966,15 @@ class Bus:
         self.log("task_cancel", task=int(task_id), by=who)
         return self.task(task_id)
 
-    def list_tasks(self, state: str | None = None, who: str | None = None) -> list[dict]:
+    def list_tasks(self, state: str | None = None, who: str | None = None, *, open_only: bool = False) -> list[dict]:
         q, args = "SELECT * FROM tasks WHERE 1=1", []
         if state:
             q += " AND state = ?"
             args.append(state)
+        elif open_only:
+            marks = ",".join("?" * len(FINAL_TASK_STATES))
+            q += f" AND state NOT IN ({marks})"
+            args.extend(FINAL_TASK_STATES)
         if who:
             aliases = self.actor_aliases(who)
             marks = ",".join("?" * len(aliases))
@@ -641,26 +1002,31 @@ class Bus:
         return [dict(r) for r in self.db.execute("SELECT * FROM nodes ORDER BY name")]
 
     def add_node(self, name: str, kind: str, native_id: str, role: str, lead: str | None, label: str = "",
-                 cwd: str | None = None, term_slot: str | None = None) -> dict:
+                 cwd: str | None = None, term_slot: str | None = None, expose: str = "all") -> dict:
         if role not in self.NODE_ROLES:
             raise BusError(f"bad role {role!r}")
+        from .policy import check_expose
+        exp_val = check_expose(expose)
         now = self.now()
         try:
             self.db.execute("INSERT INTO nodes (name, device, kind, native_id, role, lead, label, cwd, term_slot,"
-                            " joined_at, updated_at, seen_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            " expose, joined_at, updated_at, seen_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (name, self.settings.device_id, kind, native_id, role, lead, label, cwd, term_slot,
-                             now, now, now))
+                             exp_val, now, now, now))
         except sqlite3.IntegrityError:  # the primary key or nodes_bind decides a race
             raise BusError(f"bus name @{name} is taken, or this session joined meanwhile: try again") from None
         return self.node(name)
 
     def set_node(self, name: str, **cols) -> dict:
-        """Change some columns of a node (role, lead, label, cwd, kind, native_id, term_slot, team_name)."""
-        allowed = {"role", "lead", "label", "cwd", "kind", "native_id", "term_slot", "team_name"}
+        """Change some columns of a node (role, lead, label, cwd, kind, native_id, term_slot, team_name, expose)."""
+        allowed = {"role", "lead", "label", "cwd", "kind", "native_id", "term_slot", "team_name", "expose"}
         if not cols or set(cols) - allowed:
             raise BusError(f"cannot set node columns {sorted(set(cols) - allowed)}")
         if cols.get("role", "worker") not in self.NODE_ROLES:
             raise BusError(f"bad role {cols['role']!r}")
+        if "expose" in cols:
+            from .policy import check_expose
+            cols["expose"] = check_expose(cols["expose"])
         sets = ", ".join(f"{k} = ?" for k in cols)
         cur = self.db.execute(f"UPDATE nodes SET {sets}, updated_at = ?, seen_at = ? WHERE name = ?",
                               (*cols.values(), self.now(), self.now(), name))
@@ -679,33 +1045,71 @@ class Bus:
 
     def readdress(self, old: list[str], new: str) -> dict:
         """Open rows that name one of the old addresses now name `new` (a session joined as a node). Final
-        tasks and acked, expired or bounced messages keep the old address: they are history."""
+        tasks and acked, expired or bounced messages keep the old address: they are history. A bound message
+        or bound file moves only with its own session: one for an earlier session of a name stays at the old address."""
         old = [a for a in dict.fromkeys(old) if a and a != new]
         if not old:
-            return {"tasks": 0, "messages": 0}
+            return {"tasks": 0, "messages": 0, "files": 0}
         marks = ",".join("?" * len(old))
         final = ",".join("?" * len(FINAL_TASK_STATES))
-        n_tasks = n_msgs = 0
+        n_tasks = n_msgs = n_files = 0
         with self.tx():
             for col in ("creator", "assignee", "owner"):
                 n_tasks += self.db.execute(f"UPDATE tasks SET {col} = ? WHERE {col} IN ({marks}) AND state NOT IN"
                                            f" ({final})", (new, *old, *FINAL_TASK_STATES)).rowcount
-            for col in ("sender", "recipient"):
-                n_msgs += self.db.execute(f"UPDATE messages SET {col} = ? WHERE {col} IN ({marks}) AND state IN"
-                                          " ('queued', 'passive', 'delivered')", (new, *old)).rowcount
-        return {"tasks": n_tasks, "messages": n_msgs}
+            node = self.node(new[1:]) if new.startswith("@") else None
+            native = f"{node['kind']}:{node['native_id']}" if node else new
+            for col, own, args in (("sender", "", ()), ("recipient", " AND expected_native = ?", (native,))):
+                n_msgs += self.db.execute(
+                    f"UPDATE messages SET {col} = ? WHERE {col} IN ({marks})"
+                    f" AND (state IN ('queued', 'passive', 'delivered') OR ({_OPEN_BOUND}{own}))",
+                    (new, *old, *args),
+                ).rowcount
+            n_files += self.db.execute(
+                f"UPDATE files SET sender = ? WHERE id <> ? AND sender IN ({marks})"
+                " AND state NOT IN ('expired', 'refused')",
+                (new, BOUND_RESERVE_ID, *old),
+            ).rowcount
+            n_files += self.db.execute(
+                f"UPDATE files SET recipient = ? WHERE id <> ? AND recipient IN ({marks})"
+                " AND state NOT IN ('expired', 'refused') AND (expected_native IS NULL OR expected_native = ?)",
+                (new, BOUND_RESERVE_ID, *old, native),
+            ).rowcount
+            n_files += self.db.execute(
+                f"UPDATE bound_files SET sender = ? WHERE sender IN ({marks})"
+                " AND state IN ('bound_ready', 'bound_fetched')",
+                (new, *old),
+            ).rowcount
+            if node is not None:
+                n_files += self.db.execute(
+                    "UPDATE bound_files SET recipient = ? WHERE state IN ('bound_ready', 'bound_fetched')"
+                    " AND expected_native = ? AND recipient <> ?",
+                    (new, native, new),
+                ).rowcount
+            else:
+                n_files += self.db.execute(
+                    f"UPDATE bound_files SET recipient = ? WHERE recipient IN ({marks})"
+                    " AND state IN ('bound_ready', 'bound_fetched') AND expected_native = ?",
+                    (new, *old, native),
+                ).rowcount
+            self.db.execute(f"UPDATE OR IGNORE file_wants SET who = ? WHERE who IN ({marks})", (new, *old))
+            self.db.execute(f"DELETE FROM file_wants WHERE who IN ({marks})", (*old,))
+        return {"tasks": n_tasks, "messages": n_msgs, "files": n_files}
 
     def rename_node(self, old: str, new: str) -> dict:
         """The node, its workers' lead and the open rows that name it, in one transaction."""
         with self.tx():
+            before = self.db.total_changes
             try:
                 cur = self.db.execute("UPDATE nodes SET name = ?, updated_at = ? WHERE name = ?", (new, self.now(), old))
             except sqlite3.IntegrityError:
                 raise BusError(f"bus name @{new} is taken") from None
             if cur.rowcount != 1:
                 raise BusError(f"no node @{old}")
+            by_trigger = self.db.total_changes - before - 1  # bound_messages_rename moved these
             self.db.execute("UPDATE nodes SET lead = ? WHERE lead = ?", (new, old))
             moved = self.readdress([f"@{old}"], f"@{new}")
+            moved["messages"] += by_trigger
         return {"node": self.node(new), "readdressed": moved}
 
     def delete_node(self, name: str, why: str) -> dict:
@@ -739,27 +1143,94 @@ class Bus:
 
     def reassign_queued(self, task_id: int, to: str) -> dict:
         """A queued task gets a new assignee; the start (wake) runs again for it."""
-        cur = self.db.execute("UPDATE tasks SET assignee = ?, woken_at = NULL, stuck_at = NULL, updated_at = ?"
+        cur = self.db.execute("UPDATE tasks SET assignee = ?, woken_at = NULL, stuck_at = NULL, updated_at = ?,"
+                              " version = version + 1"
                               " WHERE id = ? AND state = 'queued'", (to, self.now(), int(task_id)))
         if cur.rowcount != 1:
             raise BusError(f"task {task_id} is not queued now (it is {self.task(task_id)['state']}): use --force")
         return self.task(task_id)
 
     def unread_count(self, who: str) -> int:
-        return self.db.execute("SELECT COUNT(*) FROM messages WHERE recipient = ? AND state IN ('queued', 'passive', 'delivered')",
-                               (who,)).fetchone()[0]
+        unread = "('queued', 'passive', 'delivered', 'bound_queued', 'bound_passive', 'bound_delivered')"
+        if who.startswith("@"):
+            node = self.node(who[1:])
+            cur_native = f"{node['kind']}:{node['native_id']}" if node is not None else None
+            if cur_native is not None:
+                return self.db.execute(
+                    f"SELECT COUNT(*) FROM messages WHERE recipient = ? AND state IN {unread}"
+                    " AND (expected_native IS NULL OR expected_native = ?)",
+                    (who, cur_native),
+                ).fetchone()[0]
+            return self.db.execute(
+                f"SELECT COUNT(*) FROM messages WHERE recipient = ? AND state IN {unread}"
+                " AND expected_native IS NULL",
+                (who,),
+            ).fetchone()[0]
+        return self.db.execute(
+            f"SELECT COUNT(*) FROM messages WHERE recipient = ? AND state IN {unread}",
+            (who,),
+        ).fetchone()[0]
+
+    def unread_passive_count(self, who: str) -> int:
+        if not who or who.endswith(":?"):
+            return 0
+        now = self.now()
+        if who.startswith("@"):
+            node = self.node(who[1:])
+            cur_native = f"{node['kind']}:{node['native_id']}" if node is not None else None
+            if cur_native is not None:
+                return self.db.execute(
+                    "SELECT COUNT(*) FROM messages WHERE recipient = ? AND state IN ('passive', 'bound_passive')"
+                    " AND expires_at >= ? AND (expected_native IS NULL OR expected_native = ?)",
+                    (who, now, cur_native),
+                ).fetchone()[0]
+            return self.db.execute(
+                "SELECT COUNT(*) FROM messages WHERE recipient = ? AND state = 'passive' AND expires_at >= ?"
+                " AND expected_native IS NULL",
+                (who, now),
+            ).fetchone()[0]
+        return self.db.execute(
+            "SELECT COUNT(*) FROM messages WHERE recipient = ? AND state IN ('passive', 'bound_passive')"
+            " AND expires_at >= ?",
+            (who, now),
+        ).fetchone()[0]
+
+    def has_bound_records(self) -> bool:
+        return (
+            self.db.execute("SELECT 1 FROM messages WHERE expected_native IS NOT NULL LIMIT 1").fetchone() is not None
+            or self.db.execute("SELECT 1 FROM bound_files LIMIT 1").fetchone() is not None
+        )
+
+    def daemon_lock_active(self) -> bool:
+        now = self.now()
+        if self.db.execute("SELECT 1 FROM locks WHERE name='daemon' AND until >= ? LIMIT 1", (now,)).fetchone() is None:
+            return False
+        try:
+            last_sweep = float(self.meta_get("last_sweep", 0) or 0)
+        except (TypeError, ValueError):
+            last_sweep = 0.0
+        return last_sweep > 0 and (now - last_sweep) < self.settings.sweep_every * 2.5
 
     def last_delivery_error(self, who: str) -> dict | None:
         row = self.db.execute("SELECT id, error, updated_at, state FROM messages WHERE recipient = ? AND error IS NOT"
                               " NULL ORDER BY updated_at DESC LIMIT 1", (who,)).fetchone()
-        return dict(row) if row else None
+        return self._pub_msg(row) if row else None
 
     def status(self) -> dict:
         """Rule 7: counts by state and the oldest record of each state."""
         out = {}
         for table, col in (("tasks", "updated_at"), ("messages", "updated_at")):
             rows = self.db.execute(f"SELECT state, COUNT(*) n, MIN({col}) oldest FROM {table} GROUP BY state").fetchall()
-            out[table] = {r["state"]: {"count": r["n"], "oldest_age_s": round(self.now() - r["oldest"])} for r in rows}
+            agg: dict[str, dict] = {}
+            for r in rows:
+                st = r["state"][6:] if table == "messages" and r["state"].startswith("bound_") else r["state"]
+                age = round(self.now() - r["oldest"])
+                if st in agg:
+                    agg[st]["count"] += r["n"]
+                    agg[st]["oldest_age_s"] = max(agg[st]["oldest_age_s"], age)
+                else:
+                    agg[st] = {"count": r["n"], "oldest_age_s": age}
+            out[table] = agg
         out["nodes"] = {r["role"]: r["n"] for r in self.db.execute("SELECT role, COUNT(*) n FROM nodes GROUP BY role")}
         if self.settings.cross_device:
             now = self.now()
@@ -808,8 +1279,8 @@ class Bus:
         """False when the lock ended and another process took it: then stop the locked work."""
         with self.tx():
             now = self.now()  # after the wait for the write lock
-            cur = self.db.execute("UPDATE locks SET until=? WHERE name=? AND owner=? AND until >= ?",
-                                  (now + self.settings.lock_ttl, name, owner, now))
+            cur = self.db.execute("UPDATE locks SET until=? WHERE name=? AND owner=?",
+                                  (now + self.settings.lock_ttl, name, owner))
         return cur.rowcount == 1
 
     def lock_release(self, name: str, owner: str):
@@ -848,7 +1319,27 @@ class Bus:
                 if int(cur.get("version") or 1) >= ver:
                     return cur, False
             now = self.now()
-            after_json = json.dumps(snap.get("after") or [])
+            from .address import parse_task_ref
+            raw_after = snap.get("after")
+            if raw_after is not None and not isinstance(raw_after, (list, tuple)):
+                raise BusError("task_sync 'after' must be a list")
+            norm_after = []
+            for item in (raw_after or ()):
+                if isinstance(item, bool) or not isinstance(item, (int, str)):
+                    raise BusError(f"bad task_sync 'after' item {item!r}")
+                if isinstance(item, int):
+                    if item <= 0:
+                        raise BusError(f"bad task_sync 'after' id {item!r}")
+                    norm_after.append(item)
+                else:
+                    dev_p, num_p = parse_task_ref(item)
+                    if dev_p is None:
+                        norm_after.append(num_p)
+                    else:
+                        gref_item = f"{dev_p}/{num_p}"
+                        dep_mir = self.task_by_global_id(gref_item)
+                        norm_after.append(dep_mir["id"] if dep_mir is not None else gref_item)
+            after_json = json.dumps(norm_after)
             if cur is None:
                 c = self.db.execute(
                     "INSERT INTO tasks (title, body, creator, assignee, owner, state, note, report_path,"
@@ -878,6 +1369,8 @@ class Bus:
                 self.db.execute("UPDATE tasks SET report_path=? WHERE id=?", (str(new), local_id))
                 self.after_tx(commit=lambda: self._drop_report(local_id, old_path),
                               rollback=lambda p=new: p.unlink(missing_ok=True))
+            if snap.get("has_files"):
+                self.meta_set(f"task_has_files:{local_id}", "1")
             return self.task(local_id), True
 
     def enqueue_outbox(self, env: dict) -> dict:
@@ -951,17 +1444,31 @@ class Bus:
 
     def upsert_remote_presence(self, device: str, sessions: list[dict], ttl_sec: float | None = None) -> None:
         """Replace remote presence snapshot for `device` using local clock + relative presence_ttl."""
+        if not isinstance(sessions, list):
+            return
         now = self.now()
         exp = now + (self.settings.presence_ttl if ttl_sec is None else float(ttl_sec))
         with self.tx():
             self.db.execute("DELETE FROM remote_sessions WHERE device = ?", (device,))
             for s in sessions:
+                if not isinstance(s, dict):
+                    continue
+                addr = s.get("address")
+                if not isinstance(addr, str) or not addr.strip():
+                    continue
                 lead = s.get("lead") if isinstance(s.get("lead"), str) and s.get("lead") else None
+                kind = s.get("kind") if isinstance(s.get("kind"), str) else ""
+                role = s.get("role") if isinstance(s.get("role"), str) else ""
+                cwd = s.get("cwd") if isinstance(s.get("cwd"), str) else None
+                state = s.get("state") if isinstance(s.get("state"), str) else None
+                model = s.get("model") if isinstance(s.get("model"), str) and s.get("model") else None
+                team_name = s.get("team_name") if isinstance(s.get("team_name"), str) and s.get("team_name") else None
+                expose = s.get("expose") if isinstance(s.get("expose"), str) and s.get("expose") in ("all", "team", "local", "bot") else "all"
                 self.db.execute(
-                    "INSERT INTO remote_sessions (device, address, kind, role, lead, cwd, state, updated_at, expires_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (device, s["address"], s.get("kind", ""), s.get("role", ""), lead,
-                     s.get("cwd"), s.get("state"), now, exp),
+                    "INSERT OR REPLACE INTO remote_sessions"
+                    " (device, address, kind, role, lead, cwd, state, model, team_name, expose, updated_at, expires_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (device, addr.strip(), kind, role, lead, cwd, state, model, team_name, expose, now, exp),
                 )
 
     def remote_sessions_list(self) -> list[dict]:
@@ -1040,6 +1547,7 @@ CREATE TABLE IF NOT EXISTS messages (
     sender TEXT NOT NULL,
     recipient TEXT NOT NULL,
     task_id INTEGER,
+    task_ref TEXT,
     body TEXT NOT NULL,
     state TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -1048,10 +1556,16 @@ CREATE TABLE IF NOT EXISTS messages (
     updated_at REAL NOT NULL,
     expires_at REAL NOT NULL,
     delivered_at REAL,
-    acked_at REAL
+    acked_at REAL,
+    expected_native TEXT
 );
 CREATE INDEX IF NOT EXISTS messages_recipient_state ON messages(recipient, state);
 CREATE INDEX IF NOT EXISTS messages_task ON messages(task_id);
+CREATE TABLE IF NOT EXISTS task_files (
+    task_id INTEGER NOT NULL,
+    file_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, file_id)
+);
 CREATE TABLE IF NOT EXISTS nodes (
     name TEXT PRIMARY KEY,
     device TEXT NOT NULL DEFAULT 'local',
@@ -1063,6 +1577,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     cwd TEXT,
     term_slot TEXT,
     team_name TEXT,
+    expose TEXT NOT NULL DEFAULT 'all',
     joined_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     seen_at REAL
@@ -1100,6 +1615,9 @@ CREATE TABLE IF NOT EXISTS remote_sessions (
     lead TEXT,
     cwd TEXT,
     state TEXT,
+    model TEXT,
+    team_name TEXT,
+    expose TEXT NOT NULL DEFAULT 'all',
     updated_at REAL NOT NULL,
     expires_at REAL NOT NULL,
     PRIMARY KEY (device, address)
@@ -1120,7 +1638,27 @@ CREATE TABLE IF NOT EXISTS files (
     error TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    expires_at REAL NOT NULL
+    expires_at REAL NOT NULL,
+    expected_native TEXT
+);
+CREATE TABLE IF NOT EXISTS bound_files (
+    id TEXT PRIMARY KEY,
+    direction TEXT NOT NULL,
+    device TEXT,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    name TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    chunks TEXT NOT NULL DEFAULT '[]',
+    done INTEGER NOT NULL DEFAULT 0,
+    task TEXT,
+    state TEXT NOT NULL,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    expected_native TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS file_wants (
     id TEXT NOT NULL,

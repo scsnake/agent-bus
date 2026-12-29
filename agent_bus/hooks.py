@@ -22,13 +22,14 @@ session address, the question) and opens the bus only when it may act.
   message).
 """
 import json
+import os
 import re
 import sqlite3
 import time
 import traceback
 from pathlib import Path
 
-from . import complete
+from . import complete, oslayer
 from .adapters import agy, claude
 from .address import TARGET_RE, routable
 from .ops import deliver_hook, update_task
@@ -122,20 +123,49 @@ def pretool(bus: Bus, data: dict, address: str | None = None) -> dict | None:
                                    "permissionDecisionReason": reason}}
 
 
-def read_transcript(path: str | None) -> list[dict]:
-    out = []
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(rec, dict):
-                    out.append(rec)
-    except (OSError, TypeError):
-        pass
+TRANSCRIPT_TAIL_BYTES = 262_144
+
+
+def _parse_transcript_lines(lines) -> list[dict]:
+    out: list[dict] = []
+    for raw in lines:
+        try:
+            line = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
     return out
+
+
+def _tail_has_turn_signal(records: list[dict]) -> bool:
+    for rec in reversed(records):
+        if turn_start(rec):
+            return True
+        if rec.get("type") == "assistant":
+            text = "\n".join(p.get("text", "") for p in _parts(rec) if isinstance(p, dict) and p.get("type") == "text")
+            if text.strip():
+                return True
+    return False
+
+
+def read_transcript(path: str | None, tail_bytes: int = TRANSCRIPT_TAIL_BYTES) -> list[dict]:
+    if not path:
+        return []
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            if tail_bytes and size > tail_bytes:
+                f.seek(max(0, size - tail_bytes), os.SEEK_SET)
+                f.readline()  # discard partial first line
+                tail = _parse_transcript_lines(f)
+                if _tail_has_turn_signal(tail):
+                    return tail
+            f.seek(0, os.SEEK_SET)
+            return _parse_transcript_lines(f)
+    except (OSError, TypeError):
+        return []
 
 
 def _parts(rec: dict) -> list:
@@ -240,7 +270,8 @@ def agy_hook_target(conv: str | None, root: Path | None = None, now: float | Non
             recs = [raw] + ([f"@{node_name}"] if node_name else [])
             marks = ",".join("?" * len(recs))
             has_queued = con.execute(
-                f"SELECT 1 FROM messages WHERE recipient IN ({marks}) AND state IN ('queued','passive') AND expires_at >= ? LIMIT 1",
+                f"SELECT 1 FROM messages WHERE recipient IN ({marks})"
+                " AND state IN ('queued','passive','bound_queued','bound_passive') AND expires_at >= ? LIMIT 1",
                 (*recs, t_now),
             ).fetchone() is not None
             is_bus = node_name is not None
@@ -258,6 +289,12 @@ def agy_hook_target(conv: str | None, root: Path | None = None, now: float | Non
     if is_bus and check_token:
         # require_lock: the hook runs inside a turn, so RUN_STATE_RUNNING is true now but not when idle.
         needs_token = agy.resolve_token(root, conv, require_lock=True) is None
+        if needs_token and oslayer.IS_WINDOWS:
+            try:
+                if agy.auto_capture_from_ancestors(root, conv) is not None:
+                    needs_token = False
+            except Exception:
+                pass
     return node_name, has_queued, needs_token
 
 
@@ -289,8 +326,23 @@ def agy_pre(bus: Bus | None, data: dict, plan=None) -> tuple[dict, Bus | None]:
                      f"shell tool so other sessions can wake you while idle.")
     if has_queued:
         bus = bus or Bus()
-        recs = [f"agy:{conv}"] + ([f"@{node_name}"] if node_name else [])
-        for m in deliver_hook(bus, recs):
+        # Independently verify the calling agy process via kernel executable + kernel-held presence lock
+        # (never `.env` token files written by agy_capture or stdin JSON `conversationId`); ordinary unbound
+        # messages still deliver across shared agy processes while bound messages stay protected.
+        from . import mcp_server
+        from .delivery import old_server_hint, pointer_kind, pointer_text
+        verified = mcp_server._verified_agy_session_id(max_hops=4)
+        expected = f"agy:{conv}"
+        claim_native = verified if verified == expected else None
+        recs = [expected] + ([f"@{node_name}"] if node_name else [])
+        for m in deliver_hook(bus, recs, verified_native=claim_native, require_verified=True, planned_native=expected):
+            tref = m.get("task_ref") or m["task_id"]
+            if m["expected_native"]:
+                # Only the notice: a shell command of agy can run this hook too, and nothing proves who wrote its
+                # stdin (agy can close it before we look). The MCP server checks its host before it shows the text.
+                parts.append(pointer_text(m["sender"], m["recipient"], m["id"], tref,
+                                          action=pointer_kind(m["body"], tref), bound=True) + old_server_hint())
+                continue
             parts.append(f"{m['body']} Your bus address is {m['recipient']}.")
     if not parts:
         return {}, bus

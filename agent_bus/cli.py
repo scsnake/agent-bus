@@ -50,6 +50,8 @@ def build_parser() -> argparse.ArgumentParser:
         if cmd == "join":
             n.add_argument("--lead", help="the orchestrator's name, or none (default: the only live one)")
         n.add_argument("--label", help="free text, for example tester or reviewer")
+        n.add_argument("--expose", choices=("all", "team", "local", "bot"), default=None,
+                       help="cross-device visibility policy (default: all)")
         n.add_argument("--take-over", action="store_true", help="take the name of a node whose session is gone")
         n.add_argument("--subagent", action="store_true", help="agy: bind this subagent, not refuse")
         n.add_argument("--json", action="store_true")
@@ -108,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("title")
     c.add_argument("--body", default="")
     c.add_argument("--body-file", type=Path)
-    c.add_argument("--after", type=int, nargs="+", default=[], help="task ids that must be done first")
+    c.add_argument("--after", type=_task_ref, nargs="+", default=[], help="task ids (or <device>/<id>) that must be done first")
     c.add_argument("--file", action="append", default=[], metavar="PATH", help="send this file too (repeat for more)")
     g = t.add_parser("get")
     g.add_argument("id")
@@ -130,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("id")
     x.add_argument("--note", default="")
     x = t.add_parser("reassign", help="give a task to another session; a started task needs --force")
-    x.add_argument("id", type=int)
+    x.add_argument("id", type=_task_ref)
     x.add_argument("to")
     x.add_argument("--force", action="store_true")
 
@@ -141,6 +143,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("to")
     x.add_argument("--note", default="")
     x.add_argument("--task")
+    x.add_argument("--allow-outside", action="store_true",
+                   help="allow sending a file outside the project folder and files.send_dirs (human shell only)")
     x = f.add_parser("get", help="the local path of a file that was sent; --to copies it into a folder")
     x.add_argument("id")
     x.add_argument("--to", metavar="DIR", help="an existing folder; a file with the same name there is never replaced")
@@ -200,6 +204,19 @@ def build_parser() -> argparse.ArgumentParser:
     ha = hb.add_parser("add-device", help="register or rotate a device bearer token (printed once)")
     ha.add_argument("device_id")
     ha.add_argument("--dir", type=Path, dest="hub_dir")
+    ha.add_argument("--tier", choices=("owner", "segmented", "peer", "bot", "readonly"), default=None,
+                    help="device permission tier (default: owner for new devices; preserved on token rotation)")
+    ha.add_argument("--allow-target", action="append", default=None, dest="allow_targets",
+                    help="allowed target pattern for non-owner tiers (repeatable)")
+    ha.add_argument("--quota-mb", type=float, default=None,
+                    help="optional per-device blob storage quota in MiB")
+    hp = hb.add_parser("set-policy", help="update a registered hub device's tier, allow_targets, or quota")
+    hp.add_argument("device_id")
+    hp.add_argument("--dir", type=Path, dest="hub_dir")
+    hp.add_argument("--tier", choices=("owner", "segmented", "peer", "bot", "readonly"), default=None)
+    hp.add_argument("--allow-target", action="append", default=None, dest="allow_targets")
+    hp.add_argument("--clear-targets", action="store_true")
+    hp.add_argument("--quota-mb", type=float, default=None)
     hr = hb.add_parser("revoke-device", help="revoke a device bearer token")
     hr.add_argument("device_id")
     hr.add_argument("--dir", type=Path, dest="hub_dir")
@@ -211,6 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
     hs.add_argument("--port", type=int)
     hs.add_argument("--allow-public", action="store_true")
     hs.add_argument("--allow-http", action="store_true")
+    hs.add_argument("--refreshed", type=int, help=argparse.SUPPRESS)
     for act in ("install", "uninstall", "status"):
         hsvc = hb.add_parser(act, help=f"{act} OS service for the HTTPS hub (dry run unless --apply)")
         hsvc.add_argument("--dir", type=Path, dest="hub_dir")
@@ -226,9 +244,23 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--presence-every", type=float,
                     help="seconds between presence records (default: 30; git pathway: 120)")
     dr.add_argument("--once", action="store_true", help="run one sync cycle and exit")
+    dr.add_argument("--refreshed", type=int, help=argparse.SUPPRESS)
     for act in ("install", "uninstall", "stop", "status"):
         da = dm.add_parser(act, help=f"{act} OS service for the sync daemon (dry run unless --apply)")
         da.add_argument("--apply", action="store_true")
+
+    mc = sub.add_parser("macos", help="macOS Finder Quick Action to send files via agent-bus").add_subparsers(
+        dest="mcmd", required=True)
+    for act in ("install-quick-action", "uninstall-quick-action", "status"):
+        ma = mc.add_parser(act, help=f"{act} for Finder right-click menu (dry run unless --apply)")
+        if act != "status":
+            ma.add_argument("--apply", action="store_true")
+        if act == "install-quick-action":
+            ma.add_argument("--bus-bin", help="explicit path to the `bus` binary")
+    mf = mc.add_parser("finder-send", help="pick a session and send file(s) from Finder (interactive macOS dialog)")
+    mf.add_argument("--null-stdin", action="store_true",
+                    help="read NUL-delimited file paths from stdin so filenames with newlines are preserved and paths never stay in argv")
+    mf.add_argument("paths", nargs="*")
     return p
 
 
@@ -358,7 +390,7 @@ def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = (),
         addr = f"{r['device']}/{r['address']}"
         tail = f"  [lead: {r['lead']}]" if show_lead and r.get("lead") else ""
         return (f"{prefix}{addr:<24} {r.get('kind') or '-':<6} {r.get('role') or '-':<12} "
-                f"{r.get('state') or '-':<8} {short_path(r.get('cwd'))}{tail}")
+                f"{r.get('state') or '-':<8} {r.get('model') or '-':<24} {short_path(r.get('cwd'))}{tail}")
 
     out = [f"bus: {short_path(str(b.root))}  device: {b.settings.device_id}"]
     for n in nodes:
@@ -383,6 +415,8 @@ def tree_text(b: Bus, nodes: list[dict], not_joined: list[dict] = (),
             remote_groups.setdefault(n["lead"], []).append(n)
     for rlead, ws in remote_groups.items():
         if rlead in rem_by_addr:
+            if rem_by_addr[rlead].get("team_name"):
+                out.append(f"team: {rem_by_addr[rlead]['team_name']}")
             out.append(rline(rem_by_addr[rlead]))
             used_remote.add(rlead)
         else:
@@ -466,13 +500,27 @@ def _run_hub(a, root: Path) -> int:
     if a.hcmd == "init":
         out(hub.init_hub(hdir, host=a.host, port=a.port, allow_public=a.allow_public, apply=a.apply))
         return 0
-    if a.hcmd in ("add-device", "revoke-device", "list-devices"):
+    if a.hcmd in ("add-device", "set-policy", "revoke-device", "list-devices"):
         store = hub.HubStore(hdir)
         try:
             if a.hcmd == "add-device":
-                res = store.auth.add_device(a.device_id)
+                kw_add = {}
+                if getattr(a, "quota_mb", None) is not None:
+                    kw_add["quota_bytes"] = int(a.quota_mb * 1024 * 1024)
+                res = store.auth.add_device(
+                    a.device_id,
+                    tier=getattr(a, "tier", None),
+                    allow_targets=getattr(a, "allow_targets", None),
+                    **kw_add,
+                )
                 res["note"] = "save this token once; the hub stores only its SHA-256 hash"
                 out(res)
+            elif a.hcmd == "set-policy":
+                targets = [] if a.clear_targets else a.allow_targets
+                kw = {}
+                if a.quota_mb is not None:
+                    kw["quota_bytes"] = int(a.quota_mb * 1024 * 1024)
+                out(store.auth.set_device_policy(a.device_id, tier=a.tier, allow_targets=targets, **kw))
             elif a.hcmd == "revoke-device":
                 out({"device_id": a.device_id, "revoked": store.auth.revoke_device(a.device_id)})
             else:
@@ -500,7 +548,11 @@ def _run_hub(a, root: Path) -> int:
     # serve
     import signal
     import threading
-    srv = hub.make_hub_server(hdir, host=a.host, port=a.port, allow_public=a.allow_public, allow_http=a.allow_http)
+    from . import refresh
+    srv = hub.make_hub_server(
+        hdir, host=a.host, port=a.port, allow_public=a.allow_public,
+        allow_http=a.allow_http, auto_refresh=True,
+    )
     prev_term = None
     if threading.current_thread() is threading.main_thread():
         def _on_term(signum, frame):
@@ -521,6 +573,10 @@ def _run_hub(a, root: Path) -> int:
             except (ValueError, OSError):
                 pass
         srv.server_close()
+    if getattr(srv, "refresh_requested", False):
+        refresh.prepare_exec_env()
+        cmd = refresh.cli_exec_argv()
+        os.execv(cmd[0], cmd)
     return 0
 
 
@@ -555,14 +611,36 @@ def _confirm_outside(real: Path, to: str) -> bool:
     return ans.strip().casefold() in ("y", "yes")
 
 
-def _cli_files(raw_paths: list[str]):
+def _cli_files(raw_paths: list[str], allow_outside: bool = False):
     if not raw_paths:
         return []
-    confirm = _confirm_outside if _can_prompt_outside() else None
+    if allow_outside:
+        if in_agent_shell():
+            raise BusError("--allow-outside cannot be used from an agent shell")
+        confirm = lambda _real, _to: True  # noqa: E731
+    else:
+        confirm = _confirm_outside if _can_prompt_outside() else None
     return files.Outgoing(_here(raw_paths), None, confirm_outside=confirm, use_caller_cwd=True)
 
 
+_FAST_HOOK_KINDS = ("pretool", "stop", "agy-pre", "agy-pretool", "prompt")
+
+
 def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    if len(raw_args) == 2 and raw_args[0] == "--check-service" and raw_args[1] in ("daemon", "hub"):
+        from . import daemon, hub, refresh
+        build_parser()
+        if raw_args[1] == "hub":
+            from .hub import server as _hub_srv  # noqa: F401
+            _ = hub.HubStore
+        else:
+            _ = daemon.run_loop
+        print(refresh.READY)
+        return 0
+    if len(raw_args) == 2 and raw_args[0] == "hook" and raw_args[1] in _FAST_HOOK_KINDS:
+        from . import hooks
+        return hooks.run(raw_args[1], sys.stdin, sys.stdout, bus=bus, deliver=deliver)
     a = build_parser().parse_args(argv)
     if a.cmd == "hook":  # before Bus(): the hook handles its own errors and must never fail the session
         from . import hooks
@@ -595,6 +673,43 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         except (BusError, OSError) as e:
             print(f"bus: {e}", file=sys.stderr)
             return 1
+    if a.cmd == "macos":
+        from . import macos
+        try:
+            if a.mcmd == "finder-send":
+                if in_agent_shell():
+                    raise BusError("finder-send cannot be run from an agent shell")
+                paths = list(a.paths or [])
+                if a.null_stdin:
+                    if hasattr(sys.stdin, "buffer"):
+                        raw_in = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+                    else:
+                        raw_in = sys.stdin.read()
+                    paths += [p for p in raw_in.split("\0") if p]
+                r = macos.finder_send(paths, bus=bus, deliver=deliver)
+                # Redact bound file IDs, filenames, hashes, and message body from CLI stdout.
+                pub = {k: v for k, v in r.items() if k != "result"}
+                if isinstance(r.get("result"), dict):
+                    res_pub = {k: v for k, v in r["result"].items() if k not in ("body", "files")}
+                    if isinstance(r["result"].get("files"), list):
+                        res_pub["file_count"] = len(r["result"]["files"])
+                    pub["result"] = res_pub
+                out(pub)
+                return 0 if r.get("ok") or r.get("cancelled") or r.get("alerted") else 1
+            act_map = {"install-quick-action": "install", "uninstall-quick-action": "uninstall", "status": "status"}
+            if a.mcmd in ("install-quick-action", "uninstall-quick-action") and getattr(a, "apply", False) and in_agent_shell():
+                raise BusError("Quick Action install/uninstall cannot be applied from an agent shell")
+            p = macos.plan_quick_action(act_map[a.mcmd], bus_bin=getattr(a, "bus_bin", None))
+            pub = {k: v for k, v in p.items() if not k.startswith("_")}
+            if getattr(a, "apply", False) or a.mcmd == "status":
+                pub["results"] = macos.apply_quick_action(p)
+            else:
+                pub["dry_run"] = "nothing changed: add --apply to do this"
+            out(pub)
+            return 0
+        except (BusError, OSError) as e:
+            print(f"bus: {e}", file=sys.stderr)
+            return 1
     if a.cmd == "complete" and bus is None:  # it changes nothing: no bus folder for a key press either
         from .store import bus_dir
         if not (bus_dir() / "bus.db").exists():
@@ -620,8 +735,9 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         elif a.cmd in ("lead", "join"):
             me = shell_identity(b, allow_subagent=a.subagent)
             try:
-                r = (ops.lead(b, me, a.name, a.label, a.take_over, deliver=deliver) if a.cmd == "lead" else
-                     ops.join(b, me, a.name, lead=a.lead, label=a.label, take_over=a.take_over, deliver=deliver))
+                r = (ops.lead(b, me, a.name, a.label, a.take_over, expose=a.expose, deliver=deliver) if a.cmd == "lead"
+                     else ops.join(b, me, a.name, lead=a.lead, label=a.label, take_over=a.take_over,
+                                   expose=a.expose, deliver=deliver))
             except ops.NeedLead as e:
                 print(f"bus: {e}", file=sys.stderr)
                 for o in e.options:
@@ -688,22 +804,33 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             out(ops.send_message(b, who, a.to, a.text, task_id=_task_ref(a.task), deliver=deliver, wake=a.wake,
                                  paths=_cli_files(a.file)))
         elif a.cmd == "file":
+            strict_bind = ops.strict_session_binding(b)
             if a.fcmd == "send":
-                out(ops.send_message(b, who, a.to, a.note or "I send you a file.", task_id=_task_ref(a.task),
-                                     deliver=deliver, paths=_cli_files([a.path])))
+                out(ops.send_message(
+                    b, who, a.to, a.note or "I send you a file.", task_id=_task_ref(a.task),
+                    deliver=deliver, paths=_cli_files([a.path], allow_outside=bool(getattr(a, "allow_outside", False))),
+                ))
             elif a.fcmd == "ls":
-                out(files.rows(b))
+                out(files.rows(b, include_bound=not strict_bind, redact_bound=strict_bind))
             else:
-                r = ops.get_file(b, who, a.id)
+                r = ops.get_file(b, who, a.id, None, strict_bind)
                 if a.to:
                     if "path" not in r:
                         raise BusError(f"file {a.id} is not here: its state is {r['state']}")
                     r["copied_to"] = str(files.copy_to(r, a.to))
                 out(r)
         elif a.cmd == "inbox":
-            out(ops.inbox(b, who, ack=a.ack))
+            strict_bind = ops.strict_session_binding(b)
+            rows = ops.inbox(b, who, ack=a.ack, verified_native=None, require_verified=strict_bind)
+            if strict_bind and not rows and ops.unread_count(b, who) > 0:
+                print(
+                    f"bus: {who} has session-bound message(s) hidden from unverified CLI reads; "
+                    "read them via `bus_inbox` inside that agent session (or set files.strict_session_binding=false).",
+                    file=sys.stderr,
+                )
+            out(rows)
         elif a.cmd == "ack":
-            out(ops.ack(b, who, a.message_id))
+            out(ops.ack(b, who, a.message_id, verified_native=None, require_verified=ops.strict_session_binding(b)))
         elif a.cmd == "task":
             if a.tcmd == "create":
                 body = a.body_file.read_text(encoding="utf-8") if a.body_file else a.body
@@ -726,14 +853,20 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
         elif a.cmd == "daemon":
             from . import daemon
             relay, rcfg = daemon.relay_from_config(b.root)
-            allow = rcfg.get("allow_devices")
-            rname = rcfg.get("pathway") or "hub"
-            if a.once:
-                out(daemon.run_once(b, relay, deliver=deliver, relay_name=rname, allow_devices=allow))
-            else:
-                every, presence = daemon.pace(rname, a.interval, a.presence_every)
-                out(daemon.run_loop(b, relay, interval=every, presence_every=presence,
-                                    deliver=deliver, relay_name=rname, allow_devices=None, install_signals=True))
+            try:
+                allow = daemon.effective_allow_devices(b.root, rcfg)
+                rname = rcfg.get("pathway") or "hub"
+                if a.once:
+                    daemon._sync_relay_location_cursor(b, rname, rcfg)
+                    out(daemon.run_once(b, relay, deliver=deliver, relay_name=rname, allow_devices=allow))
+                else:
+                    every, presence = daemon.pace(rname, a.interval, a.presence_every)
+                    out(daemon.run_loop(b, relay, interval=every, presence_every=presence,
+                                        deliver=deliver, relay_name=rname, allow_devices=None, install_signals=True))
+            finally:
+                close_relay = getattr(relay, "close", None)
+                if callable(close_relay):
+                    close_relay()
         elif a.cmd == "sweep":
             acts = run_sweep(b, deliver=deliver, dry_run=a.dry_run)
             if not a.quiet:

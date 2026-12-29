@@ -4,6 +4,7 @@ Credentials come from a live captured token file (`bus agy-capture`, DESIGN.md 3
 missing or stale (e.g. after `agy -r` resume), auto-discovered from `daemon/cli_*.json` matched to the
 live `agy` process holding `presence/<conv>.lock`.
 """
+import http.client
 import json
 import os
 import subprocess
@@ -55,7 +56,7 @@ def agy_run_state(vals: dict, conv: str, timeout: float = 0.5) -> str | None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
     state = (data.get("state") or {}).get("runState") if isinstance(data, dict) else None
     return state if isinstance(state, str) else None
@@ -196,6 +197,49 @@ def daemon_for_pid(pid: int, cli_dirs=None) -> dict | None:
     return None
 
 
+def auto_capture_from_ancestors(root: Path, conv: str, chain=None, cli_dirs=None, files_of=None) -> dict | None:
+    """Auto-save `<root>/agy/<conv>.env` from a direct ancestor `agy` daemon (used by `agy-pre` on Windows)."""
+    if not TARGET_RE["agy"].fullmatch(conv or ""):
+        return None
+    chain = oslayer.parent_chain() if chain is None else chain
+    if not chain:
+        return None
+    files_fn = oslayer.open_files if files_of is None else files_of
+    for pid, comm in chain:
+        base = comm.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if base not in ("agy", "antigravity"):
+            continue
+        vals = daemon_for_pid(pid, cli_dirs=cli_dirs)
+        if vals is None:
+            continue
+        paths = files_fn(pid)
+        if paths:
+            # On POSIX, open_files is available: require this PID to hold `presence/<conv>.lock` and no other conv lock.
+            lock_convs = {c for p in paths for c in (_lock_conv_from_path(p),) if c}
+            if lock_convs != {conv}:
+                continue
+        f = agy_token_file(root, conv)
+        Path(root).mkdir(parents=True, exist_ok=True)
+        oslayer.private_dir(root, top=True)
+        f.parent.mkdir(exist_ok=True)
+        oslayer.private_dir(f.parent)
+        tmp = f.parent / tmp_name(f.name)
+        start = oslayer.proc_start(pid)
+        saved = dict(vals)
+        if start:
+            saved["START"] = start
+        text = (
+            f"ANTIGRAVITY_LS_ADDRESS={saved['ANTIGRAVITY_LS_ADDRESS']}\n"
+            f"ANTIGRAVITY_CSRF_TOKEN={saved['ANTIGRAVITY_CSRF_TOKEN']}\n"
+            f"PID={pid}\n"
+            + (f"START={start}\n" if start else "")
+        )
+        oslayer.write_private(tmp, text)
+        oslayer.replace(tmp, f)
+        return saved
+    return None
+
+
 def discover_daemon(conv: str, *, require_lock: bool = False, cli_dirs=None, files_of=None) -> dict | None:
     """Auto-discover a live `daemon/cli_*.json` owning `conv`, or None.
 
@@ -277,9 +321,12 @@ def send_agy(conv: str, text: str, sender: str, root: Path) -> str:
     # never validates the sender's conversation ID against its own store.
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("ANTIGRAVITY_")}
     env.update({k: v for k, v in vals.items() if k.startswith("ANTIGRAVITY_")})
-    r = subprocess.run(oslayer.command("agy", oslayer.which) + ["agentapi", "send-message", "--title",
-                                                                f"agent-bus from {sender}", conv, text],
-                       capture_output=True, encoding="utf-8", errors="replace", timeout=DELIVERY_TIMEOUT, env=env)
+    r = oslayer.run_isolated(
+        oslayer.command("agy", oslayer.which) + ["agentapi", "send-message", "--title",
+                                                 f"agent-bus from {sender}", conv, text],
+        timeout=DELIVERY_TIMEOUT,
+        env=env,
+    )
     if r.returncode:
         raise BusError(f"agy agentapi failed ({r.returncode}): {(r.stderr or r.stdout).strip()[:300]}")
     return f"sent to agy conversation {conv}"

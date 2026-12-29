@@ -18,15 +18,17 @@ import base64
 import hashlib
 import json
 import os
+import queue
 import select
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from . import servers
 
-IDLE = 15  # seconds between two looks at the installed files while no request comes
+IDLE = 15  # seconds (x2 = 30 s idle select poll in production)
 SETTLE = 2
 RETRY = 600  # seconds until the same new code is tried again after it failed to start
 CHECK_TIMEOUT = 15
@@ -41,10 +43,34 @@ def tools_hash(tools: list[dict]) -> str:
     return hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()
 
 
+def _package_parent() -> str:
+    from pathlib import Path
+    return str(Path(__file__).resolve().parent.parent)
+
+
+def _package_env(base_env: dict | None = None) -> dict:
+    """Ensure `-P` child checks/reloads still resolve this `agent_bus` package root without importing CWD."""
+    env_out = dict(os.environ if base_env is None else base_env)
+    pkg_parent = _package_parent()
+    cur_pp = env_out.get("PYTHONPATH", "")
+    parts = [p for p in cur_pp.split(os.pathsep) if p and p != pkg_parent]
+    ordered = [pkg_parent, *parts] if base_env is None else [*parts, pkg_parent]
+    env_out["PYTHONPATH"] = os.pathsep.join(ordered)
+    return env_out
+
+
+def prepare_exec_env() -> None:
+    """Set `PYTHONPATH` in the current process immediately before `os.execv` with `-P`."""
+    os.environ["PYTHONPATH"] = _package_env()["PYTHONPATH"]
+
+
 def program() -> list[str]:
     """The command of this process without the arguments of agent-bus-mcp: the interpreter, its options, and the
-    entry point script or `-m agent_bus.mcp_server`."""
-    return [sys.executable, *sys.orig_argv[1:len(sys.orig_argv) - len(sys.argv) + 1]]
+    entry point script or `-m agent_bus.mcp_server` (inserting `-P` when `-m` is used so CWD cannot shadow stdlib)."""
+    prog = [sys.executable, *sys.orig_argv[1:len(sys.orig_argv) - len(sys.argv) + 1]]
+    if "-m" in prog[1:4] and "-P" not in prog[1:4]:
+        prog.insert(1, "-P")
+    return prog
 
 
 def read_state(fd: int | None) -> dict:
@@ -82,7 +108,10 @@ class Refresher:
         and they would be lost in a refresh."""
         while True:
             while b"\n" not in self.buf:
-                if not select.select([self.fd], [], [], SETTLE if self.seen else IDLE)[0]:
+                idle_wait = (IDLE * 2) if IDLE >= 1 else IDLE
+                if not select.select([self.fd], [], [], SETTLE if self.seen else idle_wait)[0]:
+                    if os.name == "posix" and os.getppid() == 1:
+                        return
                     self.step()
                     continue
                 data = os.read(self.fd, 65536)
@@ -127,8 +156,9 @@ class Refresher:
         agent = [] if self.server.agent == "unknown" else ["--agent", self.server.agent]
         cmd = [*program(), *agent, "--refreshed", str(int(time.time()))]
         servers.drop_stale_bytecode()
+        pkg_env = _package_env()
         r = subprocess.run([*cmd, "--check"], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                           errors="replace", timeout=CHECK_TIMEOUT)
+                           errors="replace", timeout=CHECK_TIMEOUT, env=pkg_env)
         if r.returncode != 0 or READY not in r.stdout.splitlines():
             raise OSError(f"the new code does not start (exit {r.returncode}): {r.stderr.strip()[-200:]}")
         if servers.fingerprint() != self.seen[0]:
@@ -140,4 +170,276 @@ class Refresher:
             f.seek(0)
             os.set_inheritable(f.fileno(), True)
             self.log("mcp_refresh")
+            os.environ["PYTHONPATH"] = pkg_env["PYTHONPATH"]
             os.execv(cmd[0], [*cmd, "--state-fd", str(f.fileno())])
+
+
+def strip_flag_with_value(argv: list[str], flag: str) -> list[str]:
+    out: list[str] = []
+    skip = False
+    for tok in argv:
+        if skip:
+            skip = False
+            continue
+        if tok == flag:
+            skip = True
+            continue
+        if tok.startswith(flag + "="):
+            continue
+        out.append(tok)
+    return out
+
+
+def cli_exec_argv(argv: list[str] | None = None, now: int | None = None) -> list[str]:
+    """Build a fresh `[sys.executable, "-P", "-m", "agent_bus.cli", ..., "--refreshed", "<epoch>"]` command for `os.execv`."""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    cleaned = strip_flag_with_value(raw, "--refreshed")
+    ts = str(int(time.time()) if now is None else int(now))
+    return [sys.executable, "-P", "-m", "agent_bus.cli", *cleaned, "--refreshed", ts]
+
+
+def service_check_cmd(service: str) -> list[str]:
+    """Service-specific `--check` command so syntax errors in `daemon.py` or `hub/server.py` block reload."""
+    return [sys.executable, "-P", "-m", "agent_bus.cli", "--check-service", service]
+
+
+class CodeWatcher:
+    """Reusable settled-fingerprint watcher for `daemon`, `HubServer`, and Windows stdio proxy reload."""
+
+    def __init__(self, check_interval: float = 20.0, settle: float | None = None, retry: float | None = None,
+                 clock=time.monotonic, check_cmd: list[str] | None = None, on_error=None):
+        self.check_interval = float(check_interval)
+        self.settle = settle
+        self.retry = retry
+        self.clock = clock
+        self.check_cmd = check_cmd
+        self.on_error = on_error
+        self.loaded = servers.fingerprint()
+        self.last_poll = self.clock()
+        self.seen: tuple | None = None
+        self.failed: tuple | None = None
+
+    def _settle_s(self) -> float:
+        return SETTLE if self.settle is None else float(self.settle)
+
+    def _retry_s(self) -> float:
+        return RETRY if self.retry is None else float(self.retry)
+
+    def due(self) -> bool:
+        now, new = self.clock(), servers.fingerprint()
+        if new is None or new == self.loaded or (
+            self.failed and self.failed[0] == new and now - self.failed[1] < self._retry_s()
+        ):
+            self.seen = None
+            return False
+        if self.seen is None or self.seen[0] != new:
+            self.seen = (new, now)
+        return (now - self.seen[1]) >= self._settle_s()
+
+    def poll(self, force: bool = False) -> bool:
+        now = self.clock()
+        wait = self._settle_s() if self.seen is not None else self.check_interval
+        if not force and (now - self.last_poll) < wait:
+            return False
+        self.last_poll = now
+        if not self.due():
+            return False
+        target_fp = self.seen[0]
+        try:
+            servers.drop_stale_bytecode()
+            cmd = list(self.check_cmd or [sys.executable, "-P", "-m", "agent_bus.mcp_server", "--check"])
+            r = subprocess.run(
+                cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                encoding="utf-8", errors="replace", timeout=CHECK_TIMEOUT,
+                env=_package_env(),
+            )
+            if r.returncode != 0 or READY not in (r.stdout or "").splitlines():
+                raise OSError(f"the new code does not start (exit {r.returncode}): {(r.stderr or '').strip()[-200:]}")
+            if servers.fingerprint() != target_fp:
+                return False  # install still writing files; wait for next settle window
+            return True
+        except Exception as e:
+            self.failed, self.seen = (target_fp, self.clock()), None
+            if self.on_error is not None:
+                try:
+                    self.on_error(str(e)[:300])
+                except Exception:
+                    pass
+            return False
+
+
+def win_proxy_enabled(is_worker: bool = False) -> bool:
+    return os.name == "nt" and not is_worker and os.environ.get("AGENT_BUS_REFRESH", "1") != "0"
+
+
+def _stop_worker_proc(proc: subprocess.Popen, timeout: float = 6.0) -> None:
+    try:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    try:
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+    except OSError:
+        pass
+
+
+def _probe_worker_tools_hash(proc: subprocess.Popen) -> str | None:
+    probe = b'{"jsonrpc":"2.0","id":"_bus_proxy_tools","method":"tools/list"}\n'
+    try:
+        proc.stdin.write(probe)
+        proc.stdin.flush()
+        raw = proc.stdout.readline()
+        if not raw:
+            return None
+        resp = json.loads(raw.decode("utf-8", errors="replace"))
+        tools = (resp.get("result") or {}).get("tools")
+        return tools_hash(tools) if isinstance(tools, list) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def win_proxy_serve(argv: list[str] | None = None, *, stdin=None, stdout=None,
+                    idle: float | None = None, settle: float | None = None,
+                    check_cmd: list[str] | None = None, worker_cmd: list[str] | None = None,
+                    cwd: str | os.PathLike | None = None, env: dict | None = None) -> int:
+    """Supervisor proxy for Windows MCP stdio live reload (also unit-testable on POSIX)."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    clean_args = [x for x in strip_flag_with_value(raw_argv, "--refreshed") if x != "--worker"]
+    base_worker = list(worker_cmd or [sys.executable, "-P", "-m", "agent_bus.mcp_server", *clean_args, "--worker"])
+    in_stream = sys.stdin.buffer if stdin is None and hasattr(sys.stdin, "buffer") else (sys.stdin if stdin is None else stdin)
+    out_stream = sys.stdout.buffer if stdout is None and hasattr(sys.stdout, "buffer") else (sys.stdout if stdout is None else stdout)
+
+    def _write_out(raw_line: bytes) -> None:
+        if isinstance(out_stream, (io.TextIOBase, io.StringIO)) or not hasattr(out_stream, "mode") and hasattr(out_stream, "encoding"):
+            out_stream.write(raw_line.decode("utf-8", errors="replace"))
+        else:
+            try:
+                out_stream.write(raw_line)
+            except TypeError:
+                out_stream.write(raw_line.decode("utf-8", errors="replace"))
+        out_stream.flush()
+
+    idle_s = ((IDLE * 2) if IDLE >= 1 else IDLE) if idle is None else float(idle)
+    settle_s = SETTLE if settle is None else float(settle)
+    watcher = CodeWatcher(check_interval=idle_s, settle=settle_s, check_cmd=check_cmd)
+
+    child_env = _package_env(env)
+
+    def _spawn(refreshed: bool) -> subprocess.Popen:
+        cmd = list(base_worker)
+        if refreshed:
+            cmd += ["--refreshed", str(int(time.time()))]
+        return subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            cwd=str(cwd) if cwd is not None else None, env=child_env,
+        )
+
+    import io
+    worker = _spawn(refreshed=False)
+    cur_tools_hash = _probe_worker_tools_hash(worker)
+    initialized = False
+
+    q: queue.Queue[bytes | None] = queue.Queue()
+
+    def _reader() -> None:
+        try:
+            while True:
+                line = in_stream.readline()
+                if not line:
+                    q.put(None)
+                    return
+                q.put(line.encode("utf-8") if isinstance(line, str) else bytes(line))
+        except (OSError, ValueError):
+            q.put(None)
+
+    t = threading.Thread(target=_reader, name="agent-bus-win-proxy-in", daemon=True)
+    t.start()
+
+    def _swap_worker() -> None:
+        nonlocal worker, cur_tools_hash
+        _stop_worker_proc(worker)
+        worker = _spawn(refreshed=True)
+        watcher.loaded = servers.fingerprint()
+        watcher.seen = None
+        new_hash = _probe_worker_tools_hash(worker)
+        if initialized and cur_tools_hash and new_hash and new_hash != cur_tools_hash:
+            _write_out(b'{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}\n')
+        if new_hash:
+            cur_tools_hash = new_hash
+
+    try:
+        while True:
+            wait_t = settle_s if watcher.seen is not None else idle_s
+            try:
+                item = q.get(timeout=max(0.02, wait_t))
+            except queue.Empty:
+                if watcher.poll(force=True):
+                    _swap_worker()
+                continue
+            if item is None:
+                break
+            stripped = item.strip()
+            if not stripped:
+                continue
+            if watcher.poll(force=True):
+                _swap_worker()
+            try:
+                req = json.loads(stripped.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(req, dict):
+                continue
+            has_id = "id" in req
+            if not has_id and req.get("method") == "notifications/initialized":
+                initialized = True
+            payload = stripped + b"\n"
+            if worker.poll() is not None:
+                worker = _spawn(refreshed=False)
+            wrote_ok = False
+            try:
+                worker.stdin.write(payload)
+                worker.stdin.flush()
+                wrote_ok = True
+            except OSError:
+                wrote_ok = False
+            if not has_id:
+                continue
+            got_response = False
+            if wrote_ok:
+                while True:
+                    resp_line = worker.stdout.readline()
+                    if not resp_line:
+                        break
+                    _write_out(resp_line)
+                    try:
+                        resp_obj = json.loads(resp_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        got_response = True
+                        break
+                    if isinstance(resp_obj, dict) and "id" in resp_obj:
+                        got_response = True
+                        break
+            if not got_response:
+                err_resp = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {"code": -32603, "message": "agent-bus worker exited unexpectedly"},
+                }).encode("utf-8") + b"\n"
+                _write_out(err_resp)
+    finally:
+        _stop_worker_proc(worker)
+    return 0

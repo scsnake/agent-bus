@@ -16,11 +16,11 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .. import oslayer
+from .. import oslayer, refresh
 from ..address import check_device_id
 from ..envelope import SHA256_RE
 from ..store import MAX_REPORT_CHARS, BusError
-from .board import HubFull, HubStore
+from .board import HubForbidden, HubFull, HubStore
 
 # 256 KiB comfortably holds a 16,384-char Unicode task body + JSON escaping + envelope metadata.
 MAX_JSON_BODY = 256 * 1024
@@ -120,23 +120,38 @@ class HubServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, server_address, store: HubStore, ssl_context: ssl.SSLContext | None = None,
-                 handshake_timeout: float = 15.0, cleanup_every: float = 60.0):
+                 handshake_timeout: float = 15.0, cleanup_every: float = 60.0,
+                 auto_refresh: bool = False, refresh_every: float = 15.0, watcher=None):
         self.store = store
         self.ssl_context = ssl_context
         self.handshake_timeout = float(handshake_timeout)
+        self.refresh_requested = False
+        self._watcher = watcher if watcher is not None else (
+            refresh.CodeWatcher(check_interval=refresh_every, check_cmd=refresh.service_check_cmd("hub"))
+            if (auto_refresh and refresh.available()) else None
+        )
         self._stop_cleanup = threading.Event()
         super().__init__(server_address, HubRequestHandler)
+        tick = min(float(cleanup_every), float(refresh_every)) if self._watcher is not None else float(cleanup_every)
         self._cleanup_thread = threading.Thread(
-            target=self._cleanup_loop, args=(float(cleanup_every),), name="hub-cleanup", daemon=True,
+            target=self._cleanup_loop, args=(tick,), name="hub-cleanup", daemon=True,
         )
         self._cleanup_thread.start()
 
     def _cleanup_loop(self, every: float) -> None:
-        while not self._stop_cleanup.wait(max(0.5, every)):
+        while not self._stop_cleanup.wait(max(0.2, every)):
             try:
                 self.store.maybe_cleanup()
             except Exception:
                 pass
+            if self._watcher is not None and not self.refresh_requested:
+                try:
+                    if self._watcher.poll():
+                        self.refresh_requested = True
+                        threading.Thread(target=self.shutdown, daemon=True).start()
+                        return
+                except Exception:
+                    pass
 
     def process_request_thread(self, request, client_address):
         """Perform the TLS handshake inside the worker thread with a finite timeout."""
@@ -144,7 +159,8 @@ class HubServer(ThreadingHTTPServer):
             request.settimeout(self.handshake_timeout)
             if self.ssl_context is not None:
                 request = self.ssl_context.wrap_socket(request, server_side=True)
-        except (ssl.SSLError, TimeoutError, OSError):
+            request.settimeout(HubRequestHandler.timeout)
+        except (ssl.SSLError, TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
             try:
                 self.shutdown_request(request)
             except OSError:
@@ -167,15 +183,33 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet stderr in daemon and tests
         pass
 
-    def _send_json(self, code: int, obj: dict) -> None:
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError, OSError):
+            self.close_connection = True
+
+    def _should_keep_alive(self) -> bool:
+        conn_hdr = (self.headers.get("Connection") or "").lower()
+        if "close" in conn_hdr:
+            return False
+        if getattr(self, "request_version", "") >= "HTTP/1.1":
+            return True
+        return "keep-alive" in conn_hdr
+
+    def _send_json(self, code: int, obj: dict, *, force_close: bool = False) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.close_connection = True
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(raw)
+        keep = (not force_close) and self._should_keep_alive()
+        self.close_connection = not keep
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "keep-alive" if keep else "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+            self.close_connection = True
 
     def _read_body(self, limit: int) -> bytes:
         try:
@@ -206,21 +240,28 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             envs, new_cursor = self.server.store.pull(dev, cursor=cursor)
             return self._send_json(200, {"envelopes": envs, "cursor": new_cursor})
         if parsed.path == "/v1/presence":
-            return self._send_json(200, {"presence": self.server.store.list_presence()})
+            return self._send_json(200, {"presence": self.server.store.list_presence(viewer_device=dev)})
         if parsed.path.startswith("/v1/blobs/"):
             sha = parsed.path[len("/v1/blobs/"):]
             if not SHA256_RE.fullmatch(sha):
                 return self._send_json(400, {"error": "bad sha256"})
-            data = self.server.store.get_blob(sha)
+            try:
+                data = self.server.store.get_blob(sha, auth_device=dev)
+            except HubForbidden as e:
+                return self._send_json(403, {"error": str(e)[:300]})
             if data is None:
                 return self._send_json(404, {"error": "not found"})
-            self.close_connection = True
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(data)
+            keep = self._should_keep_alive()
+            self.close_connection = not keep
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "keep-alive" if keep else "close")
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+                self.close_connection = True
             return
         return self._send_json(404, {"error": "not found"})
 
@@ -228,9 +269,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         dev = self._auth_device()
         if not dev:
-            return self._send_json(401, {"error": "unauthorized"})
+            return self._send_json(401, {"error": "unauthorized"}, force_close=True)
+        read_done = False
         try:
-            body = json.loads(self._read_body(MAX_JSON_BODY).decode("utf-8") or "{}")
+            raw_body = self._read_body(MAX_JSON_BODY)
+            read_done = True
+            body = json.loads(raw_body.decode("utf-8") or "{}")
             if parsed.path == "/v1/envelopes":
                 return self._send_json(200, self.server.store.push(dev, body))
             if parsed.path == "/v1/ack":
@@ -238,34 +282,43 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(ids, list):
                     raise BusError("ack requires {'ids': [...]}")
                 return self._send_json(200, {"acked": self.server.store.ack(dev, ids)})
+        except HubForbidden as e:
+            return self._send_json(403, {"error": str(e)[:300]}, force_close=not read_done)
         except (BusError, ValueError) as e:
-            return self._send_json(400, {"error": str(e)[:300]})
-        return self._send_json(404, {"error": "not found"})
+            return self._send_json(400, {"error": str(e)[:300]}, force_close=not read_done)
+        return self._send_json(404, {"error": "not found"}, force_close=not read_done)
 
     def do_PUT(self):
         parsed = urllib.parse.urlsplit(self.path)
         dev = self._auth_device()
         if not dev:
-            return self._send_json(401, {"error": "unauthorized"})
+            return self._send_json(401, {"error": "unauthorized"}, force_close=True)
+        read_done = False
         try:
             if parsed.path.startswith("/v1/blobs/"):
                 sha = parsed.path[len("/v1/blobs/"):]
                 data = self._read_body(MAX_REPORT_CHARS)
-                return self._send_json(200, self.server.store.put_blob(sha, data))
+                read_done = True
+                return self._send_json(200, self.server.store.put_blob(sha, data, auth_device=dev))
             if parsed.path == "/v1/presence":
-                rec = json.loads(self._read_body(MAX_JSON_BODY).decode("utf-8") or "{}")
+                raw_body = self._read_body(MAX_JSON_BODY)
+                read_done = True
+                rec = json.loads(raw_body.decode("utf-8") or "{}")
                 self.server.store.publish_presence(dev, rec)
                 return self._send_json(200, {"ok": True})
+        except HubForbidden as e:
+            return self._send_json(403, {"error": str(e)[:300]}, force_close=not read_done)
         except HubFull as e:  # 5xx: the device tries again later
-            return self._send_json(507, {"error": str(e)[:300]})
+            return self._send_json(507, {"error": str(e)[:300]}, force_close=not read_done)
         except (BusError, ValueError) as e:
-            return self._send_json(400, {"error": str(e)[:300]})
-        return self._send_json(404, {"error": "not found"})
+            return self._send_json(400, {"error": str(e)[:300]}, force_close=not read_done)
+        return self._send_json(404, {"error": "not found"}, force_close=True)
 
 
 def make_hub_server(hub_dir: Path, host: str | None = None, port: int | None = None,
                     allow_public: bool = False, allow_http: bool = False, now=None,
-                    handshake_timeout: float = 15.0, cleanup_interval: float = 60.0) -> HubServer:
+                    handshake_timeout: float = 15.0, cleanup_interval: float = 60.0,
+                    auto_refresh: bool = False, refresh_every: float = 15.0) -> HubServer:
     """Create a configured HTTPS (or loopback-only HTTP) HubServer ready for serve_forever()."""
     root = Path(hub_dir)
     cfg = json.loads((root / "hub.json").read_text(encoding="utf-8")) if (root / "hub.json").exists() else {}
@@ -291,7 +344,8 @@ def make_hub_server(hub_dir: Path, host: str | None = None, port: int | None = N
     store = HubStore(root, now=now or time.time, device_id=device_id, cleanup_interval=cleanup_interval)
     try:
         return HubServer((bind_host, bind_port), store, ssl_context=ctx,
-                         handshake_timeout=handshake_timeout, cleanup_every=cleanup_interval)
+                         handshake_timeout=handshake_timeout, cleanup_every=cleanup_interval,
+                         auto_refresh=auto_refresh, refresh_every=refresh_every)
     except BaseException:
         store.close()
         raise

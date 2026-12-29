@@ -31,6 +31,7 @@ DEVICE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
 NODE_PREFIX = "@"
+USER_TARGET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # Node names: ASCII lowercase, so they are safe in file names and later in <device>/@<name>.
 NODE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 # Kept free for relative addresses (@workers: the caller's workers, @lead: its orchestrator) and for words
@@ -107,6 +108,20 @@ def parse_address(address: str, allow_device: bool = False) -> tuple[str | None,
         check_address(local)
         return dev, local
     return None, check_address(raw)
+
+
+def parse_peer_address(address: str, allow_user: bool = False) -> tuple[str | None, str]:
+    """Like `parse_address(..., allow_device=True)`, optionally allowing `user:<tag>` and `<device>/user:<tag>`."""
+    raw = address or ""
+    if allow_user:
+        if raw.startswith("user:") and USER_TARGET_RE.fullmatch(raw[5:]):
+            return None, raw
+        if DEVICE_SEP in raw.partition(":")[0]:
+            dev, local = raw.split(DEVICE_SEP, 1)
+            if local.startswith("user:") and USER_TARGET_RE.fullmatch(local[5:]):
+                check_device_id(dev)
+                return dev, local
+    return parse_address(raw, allow_device=True)
 
 
 def format_address(device: str | None, local_addr: str) -> str:

@@ -40,3 +40,7 @@ class Relay(ABC):
     @abstractmethod
     def list_presence(self) -> dict[str, dict]:
         """Return `{device_id: presence_record}` for all devices on this relay."""
+
+    def adjust_cursor(self, new_cursor: str | None, retry_envs: list[dict]) -> str | None:
+        """Return the safe cursor to persist when `retry_envs` could not be applied yet."""
+        return None if retry_envs else new_cursor

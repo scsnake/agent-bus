@@ -92,15 +92,37 @@ class GitRelay(Relay):
         self.max_push_retries = max(1, int(max_push_retries))
         self.cleanup_interval = float(cleanup_interval)
         self._last_cleanup = 0.0
+        self._custom_ssh_configured: tuple[bool, bool] | None = None  # (workdir_existed, has_core_ssh)
         # Disable FolderRelay's internal auto-cleanup so deletions are always staged & committed via GitRelay.
         self._folder = FolderRelay(
             self.workdir, self.device_id, cipher=cipher, now=now, cleanup_interval=float("inf"),
         )
 
+    def _has_custom_git_ssh(self) -> bool:
+        if os.environ.get("GIT_SSH_COMMAND") or os.environ.get("GIT_SSH"):
+            return True
+        wd = getattr(self, "workdir", None)
+        wd_exists = isinstance(wd, Path) and wd.is_dir()
+        cached = getattr(self, "_custom_ssh_configured", None)
+        if cached is not None and cached[0] == wd_exists:
+            return cached[1]
+        has_cfg = False
+        try:
+            probe_env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C", LANG="C")
+            cmd = oslayer.command("git", oslayer.which) + ["config", "--get", "core.sshCommand"]
+            r = oslayer.run_isolated(cmd, cwd=str(wd) if wd_exists else None, timeout=5.0, env=probe_env)
+            has_cfg = r.returncode == 0 and bool((r.stdout or "").strip())
+        except (OSError, subprocess.SubprocessError):
+            has_cfg = False
+        self._custom_ssh_configured = (wd_exists, has_cfg)
+        return has_cfg
+
     def _git_env(self) -> dict[str, str]:
-        return dict(
+        env = dict(
             os.environ,
             GIT_TERMINAL_PROMPT="0",
+            SSH_ASKPASS_REQUIRE="never",
+            GCM_INTERACTIVE="never",
             LC_ALL="C",
             LANG="C",
             GIT_AUTHOR_NAME="agent-bus",
@@ -108,6 +130,9 @@ class GitRelay(Relay):
             GIT_COMMITTER_NAME="agent-bus",
             GIT_COMMITTER_EMAIL="agent-bus@local",
         )
+        if not self._has_custom_git_ssh():
+            env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o ConnectTimeout=15"
+        return env
 
     def _git(self, *args: str, cwd: Path | None = None) -> tuple[int, str, str]:
         cmd = (
@@ -117,12 +142,9 @@ class GitRelay(Relay):
             + list(args)
         )
         try:
-            r = subprocess.run(
+            r = oslayer.run_isolated(
                 cmd,
                 cwd=str(cwd) if cwd is not None else None,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=self.timeout,
                 env=self._git_env(),
             )
@@ -338,6 +360,9 @@ class GitRelay(Relay):
         out = self._folder.pull(cursor)
         self.maybe_cleanup()
         return out
+
+    def adjust_cursor(self, new_cursor: str | None, retry_envs: list[dict]) -> str | None:
+        return self._folder.adjust_cursor(new_cursor, retry_envs)
 
     def ack(self, ids: list[str]) -> None:
         if not ids:

@@ -9,12 +9,13 @@ Pattern for every change that sends a message (DESIGN.md 7.6):
 A crash between 1 and 2 loses nothing: the sweep tries queued messages again, and start_ready finds
 queued tasks whose start was never handled.
 """
+import inspect
 import re
 from pathlib import Path
 
 from . import adapters, files, oslayer, servers
 from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, check_node_name, is_node,
-                      is_remote_address, parse_address, parse_task_ref, routable, split_address)
+                      is_remote_address, parse_address, parse_peer_address, parse_task_ref, routable, split_address)
 from .delivery import (CUT_MARK, attempt, native_address_of, native_model, node_cwd, node_model, node_state,
                        queue_message, send)
 from .store import (ACTIVE_TASK_STATES, FINAL_TASK_STATES, INLINE_REPORT_CHARS, MAX_MESSAGE_CHARS,
@@ -58,6 +59,26 @@ def status(bus: Bus) -> dict:
     return bus.status()
 
 
+def strict_session_binding(bus: Bus) -> bool:
+    return bus.strict_session_binding()
+
+
+def unread_count(bus: Bus, who: str) -> int:
+    return bus.unread_count(caller(bus, who))
+
+
+def unread_passive_count(bus: Bus, who: str) -> int:
+    return bus.unread_passive_count(who)
+
+
+def has_bound_records(bus: Bus) -> bool:
+    return bus.has_bound_records()
+
+
+def daemon_lock_active(bus: Bus) -> bool:
+    return bus.daemon_lock_active()
+
+
 def list_remote_sessions(bus: Bus) -> list[dict]:
     """Live remote sessions reported by peer devices through a cross-device relay."""
     return bus.remote_sessions_list()
@@ -67,24 +88,96 @@ def _hub_authority(bus: Bus) -> str | None:
     """When configured for hub relay, return the hub's authority device_id (default 'hub'), else None."""
     from . import remote
     try:
-        rcfg = remote.load_config(bus.root).get("relay") or {}
+        rcfg = remote.load_config(bus.root).get("relay")
     except (OSError, ValueError):
         return None
-    if rcfg.get("pathway") == "hub":
-        return rcfg.get("hub_device") or "hub"
+    if isinstance(rcfg, dict) and rcfg.get("pathway") == "hub":
+        hdev = rcfg.get("hub_device")
+        return hdev if isinstance(hdev, str) and hdev else "hub"
     return None
 
 
+CODEX_THREAD_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _check_expected_binding(bus: Bus, to: str, expected_binding: tuple[str | None, str] | None) -> None:
+    if expected_binding is None:
+        return
+    exp_kind, exp_native = expected_binding
+    if not is_node(to):
+        raise BusError(f"expected local node binding for {to!r}")
+    node = bus.node(to[1:])
+    if node is None:
+        raise BusError(f"{to} is no longer on agent-bus")
+    if node.get("kind") == "codex" and not CODEX_THREAD_UUID_RE.fullmatch(node.get("native_id") or ""):
+        raise BusError(f"{to} is bound to a Codex name alias rather than a thread UUID; re-run `bus join` in that session")
+    if node.get("native_id") != exp_native or (exp_kind and node.get("kind") != exp_kind):
+        raise BusError(f"{to} now belongs to another session")
+    if node.get("gone_at") is not None:
+        raise BusError(f"the session of {to} has ended")
+
+
+def _check_expected_remote(bus: Bus, to: str, expected_remote: dict | None) -> None:
+    """Best-effort presence check before queuing a remote message (remote delivery routes by address)."""
+    if expected_remote is None:
+        return
+    dev, local = parse_address(to, allow_device=True)
+    if not dev or dev == bus.settings.device_id:
+        raise BusError(f"expected remote recipient for {to!r}")
+    cur = bus.remote_session(dev, local)
+    if cur is None:
+        raise BusError(f"remote session {to} expired or is no longer present")
+    for field in ("kind", "role", "lead", "cwd"):
+        if field in expected_remote and (cur.get(field) or "") != (expected_remote.get(field) or ""):
+            raise BusError(f"remote session {to} changed after confirmation")
+
+
 def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=None, wake: bool = True,
-                 paths=None) -> dict:
+                 paths=None, expected_binding: tuple[str | None, str] | None = None,
+                 expected_remote: dict | None = None) -> dict:
     """paths: files to send with the message (DESIGN.md 15.2)."""
     who = caller(bus, who)
+    if expected_binding is not None:
+        addr = canonical(bus, check_address(to))
+        _check_expected_binding(bus, addr, expected_binding)
+        _check_expected_live(bus, addr, to, expected_binding=expected_binding)
+    if expected_remote is not None:
+        _check_expected_remote(bus, to, expected_remote)
+    staged_task = None
+    if task_id is not None and paths:
+        t_dev, t_num = parse_task_ref(task_id)
+        if t_dev is not None:
+            staged_task = f"{t_dev}/{t_num}"
+        else:
+            try:
+                staged_task = files.canonical_task_key(bus, bus.task(t_num))
+            except BusError:
+                staged_task = f"local/{t_num}"
     with files.staged(bus, who, _file_target(bus, to) if paths else to, paths, text, MAX_MESSAGE_CHARS,
-                      task=task_id) as (text, batch):
-        return {**_send_message(bus, who, to, text, task_id, deliver, wake, batch), **batch.result()}
+                      task=staged_task, bound=expected_binding is not None) as (text, batch):
+        return {**_send_message(bus, who, to, text, task_id, deliver, wake, batch,
+                                expected_binding=expected_binding,
+                                expected_remote=expected_remote), **batch.result()}
 
 
-def _send_message(bus: Bus, who: str, to: str, text: str, task_id, deliver, wake: bool, batch) -> dict:
+def _record_message_task_files(bus: Bus, who: str, task_id, batch) -> None:
+    if not batch.items or task_id is None or batch.bound:
+        return
+    try:
+        t_msg, _ = _resolve_task_ref(bus, task_id)
+    except BusError:
+        return
+    aliases = set(bus.actor_aliases(who))
+    holders = {t_msg.get("creator"), t_msg.get("assignee"), t_msg.get("owner")}
+    if who.startswith("user:") or "/user:" in who or (aliases & holders):
+        bus.add_task_files(t_msg["id"], [item["id"] for item in batch.items])
+
+
+def _send_message(bus: Bus, who: str, to: str, text: str, task_id, deliver, wake: bool, batch,
+                  expected_binding: tuple[str | None, str] | None = None,
+                  expected_remote: dict | None = None) -> dict:
     if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
         dev, local = parse_address(to, allow_device=True)
         if dev is not None and dev != bus.settings.device_id:
@@ -94,43 +187,99 @@ def _send_message(bus: Bus, who: str, to: str, text: str, task_id, deliver, wake
                 t_dev, t_num = parse_task_ref(task_id)
                 gtask = f"{t_dev}/{t_num}" if t_dev is not None else bus.task_global_id(bus.task(t_num))
             with bus.tx():  # the file offers go before the message (outbox_due order)
+                _check_expected_remote(bus, to, expected_remote)
                 batch.commit()
+                _record_message_task_files(bus, who, task_id, batch)
                 row = sync.send_remote_message(bus, who, to, text, task=gtask, wake=wake)
             return {"id": row["id"], "state": row["state"], "error": row["error"]}
         to = local
     to = canonical(bus, check_address(to))
+    if expected_binding is not None:
+        _check_expected_live(bus, to, to, expected_binding=expected_binding)  # again: a slow copy can outlast the session
     with bus.tx():
-        batch.commit()
-        m = queue_message(bus, who, to, text, task_id=task_id, state="queued" if wake else "passive")
+        _check_expected_binding(bus, to, expected_binding)
+        exp_native_tag = None
+        if expected_binding is not None:
+            node = bus.node(to[1:])
+            exp_native_tag = f"{node['kind']}:{node['native_id']}"
+        batch.commit(expected_native=exp_native_tag)
+        _record_message_task_files(bus, who, task_id, batch)
+        m = queue_message(bus, who, to, text, task_id=task_id, state="queued" if wake else "passive",
+                          expected_native=exp_native_tag)
     if wake:
         m = attempt(bus, m, deliver)
     return {"id": m["id"], "state": m["state"], "error": m["error"]}
 
 
+def _check_expected_live(bus: Bus, addr: str, to: str,
+                         expected_binding: tuple[str | None, str] | None = None) -> None:
+    """Refuse a session that ended (before a sweep marked gone_at) or an agy host that became shared."""
+    from .delivery import liveness
+    if liveness(bus, addr) is False:
+        raise BusError(f"the session of {to} has ended")
+    if (expected_binding is not None and bus.strict_session_binding()
+            and expected_binding[0] == "agy" and expected_binding[1]):
+        from . import mcp_server
+        if mcp_server.agy_host_is_shared(bus, expected_binding[1]):
+            raise BusError("cannot send bound files to a shared agy host running multiple conversations")
+
+
 def _file_target(bus: Bus, to: str) -> str:
     """Refuse a bad or unknown local address before a file is copied. A remote one is checked by its device."""
     if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
-        dev, local = parse_address(to, allow_device=True)
+        dev, local = parse_peer_address(to, allow_user=True)
         if dev != bus.settings.device_id:
             return to
+        if local.startswith("user:"):
+            return local
         to = local
     return canonical(bus, check_address(to))
 
 
-def inbox(bus: Bus, who: str, ack: bool = False) -> list[dict]:
+def inbox(bus: Bus, who: str, ack: bool = False, verified_native: str | None = None,
+          require_verified: bool = False) -> list[dict]:
     """The unacknowledged messages to who, with the same fields for the CLI and the MCP server.
     ack=True reads and acknowledges the returned rows in one transaction (DESIGN.md 12.3)."""
     who = caller(bus, who)
+    strict = require_verified or verified_native is not None
+
+    def _read() -> list[dict]:
+        if not strict:
+            return bus.inbox(who)
+        if (getattr(bus.inbox, "__func__", None) is Bus.inbox
+                or "caller_native" in inspect.signature(bus.inbox).parameters):
+            return bus.inbox(who, caller_native=verified_native, require_verified=require_verified)
+        return [
+            m for m in bus.inbox(who)
+            if bus._message_matches_recipient(m, caller_native=verified_native, require_verified=require_verified)
+        ]
+
     if not ack:
-        return [{k: m[k] for k in INBOX_FIELDS} for m in bus.inbox(who)]
+        if verified_native is None:
+            return [{k: m[k] for k in INBOX_FIELDS} for m in _read()]
+        with bus.tx():
+            rows = _read()
+            surfaced = bus.mark_bound_delivered([m["id"] for m in rows], verified_native)
+        return [{k: ("delivered" if (k == "state" and m["id"] in surfaced) else m[k]) for k in INBOX_FIELDS}
+                for m in rows]
     with bus.tx():
-        rows = bus.inbox(who)
-        bus.ack_messages([m["id"] for m in rows], who)
+        rows = _read()
+        if strict:
+            bus.ack_messages([m["id"] for m in rows], who, caller_native=verified_native,
+                             require_verified=require_verified)
+        else:
+            bus.ack_messages([m["id"] for m in rows], who)
     return [{k: ("acked" if k == "state" else m[k]) for k in INBOX_FIELDS} for m in rows]
 
 
-def ack(bus: Bus, who: str, message_id: str) -> dict:
-    return {"id": message_id, "state": bus.ack(message_id, caller(bus, who))["state"]}
+def ack(bus: Bus, who: str, message_id: str, verified_native: str | None = None,
+        require_verified: bool = False) -> dict:
+    who = caller(bus, who)
+    if require_verified or verified_native is not None:
+        m = bus.ack(message_id, who, caller_native=verified_native, require_verified=require_verified)
+    else:
+        m = bus.ack(message_id, who)
+    return {"id": message_id, "state": m["state"]}
 
 
 def flush_inbox(bus: Bus, recipients: list[str], deliver=None, include_expired_since: float | None = None,
@@ -146,9 +295,12 @@ def flush_inbox(bus: Bus, recipients: list[str], deliver=None, include_expired_s
     return out
 
 
-def deliver_hook(bus: Bus, recipients: list[str]) -> list[dict]:
-    """Atomically claim queued messages for a hook (such as `bus hook agy-pre`) so each injects once."""
-    return bus.claim_hook_messages(recipients)
+def deliver_hook(bus: Bus, recipients: list[str], verified_native: str | None = None,
+                 require_verified: bool = False, planned_native: str | None = None) -> list[dict]:
+    """Atomically claim queued messages for a hook (such as `bus hook agy-pre`) so each injects once.
+    planned_native: the session that the recipients were looked up for; it need not be verified."""
+    return bus.claim_hook_messages(recipients, caller_native=verified_native, require_verified=require_verified,
+                                   planned_native=planned_native)
 
 
 def capture_agy(bus: Bus, env=None, chain=None, deliver=None) -> dict:
@@ -160,25 +312,50 @@ def capture_agy(bus: Bus, env=None, chain=None, deliver=None) -> dict:
     return {**cap, "flushed": sum(m["state"] == "delivered" for m in sent)}
 
 
-def wake_text(t: dict) -> str:
+def wake_text(t: dict, bus: Bus | None = None) -> str:
+    from . import delivery
     i, to = t["id"], t["assignee"]
+    me_tail = (
+        f"Your bus address is {to}: pass it as `me` if a tool shows you as unknown."
+        if delivery.recipient_needs_me(bus, to)
+        else f"Your bus address is {to}."
+    )
     return (f"New task {i}: {t['title']}. Call task_claim({i}) to claim it and read its full body (or task_get({i}) "
             f"to inspect without claiming), do the work, then task_update({i}, state, note, report) "
-            f"(state: running, blocked, done or failed). "
-            f"Your bus address is {to}: pass it as `me` if a tool shows you as unknown.")
+            f"(state: running, blocked, done or failed). {me_tail}")
+
+
+def _split_recipient(bus: Bus, address: str | None) -> tuple[str | None, str | None]:
+    """Classify an address into `(local_routable, remote_address)` (unwrapping `<this_device>/...`)."""
+    if not address or address == "bus" or address.endswith("/bus") or address.startswith("user:") or "/user:" in address:
+        return None, None
+    if routable(address):
+        return address, None
+    try:
+        dev, local = parse_address(address, allow_device=True)
+    except BusError:
+        return None, None
+    if dev in (None, bus.settings.device_id):
+        return (local, None) if routable(local) else (None, None)
+    if bus.settings.cross_device:
+        return None, f"{dev}/{local}"
+    return None, None
 
 
 def _start(bus: Bus, d: dict) -> tuple[str, int, dict | None] | None:
     """Handle the start of one queued task, at most once. Returns (kind, task id, queued message or None)."""
+    if (d.get("authority") or "local") not in ("local", bus.settings.device_id):
+        return None
     state, ids = bus.deps_state(d)
-    if state == "ready" and d["woken_at"] is None and routable(d["assignee"]):
+    local_assignee, remote_assignee = _split_recipient(bus, d["assignee"])
+    if state == "ready" and d["woken_at"] is None and local_assignee is not None:
         with bus.tx():
             if not bus.reserve_wake(d["id"]):
                 return None  # another process woke it
-            m = queue_message(bus, d["creator"], d["assignee"], wake_text(d), task_id=d["id"], cut=True)
+            m = queue_message(bus, d["creator"], local_assignee,
+                              wake_text({**d, "assignee": local_assignee}, bus=bus), task_id=d["id"], cut=True)
         return "wake", d["id"], m
-    if state == "ready" and d["woken_at"] is None and bus.settings.cross_device \
-            and is_remote_address(d["assignee"], bus.settings.device_id):
+    if state == "ready" and d["woken_at"] is None and remote_assignee is not None:
         from . import sync
         with bus.tx():
             if not sync.enqueue_remote_start(bus, d):
@@ -189,10 +366,27 @@ def _start(bus: Bus, d: dict) -> tuple[str, int, dict | None] | None:
             if not bus.reserve_stuck(d["id"]):
                 return None
             m = None
-            if routable(d["creator"]):
+            local_creator, remote_creator = _split_recipient(bus, d["creator"])
+            if local_creator is not None:
                 why = ", ".join(f"task {i} is {bus.task_state(i)}" for i in ids)
-                m = queue_message(bus, "bus", d["creator"], f"task {d['id']} cannot start: {why}. "
+                m = queue_message(bus, "bus", local_creator, f"task {d['id']} cannot start: {why}. "
                                   f"Cancel task {d['id']} or re-plan.", task_id=d["id"], cut=True)
+            elif remote_creator is not None:
+                from . import sync
+                gid = bus.task_global_id(d)
+                dep_parts = []
+                for i in ids:
+                    try:
+                        dep_ref = bus.task_global_id(bus.task(i))
+                    except BusError:
+                        dep_ref = f"{bus.settings.device_id}/{i}"
+                    dep_parts.append(f"task {dep_ref} is {bus.task_state(i)}")
+                why = ", ".join(dep_parts)
+                sync.enqueue_remote_message(
+                    bus, "bus", remote_creator,
+                    f"task {gid} cannot start: {why}. Cancel task {gid} or re-plan.",
+                    task=gid, cut=True,
+                )
         return "stuck", d["id"], m
     return None
 
@@ -247,11 +441,18 @@ def _create_task(bus: Bus, creator: str, to: str, title: str, body: str, after, 
             if hub_auth and hub_auth != bus.settings.device_id:
                 with bus.tx():
                     batch.commit()
-                    row = sync.create_remote_task(bus, creator, to, title, body, after, authority=hub_auth)
+                    row = sync.create_remote_task(
+                        bus, creator, to, title, body, after,
+                        authority=hub_auth, has_files=bool(batch.items),
+                    )
                 return {"task": None, "queued": row, "authority": hub_auth, "message": None}
             with bus.tx():
                 batch.commit()
                 t = sync.create_remote_task(bus, creator, to, title, body, after)
+                ckey = files.canonical_task_key(bus, t)
+                for item in batch.items:
+                    files._set(bus, item["id"], task=ckey)
+                bus.add_task_files(t["id"], [item["id"] for item in batch.items])
             state, ids = bus.deps_state(t)
             if state == "broken":
                 return {"task": t, "message": None, "waiting_for": ids,
@@ -265,6 +466,10 @@ def _create_task(bus: Bus, creator: str, to: str, title: str, body: str, after, 
     with bus.tx():  # the insert and the start commit together
         t = bus.create_task(creator, to, title, body, after)
         batch.commit()
+        ckey = files.canonical_task_key(bus, t)
+        for item in batch.items:
+            files._set(bus, item["id"], task=ckey)
+        bus.add_task_files(t["id"], [item["id"] for item in batch.items])
         state, ids = bus.deps_state(t)
         if state == "ready":
             ev = _start(bus, t)
@@ -292,31 +497,40 @@ def _resolve_task_ref(bus: Bus, task_id) -> tuple[dict, bool]:
     """Resolve local integer id or global `<authority>/<n>` ref -> (task_row, is_remote_mirror)."""
     dev, num = parse_task_ref(task_id)
     if dev is not None:
-        t = bus.task_by_global_id(f"{dev}/{num}")
+        gref = f"{dev}/{num}"
+        t = bus.task_by_global_id(gref)
         if t is None:
-            if dev == bus.settings.device_id:
-                t = bus.task(num)
-            else:
-                raise BusError(f"no task {dev}/{num}")
+            if dev in ("local", bus.settings.device_id):
+                cand = bus.task(num)
+                if (cand.get("authority") or "local") in ("local", bus.settings.device_id) and cand.get("global_id") in (
+                    None, gref, f"{bus.settings.device_id}/{num}",
+                ):
+                    t = cand
+            if t is None:
+                raise BusError(f"no task {gref}")
     else:
         t = bus.task(num)
     auth = t.get("authority") or "local"
     return t, auth not in ("local", bus.settings.device_id)
 
 
-def get_file(bus: Bus, who: str, file_id: str) -> dict:
-    return files.get(bus, caller(bus, who), file_id)
+def get_file(bus: Bus, who: str, file_id: str, verified_native: str | None = None,
+             require_verified: bool = False, reader=None, before_commit=None) -> dict:
+    return files.get(bus, caller(bus, who), file_id, verified_native=verified_native,
+                     require_verified=require_verified, reader=reader and (lambda: canonical(bus, reader())),
+                     before_commit=before_commit)
 
 
 def claim_task(bus: Bus, who: str, task_id) -> dict:
     who = caller(bus, who)
-    if isinstance(task_id, str) and "/" in task_id:
-        t, remote = _resolve_task_ref(bus, task_id)
-        if remote:
-            from . import sync
-            return sync.claim_remote_task(bus, who, t["global_id"])
-        return bus.claim_task(t["id"], who)
-    return bus.claim_task(task_id, who)
+    with bus.tx():
+        if (isinstance(task_id, str) and "/" in task_id) or bus.settings.cross_device:
+            t, remote = _resolve_task_ref(bus, task_id)
+            if remote:
+                from . import sync
+                return sync.claim_remote_task(bus, who, t["global_id"])
+            return bus.claim_task(t["id"], who)
+        return bus.claim_task(task_id, who)
 
 
 def update_task(bus: Bus, who: str, task_id, state: str, note: str = "", report: str | None = None,
@@ -325,8 +539,8 @@ def update_task(bus: Bus, who: str, task_id, state: str, note: str = "", report:
     to = task = None
     if paths:
         t, remote = _resolve_task_ref(bus, task_id)
-        to, task = t["creator"], t.get("global_id") or t["id"]
-        if remote and "/" not in to:  # user:cli of another device: its address does not say which device
+        to, task = t["creator"], files.canonical_task_key(bus, t)
+        if remote and "/" not in to:  # legacy user:cli of another device without device prefix
             raise BusError(f"the creator of task {task}, {to}, is on another device and cannot get files there: "
                            f"send them to a session with bus_send, and name it in the note")
     with files.staged(bus, who, to, paths, note, MAX_FILE_NOTE, task=task) as (note, batch):
@@ -336,51 +550,117 @@ def update_task(bus: Bus, who: str, task_id, state: str, note: str = "", report:
 
 def _update_task(bus: Bus, who: str, task_id, state: str, note: str, report: str | None, deliver,
                  if_updated_at: float | None, batch) -> dict:
-    if isinstance(task_id, str) and "/" in task_id:
-        t, remote = _resolve_task_ref(bus, task_id)
-        if remote:
-            from . import sync
-            with bus.tx():
-                batch.commit()
-                return sync.update_remote_task(bus, who, t["global_id"], state, note, report)
-        task_id = t["id"]
     notice = None
-    with bus.tx():  # the state change and the notice row commit together
+    remote_notice_to = None
+    with bus.tx():  # the read, state change and notice row commit together
+        if (isinstance(task_id, str) and "/" in task_id) or bus.settings.cross_device:
+            t_ref, remote = _resolve_task_ref(bus, task_id)
+            if remote:
+                from . import sync
+                batch.commit()
+                bus.add_task_files(t_ref["id"], [item["id"] for item in batch.items])
+                return sync.update_remote_task(bus, who, t_ref["global_id"], state, note, report)
+            task_id = t_ref["id"]
         t = bus.update_task(task_id, who, state, note, report, if_updated_at)
         batch.commit()
+        bus.add_task_files(t["id"], [item["id"] for item in batch.items])
+        if t.get("global_id") and bus.settings.cross_device:
+            from . import sync
+            sync.enqueue_authoritative_sync(
+                bus, t, blob=sync._report_blob_for_task(bus, t), extra_device=_hub_authority(bus),
+            )
         if state in NOTIFY_STATES:
-            if routable(t["creator"]):
+            local_creator, remote_creator = _split_recipient(bus, t["creator"])
+            if local_creator is not None:
                 tail = f" Report: {t['report_path']}" if t["report_path"] else ""
                 room = MAX_MESSAGE_CHARS - 200 - len(tail)  # 200: header and prefix; the report path is never cut
                 short = note if len(note) <= room else note[:room] + CUT_MARK
                 text = f"task {task_id} {state}: {short or '(no note)'}{tail}"
-                notice = queue_message(bus, who, t["creator"], text, task_id=task_id, cut=True)
+                notice = queue_message(bus, who, local_creator, text, task_id=task_id, cut=True)
+            elif remote_creator is not None:
+                from . import sync
+                gid = bus.task_global_id(t)
+                sync.enqueue_remote_message(bus, who, remote_creator,
+                                            sync._short_notice(gid, state, note), task=gid, cut=True)
+                remote_notice_to = remote_creator
             else:
                 bus.log("notice_skipped", task=task_id, creator=t["creator"], why="creator not routable")
     out = {"task": t, "notice": None, "woken": []}
     if notice:
         m = attempt(bus, notice, deliver)
-        out["notice"] = {"to": t["creator"], "state": m["state"], "error": m["error"]}
+        out["notice"] = {"to": notice["recipient"], "state": m["state"], "error": m["error"]}
+    elif remote_notice_to:
+        out["notice"] = {"to": remote_notice_to, "state": "queued", "error": None}
     if state in FINAL_TASK_STATES:
         out["woken"] = after_final(bus, task_id, deliver)
     return out
 
 
+def _actor_may_manage_task(bus: Bus, actor: str, t: dict, *, allow_lead: bool = True,
+                           local_user_ok: bool = False) -> bool:
+    """True when `actor` is the task's creator, local user (when allowed), or (when allow_lead) the worker's @lead."""
+    aliases = set(bus.actor_aliases(actor))
+    if t["creator"] in aliases:
+        return True
+    if local_user_ok and actor.startswith("user:"):
+        return True
+    if not allow_lead:
+        return False
+    w_addr = t.get("owner") or t.get("assignee")
+    if not w_addr:
+        return False
+    wn = None
+    if is_node(w_addr):
+        wn = bus.node(w_addr[1:])
+    elif "/" in w_addr.partition(":")[0]:
+        try:
+            w_dev, w_local = parse_address(w_addr, allow_device=True)
+        except BusError:
+            w_dev, w_local = None, ""
+        if w_dev in (None, bus.settings.device_id) and is_node(w_local):
+            wn = bus.node(w_local[1:])
+        elif w_dev and is_node(w_local):
+            rs = bus.db.execute(
+                "SELECT lead FROM remote_sessions WHERE device=? AND address=? LIMIT 1",
+                (w_dev, w_local),
+            ).fetchone()
+            rlead = rs["lead"] if rs else None
+            if rlead and (rlead in aliases or set(bus.actor_aliases(rlead)) & aliases):
+                return True
+    if wn is not None and wn.get("lead"):
+        l_addr = _lead_addr(wn["lead"])
+        if l_addr and (l_addr in aliases or set(bus.actor_aliases(l_addr)) & aliases):
+            return True
+    return False
+
+
 def cancel_task(bus: Bus, who: str, task_id, note: str = "", deliver=None, admin: bool = False) -> dict:
     """admin: from a node command (bus rm --cancel, task reassign) that checked the caller itself."""
     who = caller(bus, who)
-    if isinstance(task_id, str) and "/" in task_id:
-        t, remote = _resolve_task_ref(bus, task_id)
-        if remote:
-            from . import sync
-            return sync.cancel_remote_task(bus, who, t["global_id"], note)
-        task_id = t["id"]
     notice = None
     with bus.tx():
-        t = bus.cancel_task(task_id, who, note, admin=admin)
-        if t["owner"] and routable(t["owner"]):
-            notice = queue_message(bus, who, t["owner"], f"task {task_id} cancelled by {who}: {note or '(no note)'}. "
-                                                         f"Stop work on it.", task_id=task_id, cut=True)
+        if (isinstance(task_id, str) and "/" in task_id) or bus.settings.cross_device:
+            t_ref, remote = _resolve_task_ref(bus, task_id)
+            if remote:
+                from . import sync
+                return sync.cancel_remote_task(bus, who, t_ref["global_id"], note)
+            task_id = t_ref["id"]
+        eff_admin = admin or _actor_may_manage_task(bus, who, bus.task(task_id), allow_lead=True)
+        t = bus.cancel_task(task_id, who, note, admin=eff_admin)
+        if t.get("global_id") and bus.settings.cross_device:
+            from . import sync
+            sync.enqueue_authoritative_sync(bus, t, extra_device=_hub_authority(bus))
+        local_owner, remote_owner = _split_recipient(bus, t["owner"])
+        if local_owner is not None:
+            notice = queue_message(bus, who, local_owner, f"task {task_id} cancelled by {who}: {note or '(no note)'}. "
+                                                          f"Stop work on it.", task_id=task_id, cut=True)
+        elif remote_owner is not None:
+            from . import sync
+            gid = bus.task_global_id(t)
+            who_q = sync._qualify(who, bus.settings.device_id)
+            sync.enqueue_remote_message(bus, who, remote_owner,
+                                        f"task {gid} cancelled by {who_q}: {note or '(no note)'}. Stop work on it.",
+                                        task=gid, cut=True)
     if notice:
         attempt(bus, notice, deliver)
     after_final(bus, task_id, deliver)
@@ -395,13 +675,14 @@ def read_task(bus: Bus, who: str, task_id, include_body: bool | None = None) -> 
     `body_chars` kept); pass `include_body=True` to include `body` alongside the report.
     """
     who = caller(bus, who)
-    if isinstance(task_id, str) and "/" in task_id:
-        t_ref, _ = _resolve_task_ref(bus, task_id)
-        task_id = t_ref["id"]
     with bus.tx():
+        if isinstance(task_id, str) and "/" in task_id:
+            t_ref, _ = _resolve_task_ref(bus, task_id)
+            task_id = t_ref["id"]
         t = bus.task(task_id)
         if t["creator"] in bus.actor_aliases(who):
-            bus.ack_creator_messages([t["id"]], who)
+            refs = [t["global_id"]] if t.get("global_id") else None
+            bus.ack_creator_messages([t["id"]], who, task_refs=refs)
         t["deps"] = bus.deps_state(t)[0]
     t["body_chars"] = len(t.get("body") or "")
     t["report"] = None
@@ -440,7 +721,12 @@ def list_tasks(bus: Bus, who: str, state: str | None = None, mine: bool = False,
     with bus.tx():  # the read and the ack are one transaction (as in read_task)
         rows = bus.list_tasks(state, who)
         aliases = bus.actor_aliases(who)
-        bus.ack_creator_messages([t["id"] for t in rows if t["creator"] in aliases], who)
+        mine_rows = [t for t in rows if t["creator"] in aliases]
+        bus.ack_creator_messages(
+            [t["id"] for t in mine_rows],
+            who,
+            task_refs=[t["global_id"] for t in mine_rows if t.get("global_id")],
+        )
     return _project_tasks(rows, include_body)
 
 
@@ -598,7 +884,8 @@ def _pick_lead(bus: Bus, name: str, lead: str | None, me: dict | None) -> str | 
 
 
 def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", lead: str | None = None,
-         label: str | None = None, take_over: bool = False, deliver=None) -> dict:
+         label: str | None = None, take_over: bool = False, expose: str | None = None,
+         deliver=None) -> dict:
     """This session (ident, from delivery.shell_identity) becomes node @name with this role.
 
     One transaction: the node row, the open rows that used the session's native address now name @name,
@@ -636,13 +923,16 @@ def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", l
             cols["term_slot"] = ident["term_slot"]
         if label is not None:
             cols["label"] = label
+        if expose is not None:
+            from .policy import check_expose
+            cols["expose"] = check_expose(expose)
         if me:
             node = bus.set_node(name, **cols)
         elif taken:
             node = bus.set_node(name, kind=kind, native_id=native, **cols)
         else:
             node = bus.add_node(name, kind, native, role, new_lead, label or "", ident.get("cwd"),
-                                term_slot=ident.get("term_slot"))
+                                term_slot=ident.get("term_slot"), expose=cols.get("expose", "all"))
         bus.set_gone(name, None)
         moved = bus.readdress(list(ident.get("raw") or []) + [f"{kind}:{native}"], _addr(name))
         notices += _convert(bus, old, node, renewed=bool(taken) and taken["kind"] != kind)
@@ -691,8 +981,22 @@ def _convert(bus: Bus, old: dict | None, node: dict, renewed: bool = False) -> l
 
 
 def lead(bus: Bus, ident: dict, name: str | None = None, label: str | None = None, take_over: bool = False,
-         deliver=None) -> dict:
-    return join(bus, ident, name, role="orchestrator", label=label, take_over=take_over, deliver=deliver)
+         expose: str | None = None, deliver=None) -> dict:
+    return join(bus, ident, name, role="orchestrator", label=label, take_over=take_over,
+                expose=expose, deliver=deliver)
+
+
+def set_expose(bus: Bus, actor: str, name: str | None, expose: str) -> dict:
+    """Change a node's cross-device `expose` policy ('all', 'team', 'local', 'bot')."""
+    from .policy import check_expose
+    actor = caller(bus, actor)
+    node = _target(bus, actor, name)
+    _may_manage(actor, node)
+    exp_val = check_expose(expose)
+    with bus.tx():
+        updated = bus.set_node(node["name"], expose=exp_val)
+    bus.log("node_expose", node=node["name"], expose=exp_val, by=actor)
+    return {"node": updated, "address": _addr(updated), "expose": updated["expose"]}
 
 
 def whoami(bus: Bus, ident: dict) -> dict:
@@ -912,25 +1216,76 @@ def set_team_name(bus: Bus, actor: str, lead: str | None = None, team_name: str 
 def _cancel_tx(bus: Bus, actor: str, task_id: int, note: str, pending: list) -> dict:
     """Cancel inside the caller's transaction; the owner's stop notice goes to pending (sent after the commit)."""
     t = bus.cancel_task(task_id, actor, note, admin=True)
-    if t["owner"] and routable(t["owner"]):
-        pending.append(queue_message(bus, actor, t["owner"], f"task {task_id} cancelled by {actor}: {note}. "
-                                                             f"Stop work on it.", task_id=task_id, cut=True))
+    if t.get("global_id") and bus.settings.cross_device:
+        from . import sync
+        sync.enqueue_authoritative_sync(bus, t, extra_device=_hub_authority(bus))
+    local_owner, remote_owner = _split_recipient(bus, t["owner"])
+    if local_owner is not None:
+        pending.append(queue_message(bus, actor, local_owner, f"task {task_id} cancelled by {actor}: {note}. "
+                                                              f"Stop work on it.", task_id=task_id, cut=True))
+    elif remote_owner is not None:
+        from . import sync
+        gid = bus.task_global_id(t)
+        who_q = sync._qualify(actor, bus.settings.device_id)
+        sync.enqueue_remote_message(bus, actor, remote_owner,
+                                    f"task {gid} cancelled by {who_q}: {note}. Stop work on it.",
+                                    task=gid, cut=True)
     return t
+
+
+def _normalize_reassign_to(bus: Bus, to: str) -> tuple[str, bool]:
+    """Normalize local or remote reassign target -> (stored_assignee, is_remote)."""
+    if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
+        dev, local = parse_address(to, allow_device=True)
+        if dev is not None and dev != bus.settings.device_id:
+            return f"{dev}/{local}", True
+        to = local
+    return canonical(bus, check_address(to)), False
 
 
 def _reassign_tx(bus: Bus, actor: str, t: dict, to: str, pending: list, finals: list) -> dict:
     """Inside the caller's transaction. Queued: a new assignee, and its wake. Claimed or later: cancelled (its
     owner is told), and a copy for TO. The cancel and the copy commit together: a copy that cannot be made
     (a body over the limit) leaves the task as it was."""
+    _, to_remote = _normalize_reassign_to(bus, to)
     if t["state"] == "queued":
-        ev = _start(bus, bus.reassign_queued(t["id"], to))
+        if to_remote:
+            if not t.get("global_id"):
+                gid = f"{bus.settings.device_id}/{t['id']}"
+                t = bus.set_task_global_id(t["id"], gid, bus.settings.device_id)
+            if bus.settings.cross_device and "/" not in (t.get("creator") or "").partition(":")[0]:
+                from . import sync
+                q_cr = sync._qualify(t["creator"], bus.settings.device_id)
+                bus.db.execute("UPDATE tasks SET creator = ? WHERE id = ?", (q_cr, t["id"]))
+                t = bus.task(t["id"])
+        updated = bus.reassign_queued(t["id"], to)
+        files.reassign_task_files(bus, t, to)
+        if updated.get("global_id") and bus.settings.cross_device:
+            from . import sync
+            old_dev = None
+            if t.get("assignee") and is_remote_address(t["assignee"], bus.settings.device_id):
+                old_dev, _ = parse_address(t["assignee"], allow_device=True)
+            sync.enqueue_authoritative_sync(bus, updated, extra_device=old_dev or _hub_authority(bus))
+        ev = _start(bus, updated)
         if ev and ev[2]:
             pending.append(ev[2])
         return {"task": t["id"], "to": to, "how": "assignee changed"}
     _cancel_tx(bus, actor, t["id"], f"reassigned to {to} by {actor}", pending)
     finals.append(t["id"])
-    copy = bus.create_task(t["creator"], to, t["title"], (t["body"] + "\n\n").lstrip() +
+    creator_val = t["creator"]
+    if (to_remote or t.get("global_id")) and bus.settings.cross_device:
+        from . import sync
+        creator_val = sync._qualify(creator_val, bus.settings.device_id)
+    copy = bus.create_task(creator_val, to, t["title"], (t["body"] + "\n\n").lstrip() +
                            f"(Reassigned from task {t['id']}, which was {t['state']}.)", ())
+    if (to_remote or t.get("global_id")) and bus.settings.cross_device:
+        from . import sync
+        copy_gid = f"{bus.settings.device_id}/{copy['id']}"
+        copy = bus.set_task_global_id(copy["id"], copy_gid, bus.settings.device_id)
+    files.reassign_task_files(bus, t, to, new_task_id=copy["id"])
+    if (to_remote or t.get("global_id")) and bus.settings.cross_device:
+        from . import sync
+        sync.enqueue_authoritative_sync(bus, copy, extra_device=_hub_authority(bus))
     ev = _start(bus, copy)
     if ev and ev[2]:
         pending.append(ev[2])
@@ -945,21 +1300,43 @@ def _after_commit(bus: Bus, pending: list, finals: list, deliver) -> list[dict]:
     return sent
 
 
-def reassign_task(bus: Bus, actor: str, task_id: int, to: str, force: bool = False, deliver=None) -> dict:
-    """Give a task to another session. The creator or the user may do it. A started task needs force."""
+def reassign_task(bus: Bus, actor: str, task_id, to: str, force: bool = False, deliver=None) -> dict:
+    """Give a task to another session. The creator, the worker's @lead, or the user may do it. A started task needs force."""
     actor = caller(bus, actor)
-    to = canonical(bus, check_address(to))
+    to_norm, _ = _normalize_reassign_to(bus, to)
+    t_ref, remote = _resolve_task_ref(bus, task_id)
+    if remote:
+        from . import sync
+        if t_ref["state"] in FINAL_TASK_STATES:
+            raise BusError(f"task {t_ref['global_id']} is already {t_ref['state']}")
+        if t_ref["state"] != "queued" and not force:
+            raise BusError(f"task {t_ref['global_id']} is {t_ref['state']}: add --force to reassign")
+        with bus.tx():
+            t_cur = bus.task(t_ref["id"])
+            old_holders = {x for x in (t_cur.get("assignee"), t_cur.get("owner")) if x}
+            for h in list(old_holders):
+                old_holders.update(bus.actor_aliases(h))
+            has_worker_att = (bus.meta_get(f"task_has_files:{t_cur['id']}") == "1") or any(
+                (files.row(bus, fid) is None) or (not old_holders) or (files.row(bus, fid)["recipient"] in old_holders)
+                for fid in bus.task_file_ids(t_cur["id"])
+            )
+            if has_worker_att:
+                raise BusError(
+                    f"cannot reassign remote task {t_cur['global_id']} with attachments: "
+                    "cancel it and create a new task with files=[...]"
+                )
+            return sync.reassign_remote_task(bus, actor, t_cur["global_id"], to_norm, force=force)
     pending, finals = [], []
     with bus.tx():
-        t = bus.task(task_id)
-        if t["creator"] not in bus.actor_aliases(actor) and not actor.startswith("user:"):
-            raise BusError(f"only the creator ({t['creator']}) or the user can reassign task {task_id}")
+        t = bus.task(t_ref["id"])
+        if not _actor_may_manage_task(bus, actor, t, allow_lead=True, local_user_ok=True):
+            raise BusError(f"only the creator ({t['creator']}), the worker's orchestrator, or the user can reassign task {t['id']}")
         if t["state"] in FINAL_TASK_STATES:
-            raise BusError(f"task {task_id} is already {t['state']}")
+            raise BusError(f"task {t['id']} is already {t['state']}")
         if t["state"] != "queued" and not force:
-            raise BusError(f"task {task_id} is {t['state']}: add --force to cancel it (its worker is told) and "
-                           f"give a copy to {to}")
-        r = _reassign_tx(bus, actor, t, to, pending, finals)
+            raise BusError(f"task {t['id']} is {t['state']}: add --force to cancel it (its worker is told) and "
+                           f"give a copy to {to_norm}")
+        r = _reassign_tx(bus, actor, t, to_norm, pending, finals)
     _after_commit(bus, pending, finals, deliver)
     return r
 
@@ -972,7 +1349,7 @@ def remove(bus: Bus, actor: str, name: str | None = None, reassign_to: str | Non
     actor = caller(bus, actor)
     if sum(map(bool, (reassign_to, cancel, force))) > 1:
         raise BusError("use one of --reassign, --cancel and --force")
-    to = canonical(bus, check_address(reassign_to)) if reassign_to else None
+    to = _normalize_reassign_to(bus, reassign_to)[0] if reassign_to else None
     done, pending, finals = [], [], []
     with bus.tx():
         node = _target(bus, actor, name)
@@ -1075,9 +1452,7 @@ def unjoined(bus: Bus) -> list[dict]:
     the old address system. Each with its state now, the open tasks it gave and those it works on."""
     from . import delivery
     rows = {}
-    for t in bus.list_tasks():
-        if t["state"] in FINAL_TASK_STATES:
-            continue
+    for t in bus.list_tasks(open_only=True):
         for role, addr in (("gives", t["creator"]), ("works", t["owner"] or t["assignee"])):
             if not addr or is_node(addr) or addr.startswith("user:") or not routable(addr):
                 continue
@@ -1442,6 +1817,21 @@ def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True,
             bus.set_gone(name, None)
             if active_ids:
                 entry["leases_extended"] = bus.extend_task_leases(addr)
+                if bus.settings.cross_device:
+                    from . import sync
+                    rem_extended: list[str] = []
+                    for tid in active_ids:
+                        try:
+                            t_row = bus.task(tid)
+                        except BusError:
+                            continue
+                        if (t_row.get("authority") or "local") not in ("local", bus.settings.device_id) and t_row.get("global_id"):
+                            sync.update_remote_task(
+                                bus, addr, t_row["global_id"], "running", note="(recovered)", ack_messages=False,
+                            )
+                            rem_extended.append(t_row["global_id"])
+                    if rem_extended:
+                        entry["remote_leases_extended"] = rem_extended
             flushed = flush_inbox(bus, [addr], deliver=deliver, include_expired_since=expired_since,
                                   renew_expired=rb["in_grace"])
             entry["flushed"] = sum(m["state"] == "delivered" for m in flushed)

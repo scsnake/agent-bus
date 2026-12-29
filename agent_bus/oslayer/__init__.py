@@ -20,10 +20,15 @@ so the tests run the Windows code on macOS and Linux with a fake kernel32 (tests
 """
 import os
 import shutil
+import signal
+import subprocess
 import sys
 from pathlib import Path
 
 from . import posix, windows
+
+_STDLIB_SUBPROCESS_RUN = subprocess.run
+_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 
 IS_WINDOWS = os.name == "nt"
 impl = windows if IS_WINDOWS else posix  # tests swap this to run the other module
@@ -107,6 +112,94 @@ def open_files(pid) -> list[str]:
 
 def which(name: str) -> str:
     return shutil.which(name) or shutil.which(name, path=os.pathsep.join(extra_path())) or name
+
+
+def _kill_proc_tree(proc: subprocess.Popen) -> None:
+    if IS_WINDOWS or impl is windows:
+        try:
+            tk = windows.system32() / "taskkill.exe"
+            cmd = [str(tk) if tk.is_file() else "taskkill", "/PID", str(proc.pid), "/T", "/F"]
+            _STDLIB_SUBPROCESS_RUN(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, AttributeError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def run_isolated(cmd: list[str], *, timeout: float, cwd: str | os.PathLike | None = None,
+                 env: dict[str, str] | None = None, input: str | bytes | None = None,
+                 encoding: str | None = "utf-8", errors: str | None = "replace") -> subprocess.CompletedProcess:
+    """Run `cmd` in its own process group/session with DEVNULL stdin, killing the entire tree on timeout."""
+    if subprocess.run is not _STDLIB_SUBPROCESS_RUN:
+        kw: dict = {"cwd": cwd, "env": env, "capture_output": True, "timeout": timeout}
+        if input is not None:
+            kw["input"] = input
+        else:
+            kw["stdin"] = subprocess.DEVNULL
+        if encoding is not None:
+            kw["encoding"] = encoding
+            kw["errors"] = errors or "replace"
+        return subprocess.run(cmd, **kw)
+
+    popen_kw: dict = {
+        "cwd": str(cwd) if cwd is not None else None,
+        "env": env,
+        "stdin": subprocess.DEVNULL if input is None else subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if encoding is not None:
+        popen_kw["encoding"] = encoding
+        popen_kw["errors"] = errors or "replace"
+    if IS_WINDOWS or impl is windows:
+        popen_kw["creationflags"] = _CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kw["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kw)
+    try:
+        stdout, stderr = proc.communicate(input=input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_proc_tree(proc)
+        out = err = None
+        try:
+            out, err = proc.communicate(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            for s in (proc.stdin, proc.stdout, proc.stderr):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
+    except BaseException:
+        _kill_proc_tree(proc)
+        for s in (proc.stdin, proc.stdout, proc.stderr):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def check_platform() -> None:

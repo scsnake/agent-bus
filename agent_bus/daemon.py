@@ -4,6 +4,7 @@ Runs one daemon process per bus folder (guarded by `locks.name = 'daemon'` with 
 Each cycle flushes the local outbox, pulls and delivers inbound envelopes, refreshes presence,
 and runs `maybe_sweep`. While offline, backs off exponentially with jitter and catches up on reconnect.
 """
+import json
 import os
 import random
 import signal
@@ -12,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import crypto, files, oslayer, remote, sweep, sync, timer
+from . import crypto, files, oslayer, policy, refresh, remote, sweep, sync, timer
 from .relay.base import Relay, RelayOffline
 from .relay.folder import FolderRelay
 from .relay.git import GitRelay
@@ -133,24 +134,39 @@ def relay_from_config(root: Path | None = None, now=None, cipher=None) -> tuple[
 
 def run_once(bus: Bus, relay: Relay, deliver=None, relay_name: str = "hub",
              allow_devices: list[str] | set[str] | None = None,
-             publish_presence: bool = True, run_sweep: bool = True, state_fn=None, renew=None) -> dict:
-    """Run one sync cycle: flush outbox, pull & deliver inbound envelopes, sync presence, and sweep."""
+             publish_presence: bool = True, run_sweep: bool = True,
+             state_fn=None, renew=None,
+             peer_policies: dict[str, dict] | None = None) -> dict:
+    """Execute one sync cycle: flush outbox, upload chunks, pull inbound, sync presence, and sweep."""
     budget = files.Budget()
-    flushed = sync.flush_outbox(bus, relay, renew=renew, budget=budget)
-    files.upload(bus, relay, budget, renew=renew)  # the rest of a large file
-    pulled = sync.pull_and_apply(bus, relay, deliver=deliver, relay_name=relay_name,
-                                 allow_devices=allow_devices, renew=renew)
-    offline = bool(pulled.get("offline"))
-    presence_synced = 0
-    if publish_presence and not offline:
-        if renew is None or renew():
-            try:
-                sync.publish_local_presence(bus, relay, state_fn=state_fn)
-                presence_synced = sync.sync_remote_presence(bus, relay, allow_devices=allow_devices)
-            except RelayOffline:
-                offline = True
-    if run_sweep:
-        sweep.maybe_sweep(bus, deliver=deliver)
+    try:
+        flushed = sync.flush_outbox(bus, relay, renew=renew, budget=budget)
+        files.upload(bus, relay, budget, renew=renew)  # the rest of a large file
+        pulled = sync.pull_and_apply(bus, relay, deliver=deliver, relay_name=relay_name,
+                                     allow_devices=allow_devices, renew=renew,
+                                     peer_policies=peer_policies)
+        offline = bool(pulled.get("offline"))
+        presence_synced = 0
+        if publish_presence and not offline:
+            if renew is None or renew():
+                try:
+                    sync.publish_local_presence(bus, relay, state_fn=state_fn)
+                except RelayOffline:
+                    offline = True
+                except BusError as e:
+                    low_err = str(e).lower()
+                    if "403" in low_err or "readonly" in low_err or "forbidden" in low_err:
+                        bus.log("presence_publish_skipped", error=str(e)[:200])
+                    else:
+                        raise
+                if not offline:
+                    try:
+                        presence_synced = sync.sync_remote_presence(bus, relay, allow_devices=allow_devices)
+                    except RelayOffline:
+                        offline = True
+    finally:
+        if run_sweep:
+            sweep.maybe_sweep(bus, deliver=deliver)
     return {
         "flushed": flushed,
         "pulled": pulled,
@@ -164,12 +180,139 @@ def _backoff_delay(interval: float, step: int, max_backoff: float, rng=random) -
     return base * rng.uniform(0.8, 1.2)
 
 
+def _normalize_allow_from_rcfg(rcfg: dict | None, label: str = "config.json") -> list[str] | None:
+    if rcfg is None:
+        return None
+    if not isinstance(rcfg, dict):
+        raise ValueError(f"{label}: 'relay' must be a JSON object")
+    allow = rcfg.get("allow_devices")
+    if allow is None:
+        return None
+    if not isinstance(allow, list) or not all(isinstance(x, str) and x.strip() for x in allow):
+        raise ValueError(f"{label}: relay.allow_devices must be a list of device ids")
+    from .address import check_device_id
+    try:
+        cleaned = list(dict.fromkeys(check_device_id(x) for x in allow))
+    except BusError as e:
+        raise ValueError(f"{label}: {e}") from None
+    if rcfg.get("pathway") == "hub" and cleaned:
+        hdev = rcfg.get("hub_device") or "hub"
+        if isinstance(hdev, str) and hdev:
+            try:
+                hdev_c = check_device_id(hdev)
+            except BusError as e:
+                raise ValueError(f"{label}: {e}") from None
+            if hdev_c not in cleaned:
+                cleaned.append(hdev_c)
+    return cleaned
+
+
+def effective_allow_devices(root: Path, rcfg: dict | None = None) -> list[str] | None:
+    """Normalized `allow_devices` (auto-including `hub_device` for `pathway == 'hub'`) shared by `--once` and `run_loop`."""
+    if rcfg is not None:
+        return _normalize_allow_from_rcfg(rcfg, str(Path(root) / "config.json"))
+    return _load_allow_devices(root)
+
+
+def _read_raw_relay_cfg(root: Path) -> dict | None:
+    f = Path(root) / "config.json"
+    if not f.is_file():
+        return None
+    raw = json.loads(f.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{f}: config.json must be a JSON object")
+    rcfg = raw.get("relay")
+    if rcfg is not None and not isinstance(rcfg, dict):
+        raise ValueError(f"{f}: 'relay' must be a JSON object")
+    return rcfg
+
+
+def _load_allow_devices(root: Path) -> list[str] | None:
+    """Read and validate `relay.allow_devices` from `<root>/config.json` (fail-closed on bad structure)."""
+    f = Path(root) / "config.json"
+    if not f.is_file():
+        return None
+    rcfg = _read_raw_relay_cfg(root)
+    return _normalize_allow_from_rcfg(rcfg, str(f))
+
+
+def _sync_relay_location_cursor(bus: Bus, relay_name: str, rcfg: dict | None) -> bool:
+    """Reset `relay_cursors[relay_name]` whenever the configured relay location or `device_id` changes."""
+    if not isinstance(rcfg, dict) or not rcfg:
+        return False
+    loc_sig = json.dumps([
+        bus.settings.device_id,
+        rcfg.get("pathway"),
+        rcfg.get("folder"),
+        rcfg.get("repo"),
+        rcfg.get("branch"),
+        rcfg.get("url"),
+    ], ensure_ascii=False)
+    mkey = f"relay_loc:{relay_name}"
+    prev_sig = bus.meta_get(mkey)
+    reset = False
+    if prev_sig is not None and prev_sig != loc_sig:
+        bus.db.execute("DELETE FROM relay_cursors WHERE relay = ?", (relay_name,))
+        reset = True
+    if prev_sig != loc_sig:
+        bus.meta_set(mkey, loc_sig)
+    return reset
+
+
+def _cfg_stat_sig(cfg_path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = cfg_path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _secret_file_sig(root: Path, rcfg: dict | None) -> tuple[str, tuple[int, int, int] | None] | None:
+    """Stat signature of configured `token_file` (hub) or `age_key` (encrypted folder/git) for hot-reload."""
+    if not isinstance(rcfg, dict):
+        return None
+    pathway = rcfg.get("pathway")
+    if pathway == "hub":
+        sp = Path(rcfg.get("token_file") or (root / "relay.token")).expanduser()
+        return (str(sp), _cfg_stat_sig(sp))
+    if pathway in ("folder", "git") and bool(rcfg.get("encrypt", True)):
+        sp = Path(rcfg.get("age_key") or (root / "relay.age.key")).expanduser()
+        return (str(sp), _cfg_stat_sig(sp))
+    return None
+
+
 def run_loop(bus: Bus, relay: Relay, interval: float = 2.0, presence_every: float = 30.0,
              max_backoff: float = 60.0, stop_event: threading.Event | None = None,
              deliver=None, relay_name: str = "hub",
              allow_devices: list[str] | set[str] | None = None,
-             max_cycles: int | None = None, install_signals: bool = False) -> dict:
+             max_cycles: int | None = None, install_signals: bool = False,
+             auto_refresh: bool | None = None, watcher=None, exec_fn=None) -> dict:
     """Run the sync loop under an exclusive per-bus lock until stopped (or `max_cycles` reached)."""
+    cfg_path = bus.root / "config.json"
+    last_cfg_sig = _cfg_stat_sig(cfg_path)
+    last_rcfg: dict | None = None
+    last_peer_policies: dict[str, dict] = {}
+    if allow_devices is None:
+        try:
+            if last_cfg_sig is not None:
+                bus.settings = Settings.load(bus.root)
+                last_rcfg = _read_raw_relay_cfg(bus.root)
+                last_peer_policies = policy.load_peer_policies(bus.root)
+            last_allow: list[str] | set[str] | None = _load_allow_devices(bus.root)
+        except (BusError, ValueError, OSError) as e:
+            raise BusError(f"invalid config.json in {bus.root}: {e}") from None
+    else:
+        if last_cfg_sig is not None:
+            try:
+                last_rcfg = _read_raw_relay_cfg(bus.root)
+                last_peer_policies = policy.load_peer_policies(bus.root)
+            except (BusError, ValueError, OSError) as e:
+                raise BusError(f"invalid config.json in {bus.root}: {e}") from None
+        last_allow = allow_devices
+    if last_rcfg is not None:
+        _sync_relay_location_cursor(bus, relay_name, last_rcfg)
+    last_secret_sig = _secret_file_sig(bus.root, last_rcfg)
+    rebuilt_relays: list[Relay] = []
     owner = daemon_owner()
     if not bus.lock_acquire("daemon", owner):
         raise BusError(f"another bus daemon is already running for {bus.root}")
@@ -184,33 +327,106 @@ def run_loop(bus: Bus, relay: Relay, interval: float = 2.0, presence_every: floa
             except (ValueError, OSError):
                 pass
 
+    do_refresh = (install_signals and refresh.available()) if auto_refresh is None else bool(auto_refresh)
+    code_watcher = watcher if watcher is not None else (
+        refresh.CodeWatcher(
+            check_interval=20.0,
+            check_cmd=refresh.service_check_cmd("daemon"),
+            on_error=lambda err: bus.log("daemon_refresh_failed", error=err),
+        )
+        if do_refresh else None
+    )
+
     cycles = 0
     offline_cycles = 0
     backoff_step = 0
     last_presence = -1e18
+    last_renew_at: float | None = None
     last_result: dict | None = None
     stopped_reason: str | None = None
-    renew_fn = lambda: bus.lock_renew("daemon", owner)
+    last_cfg_error: str | None = None
+
+    def renew_fn(force: bool = False) -> bool:
+        nonlocal last_renew_at
+        now_t = bus.now()
+        every = min(40.0, bus.settings.lock_ttl / 3.0)
+        if force or last_renew_at is None or (now_t - last_renew_at) >= every:
+            if not bus.lock_renew("daemon", owner):
+                return False
+            last_renew_at = bus.now()
+        return True
+
     try:
         while not stop.is_set():
             if not renew_fn():
                 stopped_reason = "lock_lost"
                 bus.log("daemon_stopped", why="lock lost", owner=owner)
                 break
-            cur_allow = allow_devices
-            cfg_path = bus.root / "config.json"
-            if cfg_path.is_file():
+            cur_allow = last_allow
+            cur_peers = last_peer_policies
+            cur_sig = _cfg_stat_sig(cfg_path)
+            cur_secret_sig = _secret_file_sig(bus.root, last_rcfg)
+            cfg_changed = cur_sig is not None and cur_sig != last_cfg_sig
+            secret_changed = cur_secret_sig != last_secret_sig
+            if cfg_changed or secret_changed:
                 try:
-                    fresh = Settings.load(bus.root)
-                    if not fresh.cross_device:
-                        stopped_reason = "disabled"
-                        bus.log("daemon_stopped", why="cross_device disabled", owner=owner)
-                        break
-                    if allow_devices is None:
-                        cur_allow = (remote.load_config(bus.root).get("relay") or {}).get("allow_devices")
-                except (ValueError, OSError) as e:
-                    bus.log("daemon_config_error", error=str(e)[:200])
-            elif not bus.settings.cross_device:
+                    fresh = Settings.load(bus.root) if cur_sig is not None else bus.settings
+                    new_rcfg = _read_raw_relay_cfg(bus.root) if cur_sig is not None else last_rcfg
+                    new_peers = policy.load_peer_policies(bus.root) if cur_sig is not None else last_peer_policies
+                    new_secret_sig = _secret_file_sig(bus.root, new_rcfg)
+                    new_allow = (
+                        _normalize_allow_from_rcfg(new_rcfg, str(cfg_path))
+                        if (fresh.cross_device and allow_devices is None)
+                        else last_allow
+                    )
+                    if fresh.cross_device and (
+                        fresh.device_id != bus.settings.device_id
+                        or new_rcfg != last_rcfg
+                        or new_secret_sig != last_secret_sig
+                    ):
+                        new_relay, built_rcfg = relay_from_config(bus.root)
+                        old_relay = relay
+                        old_rname = relay_name
+                        new_rname = (built_rcfg.get("pathway") or relay_name) if isinstance(built_rcfg, dict) else relay_name
+                        loc_changed = (
+                            fresh.device_id != bus.settings.device_id
+                            or any(
+                                (last_rcfg or {}).get(k) != (new_rcfg or {}).get(k)
+                                for k in ("pathway", "folder", "repo", "branch", "url")
+                            )
+                        )
+                        if loc_changed:
+                            bus.db.execute("DELETE FROM relay_cursors WHERE relay IN (?, ?)", (old_rname, new_rname))
+                        relay = new_relay
+                        rebuilt_relays.append(new_relay)
+                        relay_name = new_rname
+                        close_old = getattr(old_relay, "close", None)
+                        if callable(close_old):
+                            try:
+                                close_old()
+                            except Exception:
+                                pass
+                    bus.settings = fresh
+                    last_rcfg = new_rcfg
+                    last_secret_sig = new_secret_sig
+                    if new_rcfg is not None:
+                        _sync_relay_location_cursor(bus, relay_name, new_rcfg)
+                    last_peer_policies = new_peers
+                    cur_peers = last_peer_policies
+                    if fresh.cross_device and allow_devices is None:
+                        last_allow = new_allow
+                        cur_allow = last_allow
+                    if cur_sig is not None:
+                        last_cfg_sig = cur_sig
+                    last_cfg_error = None
+                except (BusError, ValueError, OSError) as e:
+                    err_s = str(e)[:200]
+                    if err_s != last_cfg_error:
+                        bus.log("daemon_config_error", error=err_s)
+                        last_cfg_error = err_s
+                    cur_allow = last_allow
+                    cur_peers = last_peer_policies
+            if not bus.settings.cross_device:
                 stopped_reason = "disabled"
                 bus.log("daemon_stopped", why="cross_device disabled", owner=owner)
                 break
@@ -220,11 +436,19 @@ def run_loop(bus: Bus, relay: Relay, interval: float = 2.0, presence_every: floa
                 last_result = run_once(
                     bus, relay, deliver=deliver, relay_name=relay_name,
                     allow_devices=cur_allow, publish_presence=do_presence, run_sweep=True,
-                    renew=renew_fn,
+                    renew=renew_fn, peer_policies=cur_peers,
                 )
             except RelayOffline:
+                try:
+                    sweep.maybe_sweep(bus, deliver=deliver)
+                except Exception:
+                    pass
                 last_result = {"offline": True}
             except Exception as e:
+                try:
+                    sweep.maybe_sweep(bus, deliver=deliver)
+                except Exception:
+                    pass
                 bus.log("daemon_error", error=str(e)[:300])
                 last_result = {"offline": True, "error": str(e)[:300]}
             cycles += 1
@@ -237,6 +461,10 @@ def run_loop(bus: Bus, relay: Relay, interval: float = 2.0, presence_every: floa
                     last_presence = now
                 backoff_step = 0
                 wait_s = float(interval)
+            if code_watcher is not None and code_watcher.poll():
+                stopped_reason = "refreshed"
+                bus.log("daemon_refresh", pid=os.getpid(), owner=owner)
+                break
             if max_cycles is not None and cycles >= max_cycles:
                 break
             stop.wait(wait_s)
@@ -246,7 +474,34 @@ def run_loop(bus: Bus, relay: Relay, interval: float = 2.0, presence_every: floa
                 signal.signal(sig, h)
             except (ValueError, OSError):
                 pass
+        for r_built in rebuilt_relays:
+            if r_built is relay:
+                close_r = getattr(r_built, "close", None)
+                if callable(close_r):
+                    try:
+                        close_r()
+                    except Exception:
+                        pass
         bus.lock_release("daemon", owner)
+
+    if stopped_reason == "refreshed":
+        close_relay = getattr(relay, "close", None)
+        if callable(close_relay):
+            try:
+                close_relay()
+            except Exception:
+                pass
+        cmd = refresh.cli_exec_argv()
+        if exec_fn is not None:
+            exec_fn(cmd)
+        else:
+            try:
+                bus.close()
+            except Exception:
+                pass
+            refresh.prepare_exec_env()
+            os.execv(cmd[0], cmd)
+
     return {"cycles": cycles, "offline_cycles": offline_cycles, "stopped": stopped_reason, "last": last_result}
 
 
@@ -528,8 +783,11 @@ def stop_daemon(root: Path | None = None, home: Path | None = None, platform: st
                 code, output = runner(cmd)
             else:
                 import subprocess
-                r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
-                code, output = r.returncode, (r.stdout + r.stderr).strip()
+                try:
+                    r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+                    code, output = r.returncode, (r.stdout + r.stderr).strip()
+                except subprocess.TimeoutExpired:
+                    code, output = 124, "taskkill timed out after 15 s"
             p["results"].append({"ran": cmd, "code": code, "output": output[:300]})
             if code == 0:
                 p["stopped_pid"] = live_pid

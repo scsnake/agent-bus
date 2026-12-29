@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 from .. import oslayer
-from ..address import DEVICE_RE, check_device_id, parse_address
+from ..address import DEVICE_RE, check_device_id, parse_address, parse_peer_address
 from ..envelope import SHA256_RE, validate_envelope
 from ..store import MAX_REPORT_CHARS, BusError, tmp_name
 from .base import Relay, RelayOffline
@@ -60,7 +60,7 @@ def _check_sender_device(device_id: str, env: dict) -> None:
     sender = env["from"]
     if sender == f"{device_id}/bus" or sender.startswith("user:"):
         return
-    dev, _ = parse_address(sender, allow_device=True)
+    dev, _ = parse_peer_address(sender, allow_user=True)
     if dev != device_id:
         raise BusError(f"envelope sender {sender!r} does not belong to local device {device_id!r}")
 
@@ -135,6 +135,8 @@ class FolderRelay(Relay):
         self.presence_ttl = float(presence_ttl)
         self.cleanup_interval = float(cleanup_interval)
         self._last_cleanup = self.now()
+        self._pull_line_starts: dict[int, tuple[str, int]] = {}
+        self._pull_end_offsets: dict[str, int] = {}
 
     def _ensure_root(self) -> None:
         if not self.root.is_dir():
@@ -213,6 +215,8 @@ class FolderRelay(Relay):
         self.maybe_cleanup()
         offsets = _parse_cursor(cursor)
         new_offsets = dict(offsets)
+        self._pull_line_starts = {}
+        self._pull_end_offsets = {}
         outbox_root = self.root / "outbox"
         if not outbox_root.is_dir():
             return [], _format_cursor(new_offsets)
@@ -258,36 +262,63 @@ class FolderRelay(Relay):
                     continue
                 complete = chunk[:last_nl + 1]
                 new_offsets[key] = off + len(complete)
-                for raw_line in complete.splitlines():
+                pos = 0
+                for full_line in complete.splitlines(keepends=True):
+                    line_start = off + pos
+                    pos += len(full_line)
+                    raw_line = full_line.rstrip(b"\r\n")
                     if not raw_line.strip():
                         continue
                     try:
                         raw = json.loads(raw_line.decode("utf-8"))
                     except (ValueError, UnicodeDecodeError):
-                        envs.append({"v": 0, "error": "malformed jsonl line"})
+                        bad_obj = {"v": 0, "error": "malformed jsonl line"}
+                        self._pull_line_starts[id(bad_obj)] = (key, line_start)
+                        envs.append(bad_obj)
                         continue
                     if not isinstance(raw, dict):
-                        envs.append({"v": 0, "error": "non-object jsonl line"})
+                        bad_obj = {"v": 0, "error": "non-object jsonl line"}
+                        self._pull_line_starts[id(bad_obj)] = (key, line_start)
+                        envs.append(bad_obj)
                         continue
                     if raw.get("to_device") != self.device_id:
                         continue
                     if raw.get("from_device") != peer:
-                        envs.append({"id": raw.get("id"), "v": 0,
-                                     "error": f"from_device {raw.get('from_device')!r} != peer dir {peer!r}"})
+                        bad_obj = {"id": raw.get("id"), "v": 0,
+                                   "error": f"from_device {raw.get('from_device')!r} != peer dir {peer!r}"}
+                        self._pull_line_starts[id(bad_obj)] = (key, line_start)
+                        envs.append(bad_obj)
                         continue
                     if self.cipher is not None:
                         try:
                             raw = self.cipher.decrypt_envelope(raw)
                         except BusError as e:
-                            envs.append({"id": raw.get("id"), "v": 0, "error": str(e)[:200]})
+                            bad_obj = {"id": raw.get("id"), "v": 0, "error": str(e)[:200]}
+                            self._pull_line_starts[id(bad_obj)] = (key, line_start)
+                            envs.append(bad_obj)
                             continue
+                    self._pull_line_starts[id(raw)] = (key, line_start)
                     envs.append(raw)
 
         # Prune cursor entries for peer day files that have been cleaned up.
         for k in list(new_offsets):
             if k not in existing_keys:
                 del new_offsets[k]
+        self._pull_end_offsets = dict(new_offsets)
         return envs, _format_cursor(new_offsets)
+
+    def adjust_cursor(self, new_cursor: str | None, retry_envs: list[dict]) -> str | None:
+        if new_cursor is None:
+            return None
+        if not retry_envs:
+            return new_cursor
+        safe = dict(self._pull_end_offsets)
+        for raw in retry_envs:
+            info = self._pull_line_starts.get(id(raw))
+            if info is not None:
+                key, line_start = info
+                safe[key] = min(safe[key], line_start) if key in safe else line_start
+        return _format_cursor(safe)
 
     def ack(self, ids: list[str]) -> None:
         self._ensure_root()

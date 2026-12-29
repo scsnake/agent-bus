@@ -7,14 +7,55 @@ Neither touches files of other tools (Rule 8).
 import json
 import os
 import shutil
+import sqlite3
 import threading
 import uuid
 from pathlib import Path
 
 from . import files, oslayer
-from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, Bus
+from .store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, Bus, BusError, tmp_name
 
 TMP_MARK = ".tmp"
+
+
+def rotate_open_log_file(path: Path, max_bytes: int, dry_run: bool = False) -> bool:
+    """Copy-truncate a log file that a long-running service (daemon.log, hub.log) may hold open on fd 1/2."""
+    if not path.is_file() or path.is_symlink():
+        return False
+    if path.stat().st_size <= max_bytes:
+        return False
+    if not dry_run:
+        bak = path.with_name(path.name + ".1")
+        tmp = path.with_name(tmp_name(bak.name))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            if not oslayer.IS_WINDOWS:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "wb") as dst, open(path, "rb") as src:
+                shutil.copyfileobj(src, dst)
+            oslayer.replace(tmp, bak)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        with open(path, "r+b") as fh:
+            fh.truncate(0)
+    return True
+
+
+def _rotate_open(bus: Bus, path: Path, actions: list, dry_run: bool):
+    try:
+        if rotate_open_log_file(path, bus.settings.log_max_bytes, dry_run=dry_run):
+            actions.append(("rotate", path.name))
+    except FileNotFoundError:
+        pass
+    except PermissionError:
+        bus.log("rotate_later", file=path.name)
 
 
 def _rotate(bus: Bus, path: Path, actions: list, dry_run: bool):
@@ -102,31 +143,56 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             bus.log("liveness_error", owner=address, error=str(e)[:200])
             return None
 
-    def notify(recipient, text, task_id):
-        if recipient and not routable(recipient):
+    def _is_remote_target(recipient: str | None) -> bool:
+        return bool(bus.settings.cross_device and is_remote_address(recipient, bus.settings.device_id))
+
+    def notify(recipient, text, task_id, task_row=None):
+        if not recipient or recipient == "bus" or recipient.endswith("/bus") or recipient.startswith("user:"):
+            return
+        if not routable(recipient):
             try:
                 dev, local = parse_address(recipient, allow_device=True)
-                if dev == bus.settings.device_id:
-                    recipient = local
-            except Exception:
-                pass
+            except BusError:
+                return
+            if dev == bus.settings.device_id:
+                recipient = local
+            elif dev and bus.settings.cross_device:
+                from . import sync
+                gtask = None
+                if task_row is not None:
+                    gtask = bus.task_global_id(task_row)
+                elif task_id is not None:
+                    try:
+                        gtask = bus.task_global_id(bus.task(task_id))
+                    except BusError:
+                        gtask = None
+                sync.enqueue_remote_message(bus, "bus", recipient, text, task=gtask, cut=True)
+                return
         if routable(recipient):
             outbox.append(queue_message(bus, "bus", recipient, text, task_id=task_id, cut=True))
 
     # Delivery retry: a queued message that is not past its end, tried again after retry_after.
     retry = [dict(m) for m in db.execute(
-        "SELECT * FROM messages WHERE state='queued' AND expires_at >= ? AND attempts < ? AND updated_at < ?",
+        "SELECT * FROM messages WHERE state IN ('queued','bound_queued') AND expires_at >= ?"
+        " AND attempts < ? AND updated_at < ?"
+        " AND NOT (expected_native IS NOT NULL AND recipient LIKE '@%'"
+        " AND NOT EXISTS (SELECT 1 FROM nodes n WHERE '@' || n.name = messages.recipient))",
         (now, s.max_attempts, now - s.retry_after))]
     actions += [("retry", m["id"]) for m in retry]
 
     # Rule 2, messages: an undelivered message past its end is bounced (the sender is told);
     # a delivered one that nobody acked is expired. During post-reboot grace, hold queued messages
     # so `bus recover --apply` can flush them once sessions restore (DESIGN.md 13.2).
-    for m in db.execute("SELECT * FROM messages WHERE state IN ('queued','delivered','passive') AND expires_at < ?",
-                        (now,)).fetchall():
-        if in_grace and m["state"] == "queued":
+    for m in db.execute(
+        "SELECT * FROM messages"
+        " WHERE state IN ('queued','delivered','passive','bound_queued','bound_delivered','bound_passive')"
+        " AND expires_at < ?",
+        (now,),
+    ).fetchall():
+        is_queued = m["state"] in ("queued", "bound_queued")
+        if in_grace and is_queued:
             continue
-        new = "bounced" if m["state"] == "queued" else "expired"
+        new = "bounced" if is_queued else "expired"
         kind = "bounce" if new == "bounced" else "expire"
         if dry_run:
             actions.append((kind, m["id"]))
@@ -137,7 +203,8 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             if cur.rowcount != 1:
                 continue  # acked or delivered meanwhile
             actions.append((kind, m["id"]))
-            if new == "bounced" and m["sender"] != "bus" and not m["sender"].startswith("user:"):
+            if new == "bounced" and m["sender"] != "bus" and not m["sender"].endswith("/bus") \
+                    and not m["sender"].startswith("user:"):
                 notify(m["sender"], f"undeliverable to {m['recipient']}: {m['error'] or 'expired'}"
                                     f" (message {m['id'][:8]})", m["task_id"])
 
@@ -165,10 +232,12 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
                         continue  # reported, extended or noticed meanwhile
                     actions.append(("silent", t["id"]))
                     mins = round((now - t["updated_at"]) / 60)
-                    notify(t["creator"], f"task {t['id']} silent: worker {t['owner']} "
+                    t_dict = dict(t)
+                    tref = bus.task_global_id(t_dict) if _is_remote_target(t["creator"]) else t["id"]
+                    notify(t["creator"], f"task {tref} silent: worker {t['owner']} "
                                          f"({'alive' if alive else 'liveness unknown'}) sent no update for {mins} min "
                                          f"(state {t['state']}). It may wait for an answer. Send it a short nudge with "
-                                         f"bus_send, cancel the task, or ask the user.", t["id"])
+                                         f"bus_send, cancel the task, or ask the user.", t["id"], task_row=t_dict)
             continue
         if dry_run:
             actions.append(("orphan", t["id"]))
@@ -180,11 +249,13 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             if cur.rowcount != 1:
                 continue  # the worker reported or extended its lease meanwhile
             actions.append(("orphan", t["id"]))
+            t_fresh = bus.task(t["id"])
             if t["global_id"] and bus.settings.cross_device:
                 from . import sync
-                sync.enqueue_authoritative_sync(bus, bus.task(t["id"]))
-            notify(t["creator"], f"task {t['id']} orphaned: lease over and worker {t['owner']} "
-                                 f"{'ended' if alive is False else 'silent'}", t["id"])
+                sync.enqueue_authoritative_sync(bus, t_fresh)
+            tref = bus.task_global_id(t_fresh) if _is_remote_target(t["creator"]) else t["id"]
+            notify(t["creator"], f"task {tref} orphaned: lease over and worker {t['owner']} "
+                                 f"{'ended' if alive is False else 'silent'}", t["id"], task_row=t_fresh)
 
     # Rule 2: a task that nobody claimed in keep_queued ends as cancelled (authoritative tasks only).
     for t in db.execute("SELECT * FROM tasks WHERE state='queued' AND created_at < ?", (now - s.keep_queued,)).fetchall():
@@ -200,15 +271,17 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             if cur.rowcount != 1:
                 continue  # claimed meanwhile
             actions.append(("expire_task", t["id"]))
+            t_fresh = bus.task(t["id"])
             if t["global_id"] and bus.settings.cross_device:
                 from . import sync
-                sync.enqueue_authoritative_sync(bus, bus.task(t["id"]))
-            notify(t["creator"], f"task {t['id']} cancelled: nobody claimed it in "
-                                 f"{round(s.keep_queued / 86400, 1)} days", t["id"])
+                sync.enqueue_authoritative_sync(bus, t_fresh)
+            tref = bus.task_global_id(t_fresh) if _is_remote_target(t["creator"]) else t["id"]
+            notify(t["creator"], f"task {tref} cancelled: nobody claimed it in "
+                                 f"{round(s.keep_queued / 86400, 1)} days", t["id"], task_row=t_fresh)
 
     # Rule 3, keep times: delete old final messages.
-    for state, keep, col in (("acked", s.keep_acked, "acked_at"), ("expired", s.keep_expired, "updated_at"),
-                             ("bounced", s.keep_expired, "updated_at")):
+    for state, keep, col in (("acked", s.keep_acked, "acked_at"), ("bound_acked", s.keep_acked, "acked_at"),
+                             ("expired", s.keep_expired, "updated_at"), ("bounced", s.keep_expired, "updated_at")):
         for m in db.execute(f"SELECT id FROM messages WHERE state=? AND {col} < ?", (state, now - keep)).fetchall():
             actions.append(("delete_message", m["id"]))
             if not dry_run:
@@ -232,6 +305,7 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
             if cur.rowcount != 1:
                 continue
             db.execute("DELETE FROM messages WHERE task_id=?", (t["id"],))
+            db.execute("DELETE FROM task_files WHERE task_id=?", (t["id"],))
             rec = {k: t[k] for k in t.keys() if k != "body"} | {"archived_at": now}
             with open(bus.root / "archive.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -344,9 +418,11 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
     # Rule 3: logs with a size limit, one old file kept.
     for name in ("bus.log", "archive.jsonl", "timer.log"):
         _rotate(bus, bus.root / name, actions, dry_run)
+    _rotate_open(bus, bus.root / "daemon.log", actions, dry_run)
 
     if not dry_run:
         bus.meta_set("last_sweep", now)
+        bus.meta_set(BOUND_SWEEP, now)
         # Starts of queued tasks: after the tasks this sweep ended, and any start that a crash lost.
         events = start_ready(bus)
         actions += [(kind, i) for kind, i, _ in events]
@@ -364,23 +440,35 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
         deliver_events(bus, events, deliver, gate)
         if actions:
             bus.log("sweep", actions=len(actions))
+        wal_path = bus.root / "bus.db-wal"
+        try:
+            wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
+            if actions or wal_size > 1_048_576:
+                mode = "TRUNCATE" if wal_size > 4_194_304 else "PASSIVE"
+                bus.db.execute(f"PRAGMA wal_checkpoint({mode})")
+        except (OSError, sqlite3.Error):
+            pass
     return actions
 
 
 LOCK = "sweep"
+BOUND_SWEEP = "last_bound_sweep"  # the last sweep by a process that knows bound messages and files
 
 
 def claim_sweep(bus: Bus) -> bool:
     """Atomic: of all processes that share bus.db, only one wins each sweep_every window.
 
-    One UPDATE checks and moves last_sweep. This only spaces the automatic sweeps; the sweep lock
-    (run_sweep) makes sure that two sweeps never run at the same time.
+    One transaction checks and moves the times. This only spaces the automatic sweeps; the sweep lock
+    (run_sweep) makes sure that two sweeps never run at the same time. A pre-upgrade process moves only
+    last_sweep and skips bound records, so an old BOUND_SWEEP is enough to win.
     """
-    now = bus.now()
-    bus.db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('last_sweep', '0')")
-    cur = bus.db.execute("UPDATE meta SET value=? WHERE key='last_sweep' AND CAST(value AS REAL) <= ?",
-                         (str(now), now - bus.settings.sweep_every))
-    return cur.rowcount == 1
+    with bus.tx():
+        now = bus.now()
+        due = any(float(bus.meta_get(k, 0)) <= now - bus.settings.sweep_every for k in ("last_sweep", BOUND_SWEEP))
+        if due:
+            bus.meta_set("last_sweep", now)
+            bus.meta_set(BOUND_SWEEP, now)
+    return due
 
 
 def run_sweep(bus: Bus, dry_run: bool = False, **kw) -> list[tuple] | None:
@@ -407,13 +495,15 @@ def maybe_sweep(bus: Bus, **kw) -> list[tuple]:
     """
     if not claim_sweep(bus):
         return []
-    return run_sweep(bus, **kw) or []
+    acts = run_sweep(bus, **kw)
+    if acts is None:  # another process has the lock, and it can be a pre-upgrade one: try again at the next call
+        bus.meta_set(BOUND_SWEEP, 0)
+    return acts or []
 
 
 def gc(bus: Bus, apply: bool = False) -> list[tuple]:
-    """Manual cleanup of what the sweep leaves: report folders whose task row is gone, and sync-folder
-    conflict copies (Phase 3: lists all conflict copies; with --apply deletes only this device's own copies).
-    Dry run by default."""
+    """Manual cleanup of what the sweep leaves: report folders whose task row is gone, orphaned bound_files
+    without an active/acked bound message, and sync-folder conflict copies. Dry run by default."""
     actions = []
     ids = {r["id"] for r in bus.db.execute("SELECT id FROM tasks")}
     for d in sorted((bus.root / "tasks").iterdir()) if (bus.root / "tasks").is_dir() else []:
@@ -421,6 +511,7 @@ def gc(bus: Bus, apply: bool = False) -> list[tuple]:
             actions.append(("delete_folder", f"tasks/{d.name}"))
             if apply:
                 shutil.rmtree(d, ignore_errors=True)
+    actions += files.gc_orphaned_bound(bus, apply=apply)
     if bus.settings.cross_device:
         from . import remote
         from .relay.folder import find_conflict_copies
