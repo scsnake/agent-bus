@@ -51,7 +51,9 @@ BOARD_CALLS = {"inbox", "ack", "status", "send", "queue_message", "attempt", "ad
                "renew_message_expiry", "upsert_mirror_task", "enqueue_outbox", "outbox_due",
                "mark_outbox_sent", "mark_outbox_failed", "seen_envelope", "record_seen_envelope",
                "upsert_remote_presence", "remote_sessions_list", "remote_session_alive",
-               "relay_cursor_get", "relay_cursor_set"}
+               "relay_cursor_get", "relay_cursor_set",
+               "reserve_file_locks", "release_file_locks", "should_batch_wake",
+               "due_wake_batches", "claim_batch_attempts"}
 
 
 def test_svc_front_ends_call_only_ops():

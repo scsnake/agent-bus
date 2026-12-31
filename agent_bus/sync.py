@@ -260,7 +260,8 @@ def enqueue_authoritative_sync(bus: Bus, t: dict, blob: dict | None = None, extr
 
 def enqueue_remote_message(bus: Bus, sender: str, to: str, text: str, task: str | None = None,
                            ttl_sec: float | None = None, wake: bool = True, cut: bool = True,
-                           lead_update: dict | None = None) -> dict:
+                           lead_update: dict | None = None, urgent: bool | None = None,
+                           notice: bool = False) -> dict:
     """Inside an active tx (or autocommit): build and enqueue a cross-device message envelope in `outbox`."""
     my_dev = _require_enabled(bus)
     to_dev, _ = parse_address(to, allow_device=True)
@@ -273,6 +274,10 @@ def enqueue_remote_message(bus: Bus, sender: str, to: str, text: str, task: str 
     payload: dict = {"text": text}
     if not wake:
         payload["wake"] = False
+    if urgent is not None:
+        payload["urgent"] = bool(urgent)
+    if notice:
+        payload["notice"] = True
     if lead_update is not None:
         payload["lead_update"] = dict(lead_update)
     env = make_envelope(
@@ -290,11 +295,11 @@ def enqueue_remote_message(bus: Bus, sender: str, to: str, text: str, task: str 
 
 def send_remote_message(bus: Bus, sender: str, to: str, text: str, task: str | None = None,
                         ttl_sec: float | None = None, wake: bool = True, cut: bool = False,
-                        lead_update: dict | None = None) -> dict:
+                        lead_update: dict | None = None, urgent: bool | None = None) -> dict:
     """Queue a cross-device message envelope in `outbox`."""
     with bus.tx():
         return enqueue_remote_message(bus, sender, to, text, task=task, ttl_sec=ttl_sec,
-                                      wake=wake, cut=cut, lead_update=lead_update)
+                                      wake=wake, cut=cut, lead_update=lead_update, urgent=urgent)
 
 
 def create_remote_task(bus: Bus, creator: str, to: str, title: str, body: str = "", after=(),
@@ -470,7 +475,7 @@ def claim_remote_task(bus: Bus, worker: str, global_id: str, op_id: str | None =
 
 def update_remote_task(bus: Bus, worker: str, global_id: str, state: str, note: str = "",
                        report: str | None = None, op_id: str | None = None,
-                       *, ack_messages: bool = True) -> dict:
+                       *, ack_messages: bool = True, urgent: bool | None = None) -> dict:
     """Queue a `task_update_req` (and local report blob if given) to the task's authority device."""
     my_dev = _require_enabled(bus)
     t = bus.task_by_global_id(global_id)
@@ -505,10 +510,13 @@ def update_remote_task(bus: Bus, worker: str, global_id: str, state: str, note: 
         raise BusError(f"task {global_id} is {cur_state}, not an active claimed/running/blocked task")
 
     bm = _save_blob(bus, report.encode("utf-8")) if report is not None else None
+    upd_payload: dict = {"worker": upd_worker, "state": state, "note": note}
+    if urgent is not None:
+        upd_payload["urgent"] = bool(urgent)
     env = make_envelope(
         kind="task_update_req", from_device=my_dev, to_device=auth,
         sender=upd_worker, recipient=f"{auth}/bus",
-        payload={"worker": upd_worker, "state": state, "note": note},
+        payload=upd_payload,
         task=global_id, ttl_sec=bus.settings.message_ttl,
         op_id=op_id or str(uuid.uuid4()), blob=bm,
     )
@@ -1036,9 +1044,13 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                 head = f"{header(env['from'], tref)} "
                 text = env["payload"]["text"]
                 want_wake = env["payload"].get("wake", True)
+                raw_urg = env["payload"].get("urgent")
+                is_notice = bool(env["payload"].get("notice", False))
                 lead_update = env["payload"].get("lead_update")
+                is_urg = True if (raw_urg is None or lead_update is not None) else bool(raw_urg)
                 body = head + text
                 m = None
+                batched = False
                 with bus.tx():
                     seen = bus.seen_envelope(env["id"], env.get("op_id"))
                     if seen is not None:
@@ -1051,11 +1063,22 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                             # A lead change travels for days (an offline device); its local notice does not.
                             ttl = env["ttl_sec"] if lead_update is None else min(env["ttl_sec"], bus.settings.message_ttl)
                             mir = bus.task_by_global_id(tref) if tref else None
+                            wake_after = None
+                            if want_wake and not is_urg:
+                                # Only defer behind an ALREADY delivered wake or an older batch outside this pull;
+                                # multiple fresh messages in the same pull_and_apply batch coalesce immediately below!
+                                window = float(bus.settings.wake_batch_s)
+                                if window > 0:
+                                    t_now = bus.now()
+                                    already_ids = [x["id"] for x in local_deliveries if x["recipient"] == local_to]
+                                    if not already_ids:
+                                        batched, wake_after = bus.should_batch_wake(local_to, now=t_now)
                             m = bus.add_message(env["from"], local_to, body,
                                                 task_id=mir["id"] if mir else None,
                                                 limit=MAX_MESSAGE_CHARS + len(head), ttl_sec=ttl,
                                                 state="queued" if want_wake else "passive",
-                                                task_ref=tref)
+                                                task_ref=tref, urgent=is_urg, wake_after=wake_after,
+                                                notice=is_notice)
                         bus.record_seen_envelope(env["id"], None, None, ttl_sec=env["ttl_sec"])
                         status = "applied"
                 if status == "duplicate":
@@ -1063,7 +1086,7 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                 elif status == "replayed":
                     replayed += 1
                 else:
-                    if m is not None and want_wake:
+                    if m is not None and want_wake and not batched:
                         local_deliveries.append(m)
                     applied += 1
                 acked.append(env["id"])
@@ -1157,11 +1180,19 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                                     t = bus._claim_task(t_row["id"], worker_actor)
                                 elif kind == "task_update_req":
                                     worker_actor = _check_actor_origin(env["payload"]["worker"], env, "worker")
+                                    upd_state = env["payload"]["state"]
+                                    upd_urg_raw = env["payload"].get("urgent")
+                                    upd_urg = (
+                                        (upd_state in ("blocked", "failed"))
+                                        if upd_urg_raw is None else bool(upd_urg_raw)
+                                    )
                                     t = bus._update_task(
-                                        t_row["id"], worker_actor, env["payload"]["state"],
+                                        t_row["id"], worker_actor, upd_state,
                                         env["payload"].get("note", ""), report=report_text,
                                     )
-                                    notify_update = env["payload"]["state"] in NOTIFY_STATES
+                                    notify_update = (upd_state in NOTIFY_STATES) or (
+                                        upd_state == "running" and upd_urg_raw is True
+                                    )
                                 elif kind == "task_cancel_req":
                                     actor = _check_actor_origin(env["payload"]["actor"], env, "actor")
                                     note_txt = env["payload"].get("note", "")
@@ -1285,12 +1316,23 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                             if notify_update:
                                 loc_cr, rem_cr = _ops._split_recipient(bus, t["creator"])
                                 ntext = _short_notice(gid, t["state"], t.get("note") or "", t.get("report_path"))
+                                eff_upd_urg = (
+                                    upd_urg if kind == "task_update_req"
+                                    else (t["state"] in ("blocked", "failed"))
+                                )
                                 if loc_cr is not None:
                                     head = f"{header(t['owner'], gid)} "
-                                    local_notices.append(bus.add_message(
+                                    n_batched = False
+                                    n_wake_after = None
+                                    if not eff_upd_urg:
+                                        n_batched, n_wake_after = bus.should_batch_wake(loc_cr)
+                                    n_msg = bus.add_message(
                                         t["owner"], loc_cr, head + ntext, task_id=t["id"],
                                         limit=MAX_MESSAGE_CHARS + len(head), task_ref=gid,
-                                    ))
+                                        urgent=eff_upd_urg, wake_after=n_wake_after, notice=True,
+                                    )
+                                    if not n_batched:
+                                        local_notices.append(n_msg)
                                 elif rem_cr is not None:
                                     nsender = _envelope_sender(t["owner"], my_dev)
                                     ntext_r = _short_notice(gid, t["state"], t.get("note") or "")
@@ -1299,7 +1341,7 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
                                     bus.enqueue_outbox(make_envelope(
                                         kind="message", from_device=my_dev, to_device=rem_cr.split("/", 1)[0],
                                         sender=nsender, recipient=rem_cr,
-                                        payload={"text": ntext_r},
+                                        payload={"text": ntext_r, "urgent": eff_upd_urg, "notice": True},
                                         task=gid, ttl_sec=bus.settings.message_ttl,
                                     ))
 
@@ -1405,11 +1447,7 @@ def pull_and_apply(bus: Bus, relay: Relay, deliver=None, relay_name: str = "defa
     if safe_cursor is not None:
         bus.relay_cursor_set(relay_name, safe_cursor)
 
-    for m in local_deliveries:
-        if renew is not None and not renew():
-            bus.log("pull_deliver_stopped", why="lock lost")
-            break
-        delivery.attempt(bus, m, deliver)
+    delivery.deliver_coalesced_list(bus, local_deliveries, deliver=deliver, gate=renew)
 
     return {"applied": applied, "duplicates": duplicates, "replayed": replayed,
             "rejected": rejected, "skipped": skipped, "offline": False}

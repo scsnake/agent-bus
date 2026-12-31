@@ -196,6 +196,10 @@ def _validate_payload(kind: str, task: str | None, op_id: str | None, payload: d
             raise BusError(f"message payload text too long ({len(text)} > {MAX_MESSAGE_CHARS})")
         if "wake" in payload and not isinstance(payload["wake"], bool):
             raise BusError("message payload 'wake' must be a boolean")
+        if "urgent" in payload and not isinstance(payload["urgent"], bool):
+            raise BusError("message payload 'urgent' must be a boolean")
+        if "notice" in payload and not isinstance(payload["notice"], bool):
+            raise BusError("message payload 'notice' must be a boolean")
         if "lead_update" in payload:
             lu = payload["lead_update"]
             if not isinstance(lu, dict) or not isinstance(lu.get("expected"), str) or not lu["expected"]:
@@ -222,6 +226,8 @@ def _validate_payload(kind: str, task: str | None, op_id: str | None, payload: d
         _req_str(payload, "worker", kind)
         if payload.get("state") not in UPDATE_STATES:
             raise BusError(f"task_update_req bad state {payload.get('state')!r}")
+        if "urgent" in payload and not isinstance(payload["urgent"], bool):
+            raise BusError("task_update_req payload 'urgent' must be a boolean")
     elif kind == "task_cancel_req":
         if not task or not op_id:
             raise BusError("task_cancel_req requires task and op_id")

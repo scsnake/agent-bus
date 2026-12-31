@@ -75,6 +75,8 @@ class Settings:
     file_total_bytes: int = 1024 ** 3
     keep_files: float = 7 * 86400
     strict_session_binding: bool = True
+    file_lock_ttl: float = 3600  # advisory file reservation TTL in seconds
+    wake_batch_s: float = 5.0  # quiet window to coalesce non-urgent wakes (0 disables batching)
 
     @classmethod
     def load(cls, root: Path) -> "Settings":
@@ -91,6 +93,9 @@ class Settings:
             if isinstance(rcfg, dict) and "peers" in rcfg:
                 from . import policy
                 policy.validate_peers_config(rcfg.get("peers"), str(f))
+            if "alerts" in raw_cfg:
+                from . import alerts
+                alerts.validate_alerts_config(raw_cfg.get("alerts"), str(f))
             data = raw_cfg.get("settings", {})
             if not isinstance(data, dict):
                 raise ValueError(f"{f}: 'settings' must be a JSON object")
@@ -125,6 +130,10 @@ class Settings:
             if f.type not in (int, float):
                 continue
             k, v = f.name, getattr(self, f.name)
+            if k == "wake_batch_s":
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                    raise ValueError(f"setting {k} must be a finite number >= 0, not {v!r}")
+                continue
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
                 raise ValueError(f"setting {k} must be a finite number above 0, not {v!r}")
         if self.argv_text not in ("pointer", "full"):
@@ -233,6 +242,10 @@ class Bus:
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_global_id ON tasks(global_id) WHERE global_id IS NOT NULL")
         self.db.execute("CREATE INDEX IF NOT EXISTS messages_bound ON messages(state) WHERE expected_native IS NOT NULL")
         self.db.execute("CREATE INDEX IF NOT EXISTS messages_task_ref ON messages(task_ref) WHERE task_ref IS NOT NULL")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS messages_wake_after ON messages(recipient, wake_after)"
+            " WHERE state = 'queued' AND wake_after IS NOT NULL"
+        )
         self.ensure_triggers()  # after migrate(): they use expected_native
 
     def ensure_triggers(self):
@@ -258,6 +271,9 @@ class Bus:
                   ("remote_sessions", "team_name", "TEXT"),
                   ("remote_sessions", "expose", "TEXT NOT NULL DEFAULT 'all'"),
                   ("messages", "expected_native", "TEXT"), ("messages", "task_ref", "TEXT"),
+                  ("messages", "urgent", "INTEGER NOT NULL DEFAULT 1"),
+                  ("messages", "wake_after", "REAL"),
+                  ("messages", "notice", "INTEGER NOT NULL DEFAULT 0"),
                   ("files", "expected_native", "TEXT"))
 
     def migrate(self):
@@ -367,7 +383,9 @@ class Bus:
 
     def add_message(self, sender: str, recipient: str, body: str, task_id=None, limit: int = MAX_MESSAGE_CHARS,
                     ttl_sec: float | None = None, state: str = "queued",
-                    expected_native: str | None = None, task_ref: str | None = None) -> dict:
+                    expected_native: str | None = None, task_ref: str | None = None,
+                    urgent: bool = True, wake_after: float | None = None,
+                    notice: bool = False) -> dict:
         """limit: deliver.queue_message passes the text limit plus the length of its header.
         ttl_sec: relative lifetime (overrides settings.message_ttl for inbound cross-device envelopes).
         state: 'queued' (wake recipient) or 'passive' (FYI; sit in inbox without waking).
@@ -380,11 +398,175 @@ class Bus:
         mid = str(uuid.uuid4())
         ttl = self.settings.message_ttl if ttl_sec is None else float(ttl_sec)
         db_state = f"bound_{state}" if expected_native else state
+        eff_wake_after = wake_after if (state == "queued" and not expected_native and not urgent) else None
         self.db.execute(
             "INSERT INTO messages (id, sender, recipient, task_id, task_ref, body, state, attempts, created_at,"
-            " updated_at, expires_at, expected_native) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
-            (mid, sender, recipient, task_id, task_ref, body, db_state, now, now, now + ttl, expected_native))
+            " updated_at, expires_at, expected_native, urgent, wake_after, notice)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+            (mid, sender, recipient, task_id, task_ref, body, db_state, now, now, now + ttl,
+             expected_native, 1 if urgent else 0, eff_wake_after, 1 if notice else 0))
         return self.message(mid)
+
+    def should_batch_wake(self, recipient: str, now: float | None = None) -> tuple[bool, float | None]:
+        """Inside an active tx: return `(True, wake_after)` when a non-urgent wake to `recipient` should coalesce
+        with a recent or pending non-urgent wake within `settings.wake_batch_s` (sliding up to `3 * wake_batch_s`)."""
+        window = float(self.settings.wake_batch_s)
+        if window <= 0:
+            return False, None
+        t_now = self.now() if now is None else float(now)
+        cutoff = t_now - window
+        hit = self.db.execute(
+            "SELECT 1 FROM messages WHERE recipient = ? AND expected_native IS NULL AND urgent = 0"
+            " AND ("
+            "   (state = 'delivered' AND delivered_at IS NOT NULL AND delivered_at > ?)"
+            "   OR (state = 'queued' AND expires_at >= ? AND ("
+            "       wake_after IS NOT NULL OR (attempts = 0 AND created_at > ?)"
+            "       OR (attempts = 1 AND error IS NULL AND updated_at > ?)"
+            "   ))"
+            " ) LIMIT 1",
+            (recipient, cutoff, t_now, cutoff, cutoff),
+        ).fetchone()
+        if hit is None:
+            return False, None
+        due = t_now + window
+        max_cap = 3.0 * window
+        self.db.execute(
+            "UPDATE messages SET wake_after = MIN(created_at + ?, ?)"
+            " WHERE recipient = ? AND state = 'queued' AND expected_native IS NULL"
+            " AND urgent = 0 AND wake_after IS NOT NULL AND attempts = 0",
+            (max_cap, due, recipient),
+        )
+        return True, due
+
+    def has_due_wake_batches(self) -> bool:
+        now = self.now()
+        return self.db.execute(
+            "SELECT 1 FROM messages WHERE state = 'queued' AND expected_native IS NULL"
+            " AND wake_after IS NOT NULL AND wake_after <= ? AND expires_at >= ?"
+            " AND attempts < ? AND (error IS NOT NULL OR attempts = 0) LIMIT 1",
+            (now, now, self.settings.max_attempts),
+        ).fetchone() is not None
+
+    def next_wake_batch_due(self) -> float | None:
+        now = self.now()
+        row = self.db.execute(
+            "SELECT MIN(wake_after) AS next_due FROM messages"
+            " WHERE state = 'queued' AND expected_native IS NULL AND wake_after IS NOT NULL AND expires_at >= ?"
+            " AND attempts < ? AND (error IS NOT NULL OR attempts = 0)",
+            (now, self.settings.max_attempts),
+        ).fetchone()
+        val = row["next_due"] if row else None
+        return float(val) if val is not None else None
+
+    def due_wake_batches(self, recipient: str | None = None, *, force: bool = False) -> dict[str, list[dict]]:
+        """Return `{recipient: [msg, ...]}` for recipients whose quiet-window wake batch is due (or forced)."""
+        now = self.now()
+        if recipient is not None:
+            due_rcpts = [recipient]
+        elif force:
+            due_rcpts = [
+                r["recipient"]
+                for r in self.db.execute(
+                    "SELECT DISTINCT recipient FROM messages"
+                    " WHERE state = 'queued' AND expected_native IS NULL AND wake_after IS NOT NULL"
+                    " AND expires_at >= ? AND attempts < ? AND (error IS NOT NULL OR attempts = 0)",
+                    (now, self.settings.max_attempts),
+                ).fetchall()
+            ]
+        else:
+            due_rcpts = [
+                r["recipient"]
+                for r in self.db.execute(
+                    "SELECT DISTINCT recipient FROM messages"
+                    " WHERE state = 'queued' AND expected_native IS NULL AND wake_after IS NOT NULL"
+                    " AND wake_after <= ? AND expires_at >= ?"
+                    " AND attempts < ? AND (error IS NOT NULL OR attempts = 0)",
+                    (now, now, self.settings.max_attempts),
+                ).fetchall()
+            ]
+        if not due_rcpts:
+            return {}
+        marks = ",".join("?" * len(due_rcpts))
+        extra = "" if force else " AND (wake_after IS NOT NULL)"
+        rows = self.db.execute(
+            f"SELECT * FROM messages WHERE recipient IN ({marks}) AND state = 'queued'"
+            f" AND expected_native IS NULL{extra} AND expires_at >= ?"
+            " AND attempts < ? AND (error IS NOT NULL OR attempts = 0)"
+            " ORDER BY created_at, rowid",
+            (*due_rcpts, now, self.settings.max_attempts),
+        ).fetchall()
+        grouped: dict[str, list[dict]] = {}
+        for r in rows:
+            d = self._pub_msg(r)
+            grouped.setdefault(d["recipient"], []).append(d)
+        return grouped
+
+    def claim_batch_attempts(self, msgs: list[dict], *, with_target: bool = False):
+        """Atomically claim one delivery attempt for each still-queued message in `msgs`.
+
+        When `with_target=True`, returns `(claimed_msgs, resolved_native_tuple_or_None)` so node renames
+        after commit cannot route the batch to a new owner of the old `@name`.
+        """
+        if not msgs:
+            return ([], None) if with_target else []
+        claimed: list[dict] = []
+        target_native: tuple[str, str] | None = None
+        missing_node = False
+        with self.tx():
+            rcpt0 = msgs[0]["recipient"]
+            if rcpt0.startswith("@"):
+                node = self.node(rcpt0[1:])
+                if node is None:
+                    missing_node = True
+                else:
+                    target_native = (node["kind"], node["native_id"])
+            now = self.now()
+            if missing_node:
+                err = f"no node {rcpt0}"
+                for m in msgs:
+                    self.db.execute(
+                        "UPDATE messages SET wake_after=NULL, error=?, updated_at=?"
+                        " WHERE id=? AND recipient=? AND state='queued' AND expected_native IS NULL"
+                        " AND attempts=? AND updated_at=?",
+                        (err, now, m["id"], m["recipient"], m["attempts"], m["updated_at"]),
+                    )
+            else:
+                for m in msgs:
+                    cur = self.db.execute(
+                        "UPDATE messages SET updated_at=?, attempts=attempts+1, error=NULL, wake_after=NULL"
+                        " WHERE id=? AND recipient=? AND state='queued' AND expected_native IS NULL"
+                        " AND attempts=? AND updated_at=?",
+                        (now, m["id"], m["recipient"], m["attempts"], m["updated_at"]),
+                    )
+                    if cur.rowcount == 1:
+                        fresh = self.message(m["id"])
+                        if fresh["state"] == "queued":
+                            claimed.append(fresh)
+        return (claimed, target_native) if with_target else claimed
+
+    def mark_delivered_many(self, mids: list[str]) -> None:
+        ids = [m for m in dict.fromkeys(mids) if m]
+        if not ids:
+            return
+        now = self.now()
+        marks = ",".join("?" * len(ids))
+        self.db.execute(
+            f"UPDATE messages SET state=CASE WHEN expected_native IS NOT NULL THEN 'bound_delivered' ELSE 'delivered' END,"
+            f" delivered_at=?, updated_at=?, error=NULL, wake_after=NULL"
+            f" WHERE id IN ({marks}) AND state IN ('queued','bound_queued')",
+            (now, now, *ids),
+        )
+
+    def mark_failed_many(self, mids: list[str], error: str) -> None:
+        ids = [m for m in dict.fromkeys(mids) if m]
+        if not ids:
+            return
+        now = self.now()
+        marks = ",".join("?" * len(ids))
+        self.db.execute(
+            f"UPDATE messages SET error=?, updated_at=? WHERE id IN ({marks}) AND state IN ('queued','bound_queued')",
+            (error[:500], now, *ids),
+        )
 
     def message(self, mid: str) -> dict:
         row = self.db.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone()
@@ -396,7 +578,7 @@ class Bus:
         now = self.now()
         self.db.execute(
             "UPDATE messages SET state=CASE WHEN expected_native IS NOT NULL THEN 'bound_delivered' ELSE 'delivered' END,"
-            " delivered_at=?, updated_at=?, error=NULL WHERE id=? AND state IN ('queued','bound_queued')",
+            " delivered_at=?, updated_at=?, error=NULL, wake_after=NULL WHERE id=? AND state IN ('queued','bound_queued')",
             (now, now, mid),
         )
 
@@ -419,7 +601,7 @@ class Bus:
         with self.tx():
             now = self.now()  # after BEGIN IMMEDIATE, which can wait: the time the attempt really starts
             cur = self.db.execute(
-                "UPDATE messages SET updated_at=?, attempts=attempts+1, error=NULL"
+                "UPDATE messages SET wake_after=NULL, updated_at=?, attempts=attempts+1, error=NULL"
                 " WHERE id=? AND state IN ('queued','bound_queued') AND attempts=? AND updated_at=?",
                 (now, m["id"], m["attempts"], m["updated_at"]),
             )
@@ -500,26 +682,29 @@ class Bus:
 
     def ack_task_messages(self, task_id: int | None, who: str, task_ref: str | None = None):
         """Rule 5: a task_claim or task_update counts as reading the task's wake notices to that worker.
-        Passive FYIs (state='passive') stay unread until the worker reads its inbox explicitly."""
+        Passive FYIs (state='passive') and undelivered quiet-window deferred messages stay unread."""
         now = self.now()
         aliases = self.actor_aliases(who)
         wmarks = ",".join("?" * len(aliases))
         if task_id is not None and task_ref:
             self.db.execute(
                 f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE recipient IN ({wmarks})"
-                " AND (task_id=? OR task_ref=?) AND state IN ('queued','delivered')",
+                " AND (task_id=? OR task_ref=?) AND state IN ('queued','delivered')"
+                " AND NOT (state = 'queued' AND urgent = 0)",
                 (now, now, *aliases, int(task_id), str(task_ref)),
             )
         elif task_id is not None:
             self.db.execute(
                 f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE task_id=? AND recipient IN ({wmarks})"
-                " AND state IN ('queued','delivered')",
+                " AND state IN ('queued','delivered')"
+                " AND NOT (state = 'queued' AND urgent = 0)",
                 (now, now, int(task_id), *aliases),
             )
         elif task_ref:
             self.db.execute(
                 f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE task_ref=? AND recipient IN ({wmarks})"
-                " AND state IN ('queued','delivered')",
+                " AND state IN ('queued','delivered')"
+                " AND NOT (state = 'queued' AND urgent = 0)",
                 (now, now, str(task_ref), *aliases),
             )
 
@@ -527,7 +712,8 @@ class Bus:
         """Rule 5: the creator reading a task counts as reading the reports about it.
 
         Call it inside the same tx() as the read of the tasks (ops.read_task), so a report that arrives
-        after the read is not acked. Passive FYIs (state='passive') stay unread until read via inbox.
+        after the read is not acked. Passive FYIs (state='passive') and undelivered non-urgent plain
+        messages stay unread until delivered or read via inbox.
         """
         ids = [int(i) for i in (task_ids or ()) if i is not None]
         refs = [str(r) for r in (task_refs or ()) if r]
@@ -547,7 +733,8 @@ class Bus:
         where_task = " OR ".join(clauses)
         self.db.execute(
             f"UPDATE messages SET state='acked', acked_at=?, updated_at=? WHERE recipient IN ({wmarks})"
-            f" AND ({where_task}) AND state IN ('queued','delivered')",
+            f" AND ({where_task}) AND state IN ('queued','delivered')"
+            " AND NOT (state = 'queued' AND urgent = 0 AND notice = 0)",
             params,
         )
 
@@ -686,7 +873,7 @@ class Bus:
                     continue
                 cur = self.db.execute(
                     "UPDATE messages SET state=CASE WHEN expected_native IS NOT NULL THEN 'bound_delivered' ELSE 'delivered' END,"
-                    " delivered_at=?, updated_at=?, error=NULL"
+                    " delivered_at=?, updated_at=?, error=NULL, wake_after=NULL"
                     " WHERE id=? AND state IN ('queued','passive','bound_queued','bound_passive')",
                     (now, now, r["id"]),
                 )
@@ -924,6 +1111,9 @@ class Bus:
             self.after_tx(commit=lambda: self._drop_report(task_id, old_path),
                           rollback=lambda: new.unlink(missing_ok=True))
         self.ack_task_messages(int(task_id), who)
+        self.db.execute("DELETE FROM task_alerts WHERE task_id = ? AND last_state != ?", (int(task_id), state))
+        if state in FINAL_TASK_STATES:
+            self.release_task_locks(int(task_id))
         self.log("task_update", task=int(task_id), owner=who, state=state)
         return self.task(task_id)
 
@@ -963,6 +1153,8 @@ class Bus:
                               " WHERE id=? AND state=?", (note, now, now, int(task_id), t["state"]))
         if cur.rowcount != 1:
             raise BusError(f"task {task_id} changed meanwhile (now {self.task(task_id)['state']}): read it again")
+        self.db.execute("DELETE FROM task_alerts WHERE task_id = ? AND last_state != 'cancelled'", (int(task_id),))
+        self.release_task_locks(int(task_id))
         self.log("task_cancel", task=int(task_id), by=who)
         return self.task(task_id)
 
@@ -1094,6 +1286,26 @@ class Bus:
                 ).rowcount
             self.db.execute(f"UPDATE OR IGNORE file_wants SET who = ? WHERE who IN ({marks})", (new, *old))
             self.db.execute(f"DELETE FROM file_wants WHERE who IN ({marks})", (*old,))
+            now_r = self.now()
+            old_locks = self.db.execute(
+                f"SELECT * FROM file_locks WHERE owner_node IN ({marks})", (*old,)
+            ).fetchall()
+            for rl in old_locks:
+                existing_new = self.db.execute(
+                    "SELECT id, expires_at FROM file_locks WHERE repo_root=? AND pattern=? AND owner_node=?",
+                    (rl["repo_root"], rl["pattern"], new),
+                ).fetchone()
+                if existing_new is not None:
+                    self.db.execute(
+                        "UPDATE file_locks SET expires_at=MAX(expires_at, ?), updated_at=? WHERE id=?",
+                        (rl["expires_at"], now_r, existing_new["id"]),
+                    )
+                    self.db.execute("DELETE FROM file_locks WHERE id=?", (rl["id"],))
+                else:
+                    self.db.execute(
+                        "UPDATE file_locks SET owner_node=?, updated_at=? WHERE id=?",
+                        (new, now_r, rl["id"]),
+                    )
         return {"tasks": n_tasks, "messages": n_msgs, "files": n_files}
 
     def rename_node(self, old: str, new: str) -> dict:
@@ -1119,6 +1331,8 @@ class Bus:
             if node is None:
                 raise BusError(f"no node @{name}")
             self.db.execute("UPDATE nodes SET lead = NULL WHERE lead = ?", (name,))
+            for alias in self.actor_aliases(f"@{name}"):
+                self.db.execute("DELETE FROM file_locks WHERE owner_node = ?", (alias,))
             self.db.execute("DELETE FROM nodes WHERE name = ?", (name,))
             rec = {"node": node, "removed_at": self.now(), "why": why}
             self.after_tx(commit=lambda: self._archive_line(rec))
@@ -1232,6 +1446,13 @@ class Bus:
                     agg[st] = {"count": r["n"], "oldest_age_s": age}
             out[table] = agg
         out["nodes"] = {r["role"]: r["n"] for r in self.db.execute("SELECT role, COUNT(*) n FROM nodes GROUP BY role")}
+        active_locks = self.list_file_locks()
+        if active_locks:
+            conflicts = self.active_lock_conflicts(active_locks)
+            fl_summary: dict = {"active": len(active_locks), "conflicts": len(conflicts)}
+            if conflicts:
+                fl_summary["warnings"] = [c["warning"] for c in conflicts]
+            out["file_locks"] = fl_summary
         if self.settings.cross_device:
             now = self.now()
             peers: dict[str, dict] = {}
@@ -1371,6 +1592,12 @@ class Bus:
                               rollback=lambda p=new: p.unlink(missing_ok=True))
             if snap.get("has_files"):
                 self.meta_set(f"task_has_files:{local_id}", "1")
+            self.db.execute(
+                "DELETE FROM task_alerts WHERE task_id = ? AND last_state != ?",
+                (local_id, snap["state"]),
+            )
+            if snap["state"] in FINAL_TASK_STATES:
+                self.release_task_locks(local_id)
             return self.task(local_id), True
 
     def enqueue_outbox(self, env: dict) -> dict:
@@ -1514,6 +1741,179 @@ class Bus:
             (relay, cursor, self.now()),
         )
 
+    # ---------- advisory file reservations (locks) ----------
+
+    @staticmethod
+    def _pub_file_lock(row, now: float) -> dict:
+        d = dict(row)
+        d["exclusive"] = bool(d.get("exclusive", 1))
+        d["ttl_remaining_s"] = max(0.0, round(float(d["expires_at"]) - now, 1))
+        return d
+
+    def list_file_locks(self, repo_root: str | None = None, owner_node: str | None = None,
+                        task_id: int | None = None) -> list[dict]:
+        """List active (unexpired) advisory file reservations."""
+        now = self.now()
+        q = "SELECT * FROM file_locks WHERE expires_at >= ?"
+        args: list[object] = [now]
+        if repo_root is not None:
+            q += " AND repo_root = ?"
+            args.append(repo_root)
+        if owner_node is not None:
+            aliases = self.actor_aliases(owner_node)
+            marks = ",".join("?" * len(aliases))
+            q += f" AND owner_node IN ({marks})"
+            args.extend(aliases)
+        if task_id is not None:
+            q += " AND task_id = ?"
+            args.append(int(task_id))
+        q += " ORDER BY repo_root, pattern, owner_node, id"
+        return [self._pub_file_lock(r, now) for r in self.db.execute(q, args).fetchall()]
+
+    def active_lock_conflicts(self, locks: list[dict] | None = None) -> list[dict]:
+        """Return overlapping active lock pairs held by distinct owners in the same `repo_root`."""
+        from . import file_locks as fl_mod
+        rows = self.list_file_locks() if locks is None else locks
+        out: list[dict] = []
+        n = len(rows)
+        for i in range(n):
+            a = rows[i]
+            a_aliases = set(self.actor_aliases(a["owner_node"]))
+            for j in range(i + 1, n):
+                b = rows[j]
+                if a["repo_root"] != b["repo_root"]:
+                    continue
+                same_owner = b["owner_node"] in a_aliases
+                if fl_mod.locks_conflict(a, b, same_owner=same_owner):
+                    ta = f" (task {a['task_id']})" if a.get("task_id") is not None else ""
+                    tb = f" (task {b['task_id']})" if b.get("task_id") is not None else ""
+                    out.append({
+                        "repo_root": a["repo_root"],
+                        "a": {"id": a["id"], "owner_node": a["owner_node"], "pattern": a["pattern"],
+                              "task_id": a["task_id"], "exclusive": a["exclusive"]},
+                        "b": {"id": b["id"], "owner_node": b["owner_node"], "pattern": b["pattern"],
+                              "task_id": b["task_id"], "exclusive": b["exclusive"]},
+                        "warning": (
+                            f"overlapping file locks in {a['repo_root']}: "
+                            f"{a['owner_node']} holds {a['pattern']!r}{ta} vs "
+                            f"{b['owner_node']} holds {b['pattern']!r}{tb}"
+                        ),
+                    })
+        return out
+
+    def reserve_file_locks(self, owner_node: str, repo_root: str, patterns: list[str],
+                           *, task_id: int | None = None, exclusive: bool = True,
+                           ttl_sec: float | None = None, strict: bool = False) -> dict:
+        """Create or renew advisory file reservations in `repo_root`, checking active conflicts atomically."""
+        from . import file_locks as fl_mod
+        ttl = self.settings.file_lock_ttl if ttl_sec is None else float(ttl_sec)
+        if not math.isfinite(ttl) or ttl <= 0:
+            raise BusError(f"file lock ttl_sec must be a finite number > 0, got {ttl_sec!r}")
+        excl_int = 1 if exclusive else 0
+        owner_aliases = set(self.actor_aliases(owner_node))
+        with self.tx():
+            if task_id is not None:
+                t = self.task(int(task_id))
+                if t["state"] in FINAL_TASK_STATES:
+                    raise BusError(f"cannot attach file lock to {t['state']} task {task_id}")
+            now = self.now()
+            exp = now + ttl
+            existing = self.list_file_locks(repo_root=repo_root)
+            conflicts: list[dict] = []
+            for pat in patterns:
+                cand = {"repo_root": repo_root, "pattern": pat, "owner_node": owner_node,
+                        "task_id": task_id, "exclusive": bool(exclusive)}
+                for other in existing:
+                    if fl_mod.locks_conflict(cand, other, same_owner=(other["owner_node"] in owner_aliases)):
+                        ot = f" (task {other['task_id']})" if other.get("task_id") is not None else ""
+                        conflicts.append({
+                            "pattern": pat,
+                            "conflicting_lock_id": other["id"],
+                            "conflicting_owner": other["owner_node"],
+                            "conflicting_pattern": other["pattern"],
+                            "conflicting_task_id": other["task_id"],
+                            "conflicting_exclusive": other["exclusive"],
+                            "expires_at": other["expires_at"],
+                            "warning": (
+                                f"{other['owner_node']} already holds "
+                                f"{'exclusive' if other['exclusive'] else 'shared'} lock "
+                                f"{other['pattern']!r}{ot} overlapping {pat!r}"
+                            ),
+                        })
+            if strict and conflicts:
+                first_w = conflicts[0]["warning"]
+                raise BusError(f"file lock conflict in {repo_root}: {first_w}")
+            saved: list[dict] = []
+            for pat in patterns:
+                self.db.execute(
+                    "INSERT INTO file_locks"
+                    " (repo_root, pattern, owner_node, task_id, exclusive, created_at, updated_at, expires_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(repo_root, pattern, owner_node) DO UPDATE SET"
+                    " task_id=CASE"
+                    "   WHEN excluded.task_id IS NOT NULL THEN excluded.task_id"
+                    "   WHEN file_locks.expires_at >= excluded.updated_at THEN file_locks.task_id"
+                    "   ELSE NULL"
+                    " END,"
+                    " exclusive=excluded.exclusive, updated_at=excluded.updated_at,"
+                    " expires_at=excluded.expires_at",
+                    (repo_root, pat, owner_node, int(task_id) if task_id is not None else None,
+                     excl_int, now, now, exp),
+                )
+                row = self.db.execute(
+                    "SELECT * FROM file_locks WHERE repo_root=? AND pattern=? AND owner_node=?",
+                    (repo_root, pat, owner_node),
+                ).fetchone()
+                saved.append(self._pub_file_lock(row, now))
+        self.log("file_reserve", owner=owner_node, repo=repo_root, patterns=patterns,
+                 task=task_id, exclusive=bool(exclusive), conflicts=len(conflicts))
+        res: dict = {"repo_root": repo_root, "locks": saved, "conflicts": conflicts}
+        if conflicts:
+            res["warning"] = "; ".join(dict.fromkeys(c["warning"] for c in conflicts))
+        return res
+
+    def release_file_locks(self, *, owner_nodes: tuple[str, ...] | None = None,
+                           repo_root: str | None = None, patterns: list[str] | None = None,
+                           task_id: int | None = None, lock_id: int | None = None) -> list[dict]:
+        """Delete matching file locks and return the released lock dicts."""
+        with self.tx():
+            now = self.now()
+            q = "SELECT * FROM file_locks WHERE 1=1"
+            args: list[object] = []
+            if lock_id is not None:
+                q += " AND id = ?"
+                args.append(int(lock_id))
+            if owner_nodes:
+                marks = ",".join("?" * len(owner_nodes))
+                q += f" AND owner_node IN ({marks})"
+                args.extend(owner_nodes)
+            if repo_root is not None:
+                q += " AND repo_root = ?"
+                args.append(repo_root)
+            if patterns:
+                pmarks = ",".join("?" * len(patterns))
+                q += f" AND pattern IN ({pmarks})"
+                args.extend(patterns)
+            if task_id is not None:
+                q += " AND task_id = ?"
+                args.append(int(task_id))
+            rows = self.db.execute(q + " ORDER BY id", args).fetchall()
+            if not rows:
+                return []
+            ids = [r["id"] for r in rows]
+            imarks = ",".join("?" * len(ids))
+            self.db.execute(f"DELETE FROM file_locks WHERE id IN ({imarks})", ids)
+            released = [self._pub_file_lock(r, now) for r in rows]
+        self.log("file_release", count=len(released), ids=[r["id"] for r in released])
+        return released
+
+    def release_task_locks(self, task_id: int) -> int:
+        """Auto-release all advisory file locks linked to `task_id`."""
+        cur = self.db.execute("DELETE FROM file_locks WHERE task_id = ?", (int(task_id),))
+        if cur.rowcount > 0:
+            self.log("file_release_task", task=int(task_id), count=cur.rowcount)
+        return cur.rowcount
+
     def close(self):
         self.db.close()
 
@@ -1557,7 +1957,10 @@ CREATE TABLE IF NOT EXISTS messages (
     expires_at REAL NOT NULL,
     delivered_at REAL,
     acked_at REAL,
-    expected_native TEXT
+    expected_native TEXT,
+    urgent INTEGER NOT NULL DEFAULT 1,
+    wake_after REAL,
+    notice INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS messages_recipient_state ON messages(recipient, state);
 CREATE INDEX IF NOT EXISTS messages_task ON messages(task_id);
@@ -1670,5 +2073,26 @@ CREATE TABLE IF NOT EXISTS relay_cursors (
     relay TEXT PRIMARY KEY,
     cursor TEXT,
     updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS file_locks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_root TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    owner_node TEXT NOT NULL,
+    task_id INTEGER,
+    exclusive INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    UNIQUE (repo_root, pattern, owner_node)
+);
+CREATE INDEX IF NOT EXISTS file_locks_owner ON file_locks(owner_node);
+CREATE INDEX IF NOT EXISTS file_locks_task ON file_locks(task_id) WHERE task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS file_locks_expires ON file_locks(expires_at);
+CREATE TABLE IF NOT EXISTS task_alerts (
+    task_id INTEGER PRIMARY KEY,
+    last_state TEXT NOT NULL,
+    last_version INTEGER NOT NULL DEFAULT 1,
+    alerted_at REAL NOT NULL
 );
 """

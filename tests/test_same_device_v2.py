@@ -536,10 +536,10 @@ def test_v4_tools_for_claude_omits_me_and_shell_only_node_tools(bus, outbox, mon
     s_claude = Server(bus=bus, agent="claude", deliver=outbox)
     c_tools = s_claude.handle({"method": "tools/list"})["tools"]
     c_names = {t["name"] for t in c_tools}
-    assert len(c_tools) == 12
+    assert len(c_tools) == 14
     assert not (c_names & {"bus_join", "bus_leave", "bus_node"})
     assert all("me" not in t["inputSchema"]["properties"] for t in c_tools)
-    assert len(json.dumps(c_tools)) < 3200
+    assert len(json.dumps(c_tools)) < 4000
 
     # Direct Server.call("bus_join", ...) still works for Claude.
     monkeypatch.setattr(ad_claude, "claude_session_pid", lambda: 4242)
@@ -551,7 +551,7 @@ def test_v4_tools_for_claude_omits_me_and_shell_only_node_tools(bus, outbox, mon
 
     for kind in ("codex", "agy"):
         tools = Server(bus=bus, agent=kind, deliver=outbox).handle({"method": "tools/list"})["tools"]
-        assert len(tools) == 15
+        assert len(tools) == 17
         assert all("me" in t["inputSchema"]["properties"] for t in tools)
         assert len(json.dumps(tools)) < 5700
 
@@ -573,7 +573,8 @@ def test_agy160_mcp_readonly_hints_only_on_pure_reads(bus, outbox):
             assert ann.get("readOnlyHint") is True and ann.get("destructiveHint") is False
         # Conditionally mutating / write tools MUST NOT advertise readOnlyHint=True
         for mut in ("bus_inbox", "task_get", "task_list", "task_claim", "task_update",
-                    "task_create", "task_cancel", "bus_send", "bus_ack"):
+                    "task_create", "task_cancel", "bus_send", "bus_ack",
+                    "file_reserve", "file_release"):
             ann = tools[mut].get("annotations") or {}
             assert not ann.get("readOnlyHint"), f"{mut} mutates DB and must not advertise readOnlyHint"
 

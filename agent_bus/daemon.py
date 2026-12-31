@@ -167,6 +167,8 @@ def run_once(bus: Bus, relay: Relay, deliver=None, relay_name: str = "hub",
     finally:
         if run_sweep:
             sweep.maybe_sweep(bus, deliver=deliver)
+        from . import alerts
+        alerts.dispatch_pending(bus)
     return {
         "flushed": flushed,
         "pulled": pulled,

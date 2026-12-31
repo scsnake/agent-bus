@@ -109,7 +109,8 @@ def reboot_grace_active(bus: Bus, now: float, boot: str | None = None, dry_run: 
         return False
 
 
-def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=None, boot_id: str | None = None) -> list[tuple]:
+def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=None,
+          boot_id: str | None = None, *, dispatch_alerts: bool = True) -> list[tuple]:
     """Run once. Returns the actions as (kind, id) tuples. Safe to run again: a second run finds nothing.
 
     liveness(address) -> True / False / None (unknown). deliver(recipient, body, sender) for notices.
@@ -120,7 +121,7 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
     runs), and its notice row is stored in the same transaction. Deliveries come last.
     """
     from .adapters.agy import read_env_file, token_alive
-    from .delivery import attempt, liveness as real_liveness, queue_message
+    from .delivery import attempt, flush_wake_batches, liveness as real_liveness, queue_message
     from .address import is_remote_address, parse_address, routable
     from .ops import deliver_events, start_ready  # late import: they import store
 
@@ -171,13 +172,19 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
         if routable(recipient):
             outbox.append(queue_message(bus, "bus", recipient, text, task_id=task_id, cut=True))
 
+    # Due quiet-window wake batches: coalesce per recipient before individual retries.
+    due_batches = bus.due_wake_batches()
+    for rcpt in due_batches:
+        actions.append(("wake_batch", rcpt))
+
     # Delivery retry: a queued message that is not past its end, tried again after retry_after.
     retry = [dict(m) for m in db.execute(
         "SELECT * FROM messages WHERE state IN ('queued','bound_queued') AND expires_at >= ?"
         " AND attempts < ? AND updated_at < ?"
+        " AND (wake_after IS NULL OR (wake_after <= ? AND attempts > 0))"
         " AND NOT (expected_native IS NOT NULL AND recipient LIKE '@%'"
         " AND NOT EXISTS (SELECT 1 FROM nodes n WHERE '@' || n.name = messages.recipient))",
-        (now, s.max_attempts, now - s.retry_after))]
+        (now, s.max_attempts, now - s.retry_after, now))]
     actions += [("retry", m["id"]) for m in retry]
 
     # Rule 2, messages: an undelivered message past its end is bounced (the sender is told);
@@ -248,6 +255,7 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
                              " WHERE id=? AND state=? AND lease_until=?", (now, now, t["id"], t["state"], t["lease_until"]))
             if cur.rowcount != 1:
                 continue  # the worker reported or extended its lease meanwhile
+            bus.release_task_locks(t["id"])
             actions.append(("orphan", t["id"]))
             t_fresh = bus.task(t["id"])
             if t["global_id"] and bus.settings.cross_device:
@@ -270,6 +278,7 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
                              " WHERE id=? AND state='queued'", (now, now, t["id"]))
             if cur.rowcount != 1:
                 continue  # claimed meanwhile
+            bus.release_task_locks(t["id"])
             actions.append(("expire_task", t["id"]))
             t_fresh = bus.task(t["id"])
             if t["global_id"] and bus.settings.cross_device:
@@ -306,6 +315,8 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
                 continue
             db.execute("DELETE FROM messages WHERE task_id=?", (t["id"],))
             db.execute("DELETE FROM task_files WHERE task_id=?", (t["id"],))
+            db.execute("DELETE FROM file_locks WHERE task_id=?", (t["id"],))
+            db.execute("DELETE FROM task_alerts WHERE task_id=?", (t["id"],))
             rec = {k: t[k] for k in t.keys() if k != "body"} | {"archived_at": now}
             with open(bus.root / "archive.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -404,6 +415,12 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
     actions += acts
     outbox += waits  # sent and received files (DESIGN.md 15.2)
 
+    # Advisory file locks past their expires_at TTL.
+    for row in db.execute("SELECT id FROM file_locks WHERE expires_at < ? ORDER BY id", (now,)).fetchall():
+        actions.append(("expire_file_lock", row["id"]))
+        if not dry_run:
+            db.execute("DELETE FROM file_locks WHERE id=? AND expires_at < ?", (row["id"], now))
+
     # Rule 6: tmp files older than keep_tmp, anywhere under the bus dir.
     for f in bus.root.rglob(f"*{TMP_MARK}*"):
         try:
@@ -427,6 +444,8 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
         events = start_ready(bus)
         actions += [(kind, i) for kind, i, _ in events]
         # Deliveries last, each one only while this sweep still holds the lock.
+        if due_batches:
+            flush_wake_batches(bus, deliver=deliver, gate=gate)
         for m in retry:
             if gate is not None and not gate():
                 bus.log("sweep_stopped", why="lock lost", at="retries")
@@ -438,6 +457,9 @@ def sweep(bus: Bus, liveness=None, deliver=None, dry_run: bool = False, gate=Non
                 break
             attempt(bus, m, deliver)
         deliver_events(bus, events, deliver, gate)
+        if dispatch_alerts:
+            from . import alerts
+            alerts.dispatch_pending(bus)
         if actions:
             bus.log("sweep", actions=len(actions))
         wal_path = bus.root / "bus.db-wal"
@@ -493,6 +515,9 @@ def maybe_sweep(bus: Bus, **kw) -> list[tuple]:
 
     Called on CLI and MCP calls, and by the MCP server's timer thread (DESIGN.md 7.5, option A).
     """
+    if bus.has_due_wake_batches():
+        from .delivery import flush_wake_batches
+        flush_wake_batches(bus, deliver=kw.get("deliver"))
     if not claim_sweep(bus):
         return []
     acts = run_sweep(bus, **kw)

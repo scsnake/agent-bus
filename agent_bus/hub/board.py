@@ -141,6 +141,7 @@ class HubStore:
         self.db.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT * 1000}")
         self._lock = threading.Lock()
         self._board_lock = threading.Lock()
+        self._alert_threads: list[threading.Thread] = []
         self._board: Bus | None = None
         self._closed = False
         self._last_cleanup = self.now()
@@ -491,17 +492,87 @@ class HubStore:
                          r["updated_at"], now - 1.0),
                     )
 
+    MAX_ALERT_THREADS = 4
+
+    def _has_alert_thread_slot(self) -> bool:
+        with self._lock:
+            live = [th for th in self._alert_threads if th.is_alive()]
+            self._alert_threads = live
+            return len(live) < self.MAX_ALERT_THREADS
+
+    def _unclaim_hub_alerts(self, alert_items: list) -> None:
+        ids = [it[0]["id"] for it in alert_items if isinstance(it, tuple) and it and isinstance(it[0], dict)]
+        if not ids:
+            return
+        with self._board_lock:
+            board = self._get_board_locked(create=False)
+            if board is None:
+                return
+            marks = ",".join("?" * len(ids))
+            with board.tx():
+                board.db.execute(f"DELETE FROM task_alerts WHERE task_id IN ({marks})", ids)
+
+    def _spawn_hub_alerts(self, alert_cfg: dict | None, alert_items: list, log_fn=None) -> None:
+        if not alert_cfg or not alert_items:
+            return
+        from .. import alerts
+        started = False
+        with self._lock:
+            live = [th for th in self._alert_threads if th.is_alive()]
+            self._alert_threads = live
+            if len(live) < self.MAX_ALERT_THREADS:
+                t = threading.Thread(
+                    target=alerts.send_claimed_alerts,
+                    args=(alert_cfg, alert_items),
+                    kwargs={"log_fn": log_fn},
+                    name="agent-bus-hub-alert",
+                    daemon=True,
+                )
+                try:
+                    t.start()
+                    self._alert_threads.append(t)
+                    started = True
+                except RuntimeError as e:
+                    if callable(log_fn):
+                        try:
+                            log_fn("alert_error", channel="hub", error=str(e)[:200])
+                        except Exception:
+                            pass
+        if not started:
+            self._unclaim_hub_alerts(alert_items)
+
+    def wait_alerts(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            threads = list(self._alert_threads)
+        deadline = time.monotonic() + float(timeout)
+        for th in threads:
+            rem = max(0.0, deadline - time.monotonic())
+            th.join(timeout=rem)
+
     def _process_hub_requests(self) -> None:
         """Apply envelopes addressed to this hub's authoritative task board and enqueue peer syncs."""
+        from .. import alerts
         peer_pols = self._hub_peer_policies()
+        alert_cfg, alert_items, board_log = None, [], None
         with self._board_lock:
             board = self._get_board_locked(create=True)
             if board is None:
                 return
+            board_log = board.log
             relay = _HubInternalRelay(self)
             self._sync_board_exposure_locked(board, relay)
             sync.pull_and_apply(board, relay, relay_name="hub-local", peer_policies=peer_pols)
             sync.flush_outbox(board, relay)
+            if self._has_alert_thread_slot():
+                try:
+                    alert_cfg, alert_items = alerts.claim_pending_alerts(board, config_path=self.root / "hub.json")
+                except Exception as e:
+                    try:
+                        board.log("alert_error", channel="hub", error=str(e)[:200])
+                    except Exception:
+                        pass
+                    alert_cfg, alert_items = None, []
+        self._spawn_hub_alerts(alert_cfg, alert_items, log_fn=board_log)
 
     def push(self, auth_device: str, raw_env: dict) -> dict:
         res = self._insert_envelope(auth_device, raw_env)
@@ -895,10 +966,23 @@ class HubStore:
                     return None
                 return True
 
-            sweep.maybe_sweep(board, liveness=board_liveness)
+            from .. import alerts
+            board_log = board.log
+            sweep.maybe_sweep(board, liveness=board_liveness, dispatch_alerts=False)
             sync.flush_outbox(board, relay)
+            if self._has_alert_thread_slot():
+                try:
+                    alert_cfg, alert_items = alerts.claim_pending_alerts(board, config_path=self.root / "hub.json")
+                except Exception as e:
+                    try:
+                        board.log("alert_error", channel="hub", error=str(e)[:200])
+                    except Exception:
+                        pass
+                    alert_cfg, alert_items = None, []
+        self._spawn_hub_alerts(alert_cfg, alert_items, log_fn=board_log)
 
     def close(self) -> None:
+        self.wait_alerts(timeout=1.0)
         with self._board_lock:
             board, self._board = self._board, None
             with self._lock:

@@ -136,7 +136,7 @@ def _check_expected_remote(bus: Bus, to: str, expected_remote: dict | None) -> N
 
 def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=None, wake: bool = True,
                  paths=None, expected_binding: tuple[str | None, str] | None = None,
-                 expected_remote: dict | None = None) -> dict:
+                 expected_remote: dict | None = None, urgent: bool | None = None) -> dict:
     """paths: files to send with the message (DESIGN.md 15.2)."""
     who = caller(bus, who)
     if expected_binding is not None:
@@ -159,7 +159,7 @@ def send_message(bus: Bus, who: str, to: str, text: str, task_id=None, deliver=N
                       task=staged_task, bound=expected_binding is not None) as (text, batch):
         return {**_send_message(bus, who, to, text, task_id, deliver, wake, batch,
                                 expected_binding=expected_binding,
-                                expected_remote=expected_remote), **batch.result()}
+                                expected_remote=expected_remote, urgent=urgent), **batch.result()}
 
 
 def _record_message_task_files(bus: Bus, who: str, task_id, batch) -> None:
@@ -177,7 +177,9 @@ def _record_message_task_files(bus: Bus, who: str, task_id, batch) -> None:
 
 def _send_message(bus: Bus, who: str, to: str, text: str, task_id, deliver, wake: bool, batch,
                   expected_binding: tuple[str | None, str] | None = None,
-                  expected_remote: dict | None = None) -> dict:
+                  expected_remote: dict | None = None, urgent: bool | None = None) -> dict:
+    is_human = who.startswith("user:") or "/user:" in who
+    eff_urgent = is_human if urgent is None else bool(urgent)
     if bus.settings.cross_device and "/" in (to or "").partition(":")[0]:
         dev, local = parse_address(to, allow_device=True)
         if dev is not None and dev != bus.settings.device_id:
@@ -190,12 +192,13 @@ def _send_message(bus: Bus, who: str, to: str, text: str, task_id, deliver, wake
                 _check_expected_remote(bus, to, expected_remote)
                 batch.commit()
                 _record_message_task_files(bus, who, task_id, batch)
-                row = sync.send_remote_message(bus, who, to, text, task=gtask, wake=wake)
+                row = sync.send_remote_message(bus, who, to, text, task=gtask, wake=wake, urgent=urgent)
             return {"id": row["id"], "state": row["state"], "error": row["error"]}
         to = local
     to = canonical(bus, check_address(to))
     if expected_binding is not None:
         _check_expected_live(bus, to, to, expected_binding=expected_binding)  # again: a slow copy can outlast the session
+    batched = False
     with bus.tx():
         _check_expected_binding(bus, to, expected_binding)
         exp_native_tag = None
@@ -204,9 +207,13 @@ def _send_message(bus: Bus, who: str, to: str, text: str, task_id, deliver, wake
             exp_native_tag = f"{node['kind']}:{node['native_id']}"
         batch.commit(expected_native=exp_native_tag)
         _record_message_task_files(bus, who, task_id, batch)
+        wake_after = None
+        if wake and not eff_urgent and exp_native_tag is None:
+            batched, wake_after = bus.should_batch_wake(to)
         m = queue_message(bus, who, to, text, task_id=task_id, state="queued" if wake else "passive",
-                          expected_native=exp_native_tag)
-    if wake:
+                          expected_native=exp_native_tag, urgent=(eff_urgent or exp_native_tag is not None),
+                          wake_after=wake_after)
+    if wake and not batched:
         m = attempt(bus, m, deliver)
     return {"id": m["id"], "state": m["state"], "error": m["error"]}
 
@@ -521,20 +528,99 @@ def get_file(bus: Bus, who: str, file_id: str, verified_native: str | None = Non
                      before_commit=before_commit)
 
 
+def _attach_claim_lock_warnings(bus: Bus, who: str, claimed: dict,
+                                *, local_task_id: int | None = None) -> dict:
+    """Attach advisory `lock_warnings` / `warning` to a `task_claim` result when active locks overlap."""
+    active = bus.list_file_locks()
+    if not active:
+        return claimed
+    from . import file_locks as fl_mod
+    who_aliases = set(bus.actor_aliases(who))
+    claimed_tid = local_task_id if local_task_id is not None else (
+        claimed.get("id") if isinstance(claimed.get("id"), int) else None
+    )
+    other_locks = [
+        lk for lk in active
+        if lk["owner_node"] not in who_aliases
+        and not (claimed_tid is not None and lk.get("task_id") == claimed_tid)
+    ]
+    if not other_locks:
+        return claimed
+
+    worker_repo = None
+    if is_node(who):
+        wn = bus.node(who[1:])
+        wcwd = node_cwd(bus, wn) if wn is not None else None
+        if wcwd:
+            try:
+                worker_repo, _ = fl_mod.resolve_repo_root(None, wcwd)
+            except BusError:
+                worker_repo = None
+
+    own_locks = [
+        lk for lk in active
+        if lk["owner_node"] in who_aliases or (
+            claimed_tid is not None and lk.get("task_id") == claimed_tid
+        )
+    ]
+    warnings: list[str] = []
+    for mine in own_locks:
+        for other in other_locks:
+            if fl_mod.locks_conflict(mine, other, same_owner=False):
+                ot = f" (task {other['task_id']})" if other.get("task_id") is not None else ""
+                warnings.append(
+                    f"{other['owner_node']} holds {'exclusive' if other['exclusive'] else 'shared'} lock "
+                    f"{other['pattern']!r}{ot} overlapping {mine['pattern']!r}"
+                )
+
+    text_blob = f"{claimed.get('title') or ''}\n{claimed.get('body') or ''}"
+    cands = fl_mod.extract_candidate_paths(text_blob, repo_root=worker_repo)
+    scoped_others = [
+        lk for lk in other_locks if (worker_repo is None or lk["repo_root"] == worker_repo)
+    ]
+    if cands:
+        for cpat in cands:
+            for other in scoped_others:
+                if fl_mod.patterns_overlap(cpat, other["pattern"]):
+                    ot = f" (task {other['task_id']})" if other.get("task_id") is not None else ""
+                    warnings.append(
+                        f"{other['owner_node']} holds {'exclusive' if other['exclusive'] else 'shared'} lock "
+                        f"{other['pattern']!r}{ot} matching {cpat!r}"
+                    )
+    elif worker_repo is not None:
+        for other in scoped_others:
+            if other.get("exclusive"):
+                ot = f" (task {other['task_id']})" if other.get("task_id") is not None else ""
+                warnings.append(
+                    f"{other['owner_node']} holds active exclusive lock {other['pattern']!r}{ot} in {worker_repo}"
+                )
+
+    deduped = list(dict.fromkeys(warnings))
+    if not deduped:
+        return claimed
+    return {**claimed, "lock_warnings": deduped, "warning": "; ".join(deduped)}
+
+
 def claim_task(bus: Bus, who: str, task_id) -> dict:
     who = caller(bus, who)
     with bus.tx():
         if (isinstance(task_id, str) and "/" in task_id) or bus.settings.cross_device:
             t, remote = _resolve_task_ref(bus, task_id)
+            local_tid = t["id"]
             if remote:
                 from . import sync
-                return sync.claim_remote_task(bus, who, t["global_id"])
-            return bus.claim_task(t["id"], who)
-        return bus.claim_task(task_id, who)
+                claimed = sync.claim_remote_task(bus, who, t["global_id"])
+            else:
+                claimed = bus.claim_task(local_tid, who)
+        else:
+            claimed = bus.claim_task(task_id, who)
+            local_tid = claimed["id"]
+    return _attach_claim_lock_warnings(bus, who, claimed, local_task_id=local_tid)
 
 
 def update_task(bus: Bus, who: str, task_id, state: str, note: str = "", report: str | None = None,
-                deliver=None, if_updated_at: float | None = None, paths=None) -> dict:
+                deliver=None, if_updated_at: float | None = None, paths=None,
+                urgent: bool | None = None) -> dict:
     who = caller(bus, who)
     to = task = None
     if paths:
@@ -544,13 +630,17 @@ def update_task(bus: Bus, who: str, task_id, state: str, note: str = "", report:
             raise BusError(f"the creator of task {task}, {to}, is on another device and cannot get files there: "
                            f"send them to a session with bus_send, and name it in the note")
     with files.staged(bus, who, to, paths, note, MAX_FILE_NOTE, task=task) as (note, batch):
-        return {**_update_task(bus, who, task_id, state, note, report, deliver, if_updated_at, batch),
+        return {**_update_task(bus, who, task_id, state, note, report, deliver, if_updated_at, batch,
+                               urgent=urgent),
                 **batch.result()}
 
 
 def _update_task(bus: Bus, who: str, task_id, state: str, note: str, report: str | None, deliver,
-                 if_updated_at: float | None, batch) -> dict:
+                 if_updated_at: float | None, batch, urgent: bool | None = None) -> dict:
+    eff_urgent = (state in ("blocked", "failed")) if urgent is None else bool(urgent)
+    should_notify = (state in NOTIFY_STATES) or (state == "running" and urgent is True)
     notice = None
+    batched = False
     remote_notice_to = None
     with bus.tx():  # the read, state change and notice row commit together
         if (isinstance(task_id, str) and "/" in task_id) or bus.settings.cross_device:
@@ -559,7 +649,9 @@ def _update_task(bus: Bus, who: str, task_id, state: str, note: str, report: str
                 from . import sync
                 batch.commit()
                 bus.add_task_files(t_ref["id"], [item["id"] for item in batch.items])
-                return sync.update_remote_task(bus, who, t_ref["global_id"], state, note, report)
+                return sync.update_remote_task(
+                    bus, who, t_ref["global_id"], state, note, report, urgent=urgent,
+                )
             task_id = t_ref["id"]
         t = bus.update_task(task_id, who, state, note, report, if_updated_at)
         batch.commit()
@@ -569,30 +661,45 @@ def _update_task(bus: Bus, who: str, task_id, state: str, note: str, report: str
             sync.enqueue_authoritative_sync(
                 bus, t, blob=sync._report_blob_for_task(bus, t), extra_device=_hub_authority(bus),
             )
-        if state in NOTIFY_STATES:
+        if should_notify:
             local_creator, remote_creator = _split_recipient(bus, t["creator"])
             if local_creator is not None:
                 tail = f" Report: {t['report_path']}" if t["report_path"] else ""
                 room = MAX_MESSAGE_CHARS - 200 - len(tail)  # 200: header and prefix; the report path is never cut
                 short = note if len(note) <= room else note[:room] + CUT_MARK
                 text = f"task {task_id} {state}: {short or '(no note)'}{tail}"
-                notice = queue_message(bus, who, local_creator, text, task_id=task_id, cut=True)
+                wake_after = None
+                if not eff_urgent:
+                    batched, wake_after = bus.should_batch_wake(local_creator)
+                notice = queue_message(
+                    bus, who, local_creator, text, task_id=task_id, cut=True,
+                    urgent=eff_urgent, wake_after=wake_after, notice=True,
+                )
             elif remote_creator is not None:
                 from . import sync
                 gid = bus.task_global_id(t)
-                sync.enqueue_remote_message(bus, who, remote_creator,
-                                            sync._short_notice(gid, state, note), task=gid, cut=True)
+                sync.enqueue_remote_message(
+                    bus, who, remote_creator,
+                    sync._short_notice(gid, state, note), task=gid, cut=True,
+                    urgent=eff_urgent, notice=True,
+                )
                 remote_notice_to = remote_creator
             else:
                 bus.log("notice_skipped", task=task_id, creator=t["creator"], why="creator not routable")
     out = {"task": t, "notice": None, "woken": []}
     if notice:
-        m = attempt(bus, notice, deliver)
-        out["notice"] = {"to": notice["recipient"], "state": m["state"], "error": m["error"]}
+        if not batched:
+            m = attempt(bus, notice, deliver)
+            out["notice"] = {"to": notice["recipient"], "state": m["state"], "error": m["error"]}
+        else:
+            out["notice"] = {"to": notice["recipient"], "state": notice["state"], "error": None}
     elif remote_notice_to:
         out["notice"] = {"to": remote_notice_to, "state": "queued", "error": None}
     if state in FINAL_TASK_STATES:
         out["woken"] = after_final(bus, task_id, deliver)
+    if state in ("blocked", "failed", "done"):
+        from . import alerts
+        alerts.dispatch_pending(bus)
     return out
 
 
@@ -2624,3 +2731,325 @@ def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True,
     if scan_warnings:
         res["warnings"] = scan_warnings
     return res
+
+
+# ---------- Stage 4: wake batching helpers, advisory file locks, and cross-CLI handoff ----------
+
+def next_wake_batch_due(bus: Bus) -> float | None:
+    return bus.next_wake_batch_due()
+
+
+def flush_wake_batches(bus: Bus, deliver=None, *, recipient: str | None = None,
+                       force: bool = False) -> list[dict]:
+    return delivery.flush_wake_batches(bus, deliver=deliver, recipient=recipient, force=force)
+
+
+def _caller_default_cwd(bus: Bus, who: str, caller_cwd: str | Path | None = None) -> str | None:
+    if caller_cwd is not None and str(caller_cwd).strip():
+        return str(caller_cwd)
+    if is_node(who):
+        n = bus.node(who[1:])
+        if n is not None:
+            return node_cwd(bus, n)
+    return None
+
+
+def _actor_is_lead_of(bus: Bus, actor: str, owner_addr: str) -> bool:
+    aliases = set(bus.actor_aliases(actor))
+    if owner_addr in aliases:
+        return True
+    onode = None
+    if is_node(owner_addr):
+        onode = bus.node(owner_addr[1:])
+    elif "/" in owner_addr.partition(":")[0]:
+        try:
+            d_part, loc_part = parse_address(owner_addr, allow_device=True)
+        except BusError:
+            d_part, loc_part = None, ""
+        if d_part in (None, bus.settings.device_id) and is_node(loc_part):
+            onode = bus.node(loc_part[1:])
+    if onode is not None and onode.get("lead"):
+        l_addr = _lead_addr(onode["lead"])
+        if l_addr and (l_addr in aliases or (set(bus.actor_aliases(l_addr)) & aliases)):
+            return True
+    return False
+
+
+def _require_identified_caller(who: str) -> None:
+    if not who or who.endswith(":?"):
+        raise BusError("caller identity is unknown: pass me='@your-node' or run `bus join` first")
+
+
+def reserve_files(bus: Bus, who: str, patterns, repo_root: str | Path | None = None,
+                  task_id=None, exclusive: bool = True, ttl_sec: float | None = None,
+                  strict: bool = False, caller_cwd: str | Path | None = None) -> dict:
+    """Reserve advisory repo-relative file globs with a TTL in `bus.db`."""
+    from . import file_locks as fl_mod
+    who = caller(bus, who)
+    _require_identified_caller(who)
+    if isinstance(patterns, str):
+        raw_list = [patterns]
+    elif isinstance(patterns, (list, tuple)):
+        raw_list = list(patterns)
+    else:
+        raise BusError("patterns must be a non-empty list of glob strings")
+    if not raw_list:
+        raise BusError("patterns must be a non-empty list of glob strings")
+    if len(raw_list) > fl_mod.MAX_PATTERNS_PER_CALL:
+        raise BusError(f"too many patterns ({len(raw_list)} > {fl_mod.MAX_PATTERNS_PER_CALL})")
+
+    norm_repo, norm_cwd = fl_mod.resolve_repo_root(
+        repo_root, _caller_default_cwd(bus, who, caller_cwd),
+    )
+    norm_patterns = list(dict.fromkeys(
+        fl_mod.normalize_pattern(p, repo_root=norm_repo, caller_cwd=norm_cwd)
+        for p in raw_list
+    ))
+    local_tid: int | None = None
+    if task_id is not None:
+        t_row, _ = _resolve_task_ref(bus, task_id)
+        aliases = set(bus.actor_aliases(who))
+        holders = {t_row.get("creator"), t_row.get("assignee"), t_row.get("owner")}
+        if not who.startswith("user:") and not (aliases & holders) and not _actor_may_manage_task(
+            bus, who, t_row, allow_lead=True,
+        ):
+            raise BusError(f"{who} does not own or manage task {task_id}")
+        local_tid = t_row["id"]
+    return bus.reserve_file_locks(
+        who, norm_repo, norm_patterns,
+        task_id=local_tid, exclusive=bool(exclusive), ttl_sec=ttl_sec, strict=bool(strict),
+    )
+
+
+def release_files(bus: Bus, who: str, patterns=None, repo_root: str | Path | None = None,
+                  task_id=None, lock_id: int | None = None, target_owner: str | None = None,
+                  release_all: bool = False, force: bool = False,
+                  caller_cwd: str | Path | None = None) -> dict:
+    """Release matching advisory file reservations."""
+    from . import file_locks as fl_mod
+    who = caller(bus, who)
+    _require_identified_caller(who)
+    has_patterns = bool(patterns and (isinstance(patterns, str) or len(patterns) > 0))
+    if not has_patterns and task_id is None and lock_id is None and not release_all and target_owner is None:
+        raise BusError("specify patterns, task_id, lock_id, or all=true to release file locks")
+
+    norm_repo: str | None = None
+    norm_patterns: list[str] | None = None
+    if has_patterns or (repo_root is not None and str(repo_root).strip()):
+        norm_repo, norm_cwd = fl_mod.resolve_repo_root(
+            repo_root, _caller_default_cwd(bus, who, caller_cwd),
+        )
+        if has_patterns:
+            raw_list = [patterns] if isinstance(patterns, str) else list(patterns)
+            norm_patterns = list(dict.fromkeys(
+                fl_mod.normalize_pattern(p, repo_root=norm_repo, caller_cwd=norm_cwd)
+                for p in raw_list
+            ))
+
+    local_tid: int | None = None
+    if task_id is not None:
+        t_row, _ = _resolve_task_ref(bus, task_id)
+        local_tid = t_row["id"]
+
+    owner_filter: tuple[str, ...] | None
+    if target_owner is not None:
+        t_owner = target_owner if target_owner.startswith("user:") else canonical(bus, check_address(target_owner))
+        if t_owner not in bus.actor_aliases(who):
+            if not (who.startswith("user:") or (force and _actor_is_lead_of(bus, who, t_owner))):
+                raise BusError(
+                    f"cannot release file locks of {t_owner} without --force as its orchestrator or user CLI"
+                )
+        owner_filter = bus.actor_aliases(t_owner)
+    elif lock_id is not None:
+        owner_filter = None
+    elif force and who.startswith("user:"):
+        owner_filter = None
+    else:
+        owner_filter = bus.actor_aliases(who)
+
+    if lock_id is not None:
+        if isinstance(lock_id, bool) or not isinstance(lock_id, int) or lock_id <= 0:
+            raise BusError(f"bad lock_id {lock_id!r}")
+        row = bus.db.execute("SELECT * FROM file_locks WHERE id = ?", (int(lock_id),)).fetchone()
+        if row is None:
+            return {"released": [], "count": 0}
+        owner = row["owner_node"]
+        if owner not in bus.actor_aliases(who):
+            if not (who.startswith("user:") or (force and _actor_is_lead_of(bus, who, owner))):
+                raise BusError(
+                    f"file lock {lock_id} is owned by {owner}, not {who} "
+                    f"(pass force=true as its orchestrator or run from user CLI)"
+                )
+        released = bus.release_file_locks(
+            owner_nodes=owner_filter, repo_root=norm_repo, patterns=norm_patterns,
+            task_id=local_tid, lock_id=int(lock_id),
+        )
+        return {"released": released, "count": len(released)}
+
+    released = bus.release_file_locks(
+        owner_nodes=owner_filter, repo_root=norm_repo, patterns=norm_patterns, task_id=local_tid,
+    )
+    return {"released": released, "count": len(released)}
+
+
+def list_file_locks(bus: Bus, repo_root: str | Path | None = None, owner: str | None = None,
+                    task_id=None, caller_cwd: str | Path | None = None) -> list[dict]:
+    """List active advisory file reservations, optionally filtered by repo_root, owner, or task_id."""
+    from . import file_locks as fl_mod
+    norm_repo = None
+    if repo_root is not None and str(repo_root).strip():
+        norm_repo, _ = fl_mod.resolve_repo_root(repo_root, caller_cwd)
+    owner_c = None
+    if owner is not None and str(owner).strip():
+        raw_o = str(owner).strip()
+        owner_c = raw_o if raw_o.startswith("user:") else canonical(bus, check_address(raw_o))
+    local_tid = None
+    if task_id is not None:
+        t_row, _ = _resolve_task_ref(bus, task_id)
+        local_tid = t_row["id"]
+    return bus.list_file_locks(repo_root=norm_repo, owner_node=owner_c, task_id=local_tid)
+
+
+def _git_snapshot_for_handoff(cwd: str, max_chars: int = 1400) -> str:
+    """Best-effort read-only git status + diff stat for `cwd` (uses GIT_OPTIONAL_LOCKS=0)."""
+    import os
+    import subprocess
+    from . import file_locks as fl_mod
+    if not cwd or not os.path.isdir(cwd):
+        return ""
+    try:
+        if fl_mod.find_git_root(cwd) is None:
+            return ""
+    except BusError:
+        return ""
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    chunks: list[str] = []
+    for args in (
+        ["git", "-C", cwd, "status", "-sb", "--untracked-files=normal"],
+        ["git", "-C", cwd, "diff", "--stat", "HEAD"],
+    ):
+        try:
+            r = subprocess.run(
+                args, stdin=subprocess.DEVNULL, capture_output=True,
+                encoding="utf-8", errors="replace", timeout=3.0, env=env,
+            )
+            txt = (r.stdout or "").strip()
+            if r.returncode == 0 and txt:
+                chunks.append(txt)
+        except (OSError, subprocess.SubprocessError):
+            break
+    if not chunks:
+        return ""
+    combined = "\n\n".join(chunks)
+    if len(combined) > max_chars:
+        combined = combined[: max_chars - len(CUT_MARK)] + CUT_MARK
+    return combined
+
+
+def handoff(bus: Bus, who: str, to: str, title: str | None = None, summary: str = "",
+            context: str = "", cwd: str | Path | None = None, from_task_id=None,
+            paths=None, include_git: bool = True, release_locks: bool = False,
+            deliver=None) -> dict:
+    """Package session summary, workspace/git snapshot, and optional prior task context into a queued task
+    for another CLI session (Claude Code <-> Codex CLI <-> agy)."""
+    import os
+    who_c = caller(bus, who)
+    src_node = bus.node(who_c[1:]) if is_node(who_c) else None
+    src_cli = src_node["kind"] if src_node is not None else (
+        who_c.split(":", 1)[0] if ":" in who_c and not who_c.startswith("user:") else "cli"
+    )
+    src_model = node_model(bus, src_node) if src_node is not None else None
+
+    eff_cwd = (
+        str(Path(cwd).expanduser().resolve())
+        if (cwd is not None and str(cwd).strip())
+        else (_caller_default_cwd(bus, who_c) or os.getcwd())
+    )
+
+    src_task = None
+    prior_report_excerpt = ""
+    if from_task_id is not None:
+        src_task, _ = _resolve_task_ref(bus, from_task_id)
+        rp = src_task.get("report_path")
+        if rp and Path(rp).parent == bus.task_dir(src_task["id"]):
+            try:
+                raw_rep = Path(rp).read_text(encoding="utf-8", errors="replace").strip()
+                prior_report_excerpt = (
+                    raw_rep if len(raw_rep) <= 1800 else raw_rep[: 1800 - len(CUT_MARK)] + CUT_MARK
+                )
+            except OSError:
+                prior_report_excerpt = ""
+
+    clean_title = (title or "").strip()
+    clean_summary = (summary or "").strip()
+    clean_context = (context or "").strip()
+    if not clean_title and not clean_summary and not clean_context and src_task is None:
+        raise BusError("handoff requires a title, --summary, --context, or --task")
+
+    fallback_line = (clean_summary or clean_context).splitlines()[0] if (clean_summary or clean_context) else ""
+    eff_title = (
+        clean_title
+        or (f"Handoff: {src_task['title']}" if src_task is not None else f"Handoff from {who_c}: {fallback_line}")
+    )[:200].strip()
+
+    meta_lines = [
+        "## Handoff Metadata",
+        f"- From: `{who_c}` ({src_cli}{f', {src_model}' if src_model else ''})",
+        f"- Device: `{bus.settings.device_id}`",
+        f"- Working Directory: `{eff_cwd}`",
+    ]
+    if src_task is not None:
+        tref_lbl = src_task.get("global_id") or str(src_task["id"])
+        meta_lines.append(f"- Prior Task: `{tref_lbl}` ({src_task['state']} — {src_task['title']})")
+
+    sections: list[str] = ["\n".join(meta_lines)]
+    if clean_summary:
+        sections.append(f"## Summary\n{clean_summary}")
+    if clean_context:
+        sections.append(f"## Next Steps / Context\n{clean_context}")
+    if src_task is not None:
+        pt_lines = [f"## Prior Task Details", f"- State: `{src_task['state']}`"]
+        if src_task.get("note"):
+            pt_lines.append(f"- Note: {src_task['note'][:800]}")
+        if prior_report_excerpt:
+            pt_lines.append(f"\n### Prior Report Excerpt\n{prior_report_excerpt}")
+        sections.append("\n".join(pt_lines))
+    if include_git:
+        git_snap = _git_snapshot_for_handoff(eff_cwd)
+        if git_snap:
+            sections.append(f"## Git Workspace Snapshot\n```text\n{git_snap}\n```")
+
+    body = "\n\n".join(sections)
+    body_cap = MAX_TASK_BODY_CHARS - 1024
+    if len(body) > body_cap:
+        body = body[: body_cap - len(CUT_MARK)] + CUT_MARK
+
+    created = create_task(bus, who_c, to, eff_title, body, deliver=deliver, paths=paths)
+    released_count = 0
+    if release_locks:
+        from . import file_locks as fl_mod
+        owner_aliases = bus.actor_aliases(who_c)
+        released_ids: set[int] = set()
+        try:
+            h_repo, _ = fl_mod.resolve_repo_root(None, eff_cwd)
+        except BusError:
+            h_repo = None
+        if h_repo:
+            for r_lk in bus.release_file_locks(owner_nodes=owner_aliases, repo_root=h_repo):
+                released_ids.add(r_lk["id"])
+        if src_task is not None:
+            for r_lk in bus.release_file_locks(owner_nodes=owner_aliases, task_id=src_task["id"]):
+                released_ids.add(r_lk["id"])
+        released_count = len(released_ids)
+    assignee_out = created["task"]["assignee"] if isinstance(created.get("task"), dict) else to
+    return {
+        **created,
+        "handoff": {
+            "from": who_c,
+            "source_cli": src_cli,
+            "to": assignee_out,
+            "cwd": eff_cwd,
+            "from_task_id": src_task["id"] if src_task is not None else None,
+            "released_locks": released_count,
+        },
+    }

@@ -175,10 +175,12 @@ agy：代理在 shell 工具中執行 `bus join` 時，也會一併儲存傳送�
 | 工具 | 用途 |
 |---|---|
 | `bus_whoami` | 顯示此工作階段的匯流排位址 |
-| `bus_send` | 傳一則短訊息（最多 4096 字元）給另一個工作階段。傳入 `wake=false`（CLI：`--no-wake`）可留作被動 FYI 放進收件匣，不喚醒閒置中的工作階段 |
+| `bus_send` | 傳一則短訊息（最多 4096 字元）給另一個工作階段。傳入 `wake=false`（CLI：`--no-wake`）可留作被動 FYI 放進收件匣，不喚醒閒置中的工作階段；傳入 `urgent=true`（CLI：`--urgent`）可跳過 `wake_batch_s` 合併視窗立即喚醒 |
 | `bus_inbox` | 列出給此工作階段、尚未確認的訊息。傳入 `ack=true` 可在同一次呼叫中讀取並標為已讀 |
 | `bus_ack` | 把訊息標為已讀 |
 | `file_get` | 取得訊息或任務所提檔案的本機路徑。見[傳送檔案](#傳送檔案) |
+| `file_reserve` | 以 TTL 預約建議性的專案檔案 glob（`patterns`，可選 `task_id`、`exclusive`、`ttl_sec`、`strict`），重疊時回傳警告 |
+| `file_release` | 依 `patterns`、`task_id`、`lock_id` 或 `all=true` 釋放檔案鎖定 |
 | `task_create` | 為另一個工作階段建立任務並喚醒它。可選 `after`：須先完成的任務 id |
 | `task_get` | 讀取一個任務，內嵌最多 4 KB 的 `report` 與 `report_path`。已有報告時預設省略 `body`，傳入 `include_body=true`（CLI：`--full`）可一併回傳。建立者讀取時，相關回報會標為已讀 |
 | `task_list` | 列出任務（預設省略 `body`，只回傳 `body_chars`；傳入 `include_body=true` 可取得完整內容）。`mine=true`：只列你建立、被指派或持有的任務 |
@@ -240,7 +242,9 @@ agy：代理在 shell 工具中執行 `bus join` 時，也會一併儲存傳送�
 bus status                      # 各狀態的數量，以及各狀態最舊的紀錄
 bus task list                   # 預設省略任務內文；加 --full 顯示完整內容
 bus task create codex:<thread> "Add tests" --body-file task.md
-bus send claude:<name> "Please check task 3"
+bus send claude:<name> "Please check task 3"   # 加 --urgent 跳過 wake_batch_s 合併視窗
+bus lock add "agent_bus/*.py" --task 3         # 另有 bus lock ls、bus lock rm --all
+bus handoff @codex-worker --summary "Parser 完成 80%" --context "補完 node C" --task 3 --release-locks
 bus --as claude:<name> inbox    # 給該位址、尚未確認的訊息（加 --ack 一併標為已讀）
 bus --as claude:<name> ack <訊息 id>
 bus file send report.pdf server/@worker   # 另有 bus file get <id>、bus file ls

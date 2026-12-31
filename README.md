@@ -175,10 +175,12 @@ Each worker gets a wake message. It calls `task_claim`, does the work, and calls
 | Tool | Use |
 |---|---|
 | `bus_whoami` | Show this session's bus address |
-| `bus_send` | Send a short message (max 4096 characters) to another session. Pass `wake=false` (CLI: `--no-wake`) to leave a passive FYI in the inbox without waking an idle session |
+| `bus_send` | Send a short message (max 4096 characters) to another session. Pass `wake=false` (CLI: `--no-wake`) to leave a passive FYI in the inbox without waking an idle session, or `urgent=true` (CLI: `--urgent`) to bypass the `wake_batch_s` quiet window |
 | `bus_inbox` | List unacknowledged messages to this session. Pass `ack=true` to read and acknowledge them in one call |
 | `bus_ack` | Mark a message as read |
 | `file_get` | Get the local path of a file that a message or task names. See [Send files](#send-files) |
+| `file_reserve` | Reserve advisory repo-relative file globs with a TTL (`patterns`, optional `task_id`, `exclusive`, `ttl_sec`, `strict`); returns overlapping lock warnings |
+| `file_release` | Release advisory file locks by `patterns`, `task_id`, `lock_id` or `all=true` |
 | `task_create` | Create a task for another session and wake it. Optional `after`: task ids that must be done first |
 | `task_get` | Read one task, including an inline `report` (up to 4 KB) and `report_path`. Omits `body` when a report exists unless `include_body=true` (CLI: `--full`). The creator's read marks reports about it as read |
 | `task_list` | List tasks (`body` is omitted by default, leaving `body_chars`; pass `include_body=true` for full bodies). `mine=true`: only tasks that you created, were given or own |
@@ -240,7 +242,9 @@ The same functions are in the `bus` command (`bus ...`). The default sender is t
 bus status                      # counts by state, oldest record of each state
 bus task list                   # omits task bodies by default; add --full to include them
 bus task create codex:<thread> "Add tests" --body-file task.md
-bus send claude:<name> "Please check task 3"
+bus send claude:<name> "Please check task 3"   # add --urgent to bypass wake_batch_s coalescing
+bus lock add "agent_bus/*.py" --task 3         # also: bus lock ls, bus lock rm --all
+bus handoff @codex-worker --summary "Parser 80% done" --context "Finish node C" --task 3 --release-locks
 bus --as claude:<name> inbox    # unacknowledged messages to that address (add --ack to mark read)
 bus --as claude:<name> ack <message id>
 bus file send report.pdf server/@worker   # also: bus file get <id>, bus file ls

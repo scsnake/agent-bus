@@ -36,6 +36,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--task")
     s.add_argument("--no-wake", dest="wake", action="store_false", default=True,
                    help="store as passive FYI in recipient inbox without waking an idle session")
+    s_urg = s.add_mutually_exclusive_group()
+    s_urg.add_argument("--urgent", dest="urgent", action="store_const", const=True, default=None,
+                       help="bypass wake batching and wake recipient immediately")
+    s_urg.add_argument("--no-urgent", dest="urgent", action="store_const", const=False,
+                       help="coalesce non-urgent wakes within settings.wake_batch_s")
     s.add_argument("--file", action="append", default=[], metavar="PATH", help="send this file too (repeat for more)")
     s = sub.add_parser("inbox", help="unacknowledged messages to --as")
     s.add_argument("--ack", action="store_true", help="mark the returned messages as read")
@@ -127,6 +132,11 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("state", choices=("running", "blocked", "done", "failed"))
     u.add_argument("--note", default="")
     u.add_argument("--report-file", type=Path)
+    u_urg = u.add_mutually_exclusive_group()
+    u_urg.add_argument("--urgent", dest="urgent", action="store_const", const=True, default=None,
+                       help="wake task creator immediately (also sends progress wake for running state)")
+    u_urg.add_argument("--no-urgent", dest="urgent", action="store_const", const=False,
+                       help="coalesce notice within settings.wake_batch_s")
     u.add_argument("--file", action="append", default=[], metavar="PATH", help="send this file too (repeat for more)")
     x = t.add_parser("cancel")
     x.add_argument("id")
@@ -149,6 +159,43 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("id")
     x.add_argument("--to", metavar="DIR", help="an existing folder; a file with the same name there is never replaced")
     f.add_parser("ls", help="files sent and received, newest first")
+
+    lk = sub.add_parser("lock", help="advisory repo file reservations (locks): ls, add, rm").add_subparsers(
+        dest="lcmd", required=True)
+    l_ls = lk.add_parser("ls", help="list active advisory file reservations")
+    l_ls.add_argument("--repo", help="filter by repository root path")
+    l_ls.add_argument("--owner", help="filter by owner node/address")
+    l_ls.add_argument("--task", help="filter by task id")
+    l_add = lk.add_parser("add", help="reserve repo-relative file globs with a TTL")
+    l_add.add_argument("patterns", nargs="+", metavar="PATTERN")
+    l_add.add_argument("--repo", help="repository root path (default: enclosing git root or cwd)")
+    l_add.add_argument("--task", help="associate lock with task id (auto-releases when task ends)")
+    l_add.add_argument("--shared", dest="exclusive", action="store_false", default=True,
+                       help="shared read reservation (default: exclusive)")
+    l_add.add_argument("--ttl", type=float, dest="ttl_sec", help="TTL in seconds (default: settings.file_lock_ttl)")
+    l_add.add_argument("--strict", action="store_true", help="fail instead of warning when an overlapping lock exists")
+    l_rm = lk.add_parser("rm", help="release advisory file reservations")
+    l_rm.add_argument("patterns", nargs="*", metavar="PATTERN")
+    l_rm.add_argument("--id", type=int, dest="lock_id", help="release one lock by numeric id")
+    l_rm.add_argument("--repo", help="repository root path")
+    l_rm.add_argument("--task", help="release locks for this task id")
+    l_rm.add_argument("--owner", help="target owner node/address (requires user CLI or --force as lead)")
+    l_rm.add_argument("--all", dest="release_all", action="store_true", help="release all matching locks")
+    l_rm.add_argument("--force", action="store_true", help="release another worker's lock (orchestrator or user CLI)")
+
+    ho = sub.add_parser("handoff", help="package context, git status, and files into a queued task for another CLI")
+    ho.add_argument("to", help="target @node or <device>/@node (Claude, Codex, or agy)")
+    ho.add_argument("title", nargs="?", help="handoff task title (optional when --summary or --task is given)")
+    ho.add_argument("--summary", default="", help="summary of progress and current state")
+    ho.add_argument("--summary-file", type=Path, help="read summary from a file")
+    ho.add_argument("--context", default="", help="next steps, constraints, or remaining items")
+    ho.add_argument("--cwd", help="workspace directory (default: current directory)")
+    ho.add_argument("--task", dest="from_task", help="link prior task id and include its status/report excerpt")
+    ho.add_argument("--file", action="append", default=[], metavar="PATH", help="attach file(s) to the handoff task")
+    ho.add_argument("--no-git", dest="include_git", action="store_false", default=True,
+                    help="omit git status / diff stat snapshot")
+    ho.add_argument("--release-locks", action="store_true",
+                    help="release caller's active advisory file locks as part of the handoff")
     w = sub.add_parser("sweep", help="run the automatic sweep now (end and delete records past their end time)")
     w.add_argument("--dry-run", action="store_true")
     w.add_argument("--quiet", action="store_true", help="print nothing (for an OS timer)")
@@ -806,7 +853,31 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             out(ops.status(b))
         elif a.cmd == "send":
             out(ops.send_message(b, who, a.to, a.text, task_id=_task_ref(a.task), deliver=deliver, wake=a.wake,
-                                 paths=_cli_files(a.file)))
+                                 paths=_cli_files(a.file), urgent=a.urgent))
+        elif a.cmd == "lock":
+            if a.lcmd == "ls":
+                out(ops.list_file_locks(
+                    b, repo_root=a.repo, owner=a.owner, task_id=_task_ref(a.task), caller_cwd=os.getcwd(),
+                ))
+            elif a.lcmd == "add":
+                out(ops.reserve_files(
+                    b, who, a.patterns, repo_root=a.repo, task_id=_task_ref(a.task),
+                    exclusive=a.exclusive, ttl_sec=a.ttl_sec, strict=a.strict, caller_cwd=os.getcwd(),
+                ))
+            elif a.lcmd == "rm":
+                out(ops.release_files(
+                    b, who, patterns=a.patterns, repo_root=a.repo, task_id=_task_ref(a.task),
+                    lock_id=a.lock_id, target_owner=a.owner, release_all=a.release_all,
+                    force=a.force, caller_cwd=os.getcwd(),
+                ))
+        elif a.cmd == "handoff":
+            summary_txt = a.summary_file.read_text(encoding="utf-8") if a.summary_file else a.summary
+            out(ops.handoff(
+                b, who, a.to, title=a.title, summary=summary_txt, context=a.context,
+                cwd=a.cwd or os.getcwd(), from_task_id=_task_ref(a.from_task),
+                paths=_cli_files(a.file), include_git=a.include_git,
+                release_locks=a.release_locks, deliver=deliver,
+            ))
         elif a.cmd == "file":
             strict_bind = ops.strict_session_binding(b)
             if a.fcmd == "send":
@@ -849,7 +920,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             elif a.tcmd == "update":
                 report = a.report_file.read_text(encoding="utf-8") if a.report_file else None
                 out(ops.update_task(b, who, _task_ref(a.id), a.state, a.note, report, deliver=deliver,
-                                    paths=_cli_files(a.file)))
+                                    paths=_cli_files(a.file), urgent=a.urgent))
             elif a.tcmd == "cancel":
                 out(ops.cancel_task(b, who, _task_ref(a.id), a.note, deliver=deliver))
             elif a.tcmd == "reassign":

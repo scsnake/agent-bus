@@ -41,13 +41,13 @@ def test_p2_01_token_cuts_and_delta_piggybacking(tmp_path, monkeypatch):
     bus = Bus(root=tmp_path / "bus")
     deliver = lambda *a: "ok"
     try:
-        # 1) ME property has no repeated description string across all 15 tools.
+        # 1) ME property has no repeated description string across all 17 tools.
         assert mcp_server.ME == {"me": {"type": "string"}}
         codex_tools = mcp_server.tools_for("codex")
-        assert len(codex_tools) == 15
+        assert len(codex_tools) == 17
         for t in codex_tools:
             assert t["inputSchema"]["properties"]["me"] == {"type": "string"}
-        assert len(json.dumps(codex_tools)) < 4650  # down by >1,200 bytes from ~5,850 bytes
+        assert len(json.dumps(codex_tools)) < 5500
 
         # 2) OLD_SERVER_HINT is omitted when no old servers exist, included when old servers exist, and cached 30s!
         calls = 0

@@ -322,6 +322,9 @@ def make_hub_server(hub_dir: Path, host: str | None = None, port: int | None = N
     """Create a configured HTTPS (or loopback-only HTTP) HubServer ready for serve_forever()."""
     root = Path(hub_dir)
     cfg = json.loads((root / "hub.json").read_text(encoding="utf-8")) if (root / "hub.json").exists() else {}
+    if isinstance(cfg, dict) and "alerts" in cfg:
+        from .. import alerts
+        alerts.validate_alerts_config(cfg.get("alerts"), str(root / "hub.json"))
     bind_host = check_bind_host(host if host is not None else cfg.get("host", "127.0.0.1"),
                                 allow_public=allow_public or bool(cfg.get("allow_public")))
     bind_port = int(port if port is not None else cfg.get("port", 8765))

@@ -47,15 +47,25 @@ INSTRUCTIONS = (
     "- Plain message wake: call bus_inbox(ack=true) to read and ack in one call; reply with bus_send(to, text, task_id?, wake?). Pass wake=false for passive FYIs.\n"
     "- Orchestrator: call task_create(to, title, body, after?), then end your turn immediately; reports wake you.\n"
     "- Files: pass files=[paths in your project] to send; file_get(id) gives the local path of one sent to you.\n"
+    "- Locks: file_reserve(patterns, task_id?) before parallel edits; file_release when done.\n"
     "- Pass me='@your-node' only when identity is unknown (Codex or multi-conversation agy)."
 )
 
 _TOOL_SPECS = [
     ("bus_whoami", "Show this session's bus address and node.", None, ()),
     ("bus_send", "Send message (<=4 KB) to @name or address (wake=false: passive).",
-     {"to": {"type": "string"}, "text": {"type": "string"}, **TASK_ID, "wake": {"type": "boolean"}, **FILES},
+     {"to": {"type": "string"}, "text": {"type": "string"}, **TASK_ID, "wake": {"type": "boolean"},
+      "urgent": {"type": "boolean"}, **FILES},
      ("to", "text")),
     ("file_get", "Local path of a received file by id.", {"id": {"type": "string"}}, ("id",)),
+    ("file_reserve", "Reserve advisory file globs (TTL).",
+     {"patterns": {"type": "array", "items": {"type": "string"}}, "repo_root": {"type": "string"},
+      **TASK_ID, "exclusive": {"type": "boolean"}, "ttl_sec": {"type": "number"}, "strict": {"type": "boolean"}},
+     ("patterns",)),
+    ("file_release", "Release advisory file locks.",
+     {"patterns": {"type": "array", "items": {"type": "string"}}, "repo_root": {"type": "string"},
+      **TASK_ID, "lock_id": {"type": "integer"}, "all": {"type": "boolean"}, "force": {"type": "boolean"}},
+     ()),
     ("bus_inbox", "List unread messages (ack=true reads+acks).", {"ack": {"type": "boolean"}}, ()),
     ("bus_ack", "Mark one message read.", {"message_id": {"type": "string"}}, ("message_id",)),
     ("task_create", "Create task and wake worker (after: dep task ids).",
@@ -67,7 +77,8 @@ _TOOL_SPECS = [
      {"state": {"type": "string"}, "mine": {"type": "boolean"}, "include_body": {"type": "boolean"}}, ()),
     ("task_claim", "Claim queued task, return body, and ack wake.", TASK_ID, ("task_id",)),
     ("task_update", "Update task: state=running|blocked|done|failed, note, report.",
-     {**TASK_ID, "state": {"type": "string"}, "note": {"type": "string"}, "report": {"type": "string"}, **FILES},
+     {**TASK_ID, "state": {"type": "string"}, "note": {"type": "string"}, "report": {"type": "string"},
+      "urgent": {"type": "boolean"}, **FILES},
      ("task_id", "state")),
     ("task_cancel", "Cancel task you created and notify worker.", {**TASK_ID, "note": {"type": "string"}},
      ("task_id",)),
@@ -869,12 +880,24 @@ class Server:
             try:
                 while True:
                     try:
+                        wait_s = settings.sweep_every
+                        if settings.wake_batch_s > 0:
+                            wait_s = min(wait_s, max(1.0, float(settings.wake_batch_s)))
                         with self.sweeping:
                             if not ops.daemon_lock_active(bus):
                                 maybe_sweep(bus, deliver=self.deliver)
+                            else:
+                                ops.flush_wake_batches(bus, deliver=self.deliver)
+                            next_due = ops.next_wake_batch_due(bus)
+                            if next_due is not None:
+                                wait_s = min(wait_s, max(0.2, next_due - bus.now()))
                     except Exception as e:  # never stop the timer
+                        wait_s = (
+                            min(settings.sweep_every, max(1.0, float(settings.wake_batch_s)))
+                            if settings.wake_batch_s > 0 else settings.sweep_every
+                        )
                         bus.log("timer_error", agent=self.agent, error=str(e)[:300])
-                    if self.stop.wait(settings.sweep_every):
+                    if self.stop.wait(wait_s):
                         break
             finally:
                 bus.close()
@@ -1165,12 +1188,26 @@ class Server:
                     "node": {k: node[k] for k in ("name", "role", "lead", "label")} if node else None}
         if name == "bus_send":
             wake = True if args.get("wake") is None else bool(args["wake"])
+            urg = None if args.get("urgent") is None else bool(args["urgent"])
             return ops.send_message(b, me, args["to"], args["text"], task_id=args.get("task_id"), deliver=d, wake=wake,
-                                    paths=self.outgoing(args.get("files"), me=me))
+                                    paths=self.outgoing(args.get("files"), me=me), urgent=urg)
         if name == "file_get":
             return ops.get_file(b, self.reader(me, native), args["id"], native, strict_bind,
                                 lambda: (tx_guard(), self.reader(me, native))[1],
                                 tx_guard)
+        if name == "file_reserve":
+            excl = True if args.get("exclusive") is None else bool(args["exclusive"])
+            return ops.reserve_files(
+                b, me, args["patterns"], repo_root=args.get("repo_root"),
+                task_id=args.get("task_id"), exclusive=excl,
+                ttl_sec=args.get("ttl_sec"), strict=bool(args.get("strict")),
+            )
+        if name == "file_release":
+            return ops.release_files(
+                b, me, patterns=args.get("patterns"), repo_root=args.get("repo_root"),
+                task_id=args.get("task_id"), lock_id=args.get("lock_id"),
+                release_all=bool(args.get("all")), force=bool(args.get("force")),
+            )
         if name == "bus_inbox":
             with b.tx():
                 tx_guard()
@@ -1194,14 +1231,18 @@ class Server:
         if name == "task_claim":
             return ops.claim_task(b, me, args["task_id"])
         if name == "task_update":
+            urg = None if args.get("urgent") is None else bool(args["urgent"])
             return ops.update_task(b, me, args["task_id"], args["state"], args.get("note", ""), args.get("report"), deliver=d,
-                                   paths=self.outgoing(args.get("files"), me=me))
+                                   paths=self.outgoing(args.get("files"), me=me), urgent=urg)
         if name == "task_cancel":
             return ops.cancel_task(b, me, args["task_id"], args.get("note", ""), deliver=d)
         if name == "bus_list":
             out = {"nodes": [{k: n[k] for k in ("address", "kind", "role", "lead", "label", "state", "model",
                                                 "cwd", "open_tasks")} for n in ops.list_nodes(b)],
                    "not_joined": ops.unjoined(b)}
+            active_locks = ops.list_file_locks(b)
+            if active_locks:
+                out["file_locks"] = active_locks
             if b.settings.cross_device:
                 out["remote_sessions"] = ops.list_remote_sessions(b)
             return out

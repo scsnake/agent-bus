@@ -1310,7 +1310,8 @@ def detect_identity(agent: str, bus: Bus | None = None) -> str | None:
 
 def queue_message(bus: Bus, sender: str, recipient: str, text: str, task_id=None, cut: bool = False,
                   state: str = "queued", expected_native: str | None = None,
-                  task_ref: str | None = None) -> dict:
+                  task_ref: str | None = None, urgent: bool = True,
+                  wake_after: float | None = None, notice: bool = False) -> dict:
     """Record a message (state 'queued' or 'passive'), with no delivery yet. Can run inside bus.tx().
 
     cut=True: shorten the text to fit the message limit. Used for notices that the bus makes after a
@@ -1326,7 +1327,8 @@ def queue_message(bus: Bus, sender: str, recipient: str, text: str, task_id=None
             raise BusError(f"message too long ({len(text)} > {MAX_MESSAGE_CHARS} chars): put it in a task report")
         text = text[:MAX_MESSAGE_CHARS - len(CUT_MARK)] + CUT_MARK
     return bus.add_message(sender, recipient, head + text, task_id, limit=MAX_MESSAGE_CHARS + len(head),
-                           state=state, expected_native=expected_native, task_ref=task_ref)
+                           state=state, expected_native=expected_native, task_ref=task_ref,
+                           urgent=urgent, wake_after=wake_after, notice=notice)
 
 
 def attempt(bus: Bus, m: dict, deliver=None) -> dict:
@@ -1388,3 +1390,233 @@ def send(bus: Bus, sender: str, recipient: str, text: str, task_id=None, deliver
 def redeliver(bus: Bus, m: dict, deliver=None) -> dict:
     """Try a queued message again (called by the sweep with the row it read). Same body, same id."""
     return attempt(bus, m, deliver)
+
+
+def batch_pointer_text(senders: list[str], recipient: str, msg_ids: list[str],
+                       task_refs: list[str], *, include_me_hint: bool = True) -> str:
+    """Pointer-mode coalesced wake text: contains only counts, IDs, and addresses (never user text)."""
+    sender_lbl = senders[0] if len(senders) == 1 else "bus"
+    head = header(sender_lbl, task_refs[0] if len(task_refs) == 1 else None)
+    t_part = f" (tasks {', '.join(task_refs[:6])})" if len(task_refs) > 1 else ""
+    tail = (
+        f" Your address is {recipient}: pass it as `me` if a tool shows you as unknown."
+        if include_me_hint
+        else f" Your address is {recipient}."
+    )
+    return (
+        f"{head} {len(msg_ids)} messages wait for you on agent-bus{t_part}. "
+        f"Call bus_inbox(ack=true) to read and ack them, then do what they ask.{tail}"
+    )
+
+
+def coalesced_wake_body(msgs: list[dict], recipient: str, *, include_me_hint: bool = True) -> tuple[str, str]:
+    """Build `(combined_body, batch_sender)` for a coalesced wake of 2+ messages to `recipient`."""
+    senders = list(dict.fromkeys(m["sender"] for m in msgs))
+    batch_sender = senders[0] if len(senders) == 1 else "bus"
+    trefs = list(dict.fromkeys(
+        str(m.get("task_ref") or m["task_id"])
+        for m in msgs
+        if (m.get("task_ref") or m["task_id"]) is not None
+    ))
+    prefix = (
+        f"[bus from {batch_sender}] {len(msgs)} coalesced messages wait in your inbox "
+        f"(call bus_inbox(ack=true) to ack all):\n"
+    )
+    joined = "\n---\n".join(m["body"] for m in msgs)
+    if len(prefix) + len(joined) <= MAX_MESSAGE_CHARS:
+        return prefix + joined, batch_sender
+    return (
+        batch_pointer_text(
+            senders, recipient, [m["id"] for m in msgs], trefs, include_me_hint=include_me_hint,
+        ),
+        batch_sender,
+    )
+
+
+def deliver_batch_raw(bus: Bus, recipient: str, msgs: list[dict],
+                      resolved_target: tuple[str, str] | None = None) -> str:
+    """Deliver a coalesced wake of 2+ unbound messages to `recipient` via its CLI adapter."""
+    if resolved_target is not None:
+        t_kind, t_native = resolved_target
+        needs_me = t_kind != "claude"
+        adapter = adapters.get(t_kind)
+    else:
+        needs_me = recipient_needs_me(bus, recipient)
+        node = resolve_node(bus, recipient) if is_node(recipient) else None
+        t_native = node["native_id"] if node else None
+        adapter = adapters.get(node["kind"] if node else split_address(recipient)[0])
+    senders = list(dict.fromkeys(m["sender"] for m in msgs))
+    trefs = list(dict.fromkeys(
+        str(m.get("task_ref") or m["task_id"])
+        for m in msgs
+        if (m.get("task_ref") or m["task_id"]) is not None
+    ))
+    pointer_mode = bool(adapter.ARGV_TEXT and (bus.settings.argv_text == "pointer"))
+    if pointer_mode:
+        text = batch_pointer_text(
+            senders, recipient, [m["id"] for m in msgs], trefs, include_me_hint=needs_me,
+        )
+        batch_sender = senders[0] if len(senders) == 1 else "bus"
+    else:
+        text, batch_sender = coalesced_wake_body(msgs, recipient, include_me_hint=needs_me)
+    if t_native is not None:
+        return adapter.send_native(bus, t_native, text, batch_sender)
+    return adapter.send(bus, split_address(recipient)[1], text, batch_sender)
+
+
+def deliver_coalesced_list(bus: Bus, msgs: list[dict], deliver=None, gate=None) -> list[dict]:
+    """Deliver a list of newly-queued messages, coalescing 2+ unbound non-urgent messages per recipient."""
+    out: list[dict] = []
+    batch_enabled = float(bus.settings.wake_batch_s) > 0
+    grouped_nonurgent: dict[str, list[dict]] = {}
+    ordered_items: list[tuple[str, object]] = []
+    for m in msgs:
+        if batch_enabled and not m.get("expected_native") and not m.get("urgent", 1):
+            rcpt = m["recipient"]
+            if rcpt not in grouped_nonurgent:
+                grouped_nonurgent[rcpt] = []
+                ordered_items.append(("batch", rcpt))
+            grouped_nonurgent[rcpt].append(m)
+        else:
+            ordered_items.append(("single", m))
+    for kind, item in ordered_items:
+        if gate is not None and not gate():
+            bus.log("pull_deliver_stopped", why="lock lost")
+            break
+        if kind == "single":
+            out.append(attempt(bus, item, deliver))
+        else:
+            rcpt = item
+            group = grouped_nonurgent[rcpt]
+            if len(group) == 1:
+                out.append(attempt(bus, group[0], deliver))
+                continue
+            claimed, target_native = bus.claim_batch_attempts(group, with_target=True)
+            if not claimed:
+                continue
+            if len(claimed) == 1:
+                out.append(_deliver_already_claimed_single(bus, claimed[0], deliver, resolved_target=target_native))
+                continue
+            mids = [x["id"] for x in claimed]
+            try:
+                if deliver is not None:
+                    include_me = (target_native[0] != "claude") if target_native else recipient_needs_me(bus, rcpt)
+                    body, batch_sender = coalesced_wake_body(
+                        claimed, rcpt, include_me_hint=include_me,
+                    )
+                    deliver(rcpt, body, batch_sender)
+                else:
+                    deliver_batch_raw(bus, rcpt, claimed, resolved_target=target_native)
+            except Exception as e:
+                try:
+                    bus.mark_failed_many(mids, str(e))
+                except sqlite3.Error:
+                    pass
+                bus.log("deliver_batch", ids=mids, to=rcpt, count=len(mids), ok=False, error=str(e)[:300])
+                continue
+            for _ in range(3):
+                try:
+                    bus.mark_delivered_many(mids)
+                    bus.log("deliver_batch", ids=mids, to=rcpt, count=len(mids), ok=True)
+                    break
+                except sqlite3.OperationalError as e:
+                    err = e
+            else:
+                bus.log("delivered_not_saved", ids=mids, to=rcpt, error=str(err)[:200])
+            out.extend(bus.message(mid) for mid in mids)
+    return out
+
+
+def _deliver_already_claimed_single(bus: Bus, row: dict, deliver=None,
+                                    resolved_target: tuple[str, str] | None = None) -> dict:
+    """Deliver a single message whose attempt counter was already claimed by `claim_batch_attempts`."""
+    tref = row.get("task_ref") or row["task_id"]
+    if deliver is not None:
+        fn = deliver
+    elif resolved_target is not None:
+        t_kind, t_native = resolved_target
+        adapter = adapters.get(t_kind)
+        use_ptr = bool(adapter.ARGV_TEXT and (bus.settings.argv_text == "pointer"))
+        txt = (
+            pointer_text(row["sender"], row["recipient"], row["id"], tref,
+                         action=pointer_kind(row["body"], tref), include_me_hint=(t_kind != "claude"))
+            if use_ptr else row["body"]
+        )
+        fn = lambda _rcpt, _body, snd: adapter.send_native(bus, t_native, txt, snd)
+    else:
+        fn = (
+            lambda rcpt, body, snd: deliver_raw(
+                bus, rcpt, body, snd, msg_id=row["id"], task_id=tref,
+                expected_native=row.get("expected_native"),
+            )
+        )
+    try:
+        fn(row["recipient"], row["body"], row["sender"])
+    except Exception as e:
+        try:
+            bus.mark_failed_attempt(row["id"], str(e))
+        except sqlite3.Error:
+            pass
+        bus.log("deliver", id=row["id"], to=row["recipient"], ok=False, retry=row["attempts"] > 1, error=str(e)[:300])
+        return bus.message(row["id"])
+    for _ in range(3):
+        try:
+            bus.mark_delivered(row["id"])
+            bus.log("deliver", id=row["id"], to=row["recipient"], ok=True, retry=row["attempts"] > 1)
+            break
+        except sqlite3.OperationalError as e:
+            err = e
+    else:
+        bus.log("delivered_not_saved", id=row["id"], to=row["recipient"], error=str(err)[:200])
+    return bus.message(row["id"])
+
+
+def flush_wake_batches(bus: Bus, deliver=None, *, recipient: str | None = None,
+                       force: bool = False, gate=None) -> list[dict]:
+    """Flush due quiet-window wake batches, coalescing 2+ queued messages per recipient into one wake."""
+    batches = bus.due_wake_batches(recipient=recipient, force=force)
+    results: list[dict] = []
+    for rcpt, msgs in batches.items():
+        if gate is not None and not gate():
+            bus.log("wake_batch_stopped", why="lock lost", to=rcpt)
+            break
+        if len(msgs) == 1:
+            r = attempt(bus, msgs[0], deliver)
+            results.append({"recipient": rcpt, "count": 1, "ids": [msgs[0]["id"]], "state": r["state"]})
+            continue
+        claimed, target_native = bus.claim_batch_attempts(msgs, with_target=True)
+        if not claimed:
+            continue
+        if len(claimed) == 1:
+            r = _deliver_already_claimed_single(bus, claimed[0], deliver, resolved_target=target_native)
+            results.append({"recipient": rcpt, "count": 1, "ids": [claimed[0]["id"]], "state": r["state"]})
+            continue
+        mids = [m["id"] for m in claimed]
+        try:
+            if deliver is not None:
+                include_me = (target_native[0] != "claude") if target_native else recipient_needs_me(bus, rcpt)
+                body, batch_sender = coalesced_wake_body(
+                    claimed, rcpt, include_me_hint=include_me,
+                )
+                deliver(rcpt, body, batch_sender)
+            else:
+                deliver_batch_raw(bus, rcpt, claimed, resolved_target=target_native)
+        except Exception as e:
+            try:
+                bus.mark_failed_many(mids, str(e))
+            except sqlite3.Error:
+                pass
+            bus.log("deliver_batch", ids=mids, to=rcpt, count=len(mids), ok=False, error=str(e)[:300])
+            results.append({"recipient": rcpt, "count": len(mids), "ids": mids, "state": "queued"})
+            continue
+        for _ in range(3):
+            try:
+                bus.mark_delivered_many(mids)
+                bus.log("deliver_batch", ids=mids, to=rcpt, count=len(mids), ok=True)
+                break
+            except sqlite3.OperationalError as e:
+                err = e
+        else:
+            bus.log("delivered_not_saved", ids=mids, to=rcpt, error=str(err)[:200])
+        results.append({"recipient": rcpt, "count": len(mids), "ids": mids, "state": "delivered"})
+    return results
