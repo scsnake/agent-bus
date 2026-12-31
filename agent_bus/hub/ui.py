@@ -651,6 +651,7 @@ _HTML_TEMPLATE = """<!doctype html>
 
     html {
       scroll-padding-top: calc(4.25rem + env(safe-area-inset-top, 0px));
+      overflow-anchor: auto;
     }
 
     body {
@@ -746,6 +747,7 @@ _HTML_TEMPLATE = """<!doctype html>
       padding-left: max(0.9rem, env(safe-area-inset-left, 0px));
       padding-right: max(0.9rem, env(safe-area-inset-right, 0px));
       display: grid;
+      align-content: start;
       gap: 1rem;
     }
 
@@ -1064,8 +1066,21 @@ _HTML_TEMPLATE = """<!doctype html>
   <script>
     (() => {
       const POLL_MS = 10000;
+      const FETCH_TIMEOUT_MS = 8000;
+      const SCROLL_END_FALLBACK_MS = 250;
       let activeFilter = "all";
       let lastSnapshot = null;
+      let lastRenderSig = null;
+      let pendingSnapshot = null;
+      let pendingForce = false;
+      let inFlightCtrl = null;
+      let reqSeq = 0;
+      const scrollingTargets = new Map();
+      let isTouching = false;
+      let restoreRafId = null;
+      let ignoreScrollUntil = 0;
+      let ignoreScrollX = 0;
+      let ignoreScrollY = 0;
 
       function el(tag, cls, text) {
         const node = document.createElement(tag);
@@ -1096,9 +1111,113 @@ _HTML_TEMPLATE = """<!doctype html>
         return el("span", tone ? "badge " + tone : "badge", label || "unknown");
       }
 
+      function makeRelTimeNode(ts, nowSec, prefix, deviceId, taskKey) {
+        const span = el("span", "", (prefix || "") + relTime(ts, nowSec));
+        span.dataset.ts = String(ts || "");
+        if (prefix) span.dataset.tsPrefix = prefix;
+        if (deviceId) span.dataset.deviceTs = deviceId;
+        if (taskKey) span.dataset.taskTs = taskKey;
+        return span;
+      }
+
+      function normalizeTaskRow(t) {
+        return {
+          id: t.global_id || t.id || "",
+          state: t.state || "",
+          title: t.title || "",
+          worker: t.owner || t.assignee || "",
+          note: t.note || "",
+          has_updated_at: Boolean(t.updated_at),
+        };
+      }
+
+      function snapshotSignature(snap) {
+        const normDevices = (snap.devices || []).map((d) => ({
+          device_id: d.device_id,
+          tier: d.tier,
+          online: d.online,
+          has_heartbeat: Boolean(d.updated_at),
+          sessions: d.sessions || [],
+        }));
+        const tasks = snap.tasks || {};
+        return JSON.stringify({
+          hub_device: snap.hub_device || "hub",
+          viewer_device: snap.viewer_device || "?",
+          viewer_tier: snap.viewer_tier || "owner",
+          counts: snap.counts || {},
+          teams: snap.teams || [],
+          devices: normDevices,
+          tasks: {
+            attention: (tasks.attention || []).map(normalizeTaskRow),
+            open: (tasks.open || []).map(normalizeTaskRow),
+            recent_closed: (tasks.recent_closed || []).map(normalizeTaskRow),
+          },
+        });
+      }
+
+      function getActiveSelection() {
+        try {
+          const sel = window.getSelection && window.getSelection();
+          if (sel && sel.type === "Range" && sel.toString().length > 0) return sel;
+        } catch (_) {}
+        return null;
+      }
+
+      function hasTextSelection() {
+        return Boolean(getActiveSelection());
+      }
+
+      function nodeInSelection(sel, node) {
+        if (!sel || !node) return false;
+        try {
+          return typeof sel.containsNode === "function" && sel.containsNode(node, true);
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function updateHeader(snap, nowSec) {
+        const sel = getActiveSelection();
+        const headingEl = document.getElementById("hub-heading");
+        if (headingEl && !nodeInSelection(sel, headingEl)) {
+          headingEl.textContent = "agent-bus Hub (" + (snap.hub_device || "hub") + ")";
+        }
+        const metaEl = document.getElementById("hub-meta");
+        if (metaEl && !nodeInSelection(sel, metaEl)) {
+          metaEl.textContent =
+            "viewer: " + (snap.viewer_device || "?") + " (" + (snap.viewer_tier || "owner") + ") · updated " +
+            new Date(nowSec * 1000).toLocaleTimeString();
+        }
+      }
+
+      function updateRelativeTimes(snap, nowSec) {
+        const devTs = new Map();
+        for (const d of (snap.devices || [])) {
+          if (d && d.device_id) devTs.set(d.device_id, d.updated_at || "");
+        }
+        const taskTs = new Map();
+        const tasks = snap.tasks || {};
+        for (const bucket of ["attention", "open", "recent_closed"]) {
+          for (const t of (tasks[bucket] || [])) {
+            if (t) taskTs.set(bucket + ":" + (t.global_id || t.id || ""), t.updated_at || "");
+          }
+        }
+        const sel = getActiveSelection();
+        for (const node of document.querySelectorAll("[data-ts]")) {
+          if (nodeInSelection(sel, node)) continue;
+          if (node.dataset.deviceTs && devTs.has(node.dataset.deviceTs)) {
+            node.dataset.ts = String(devTs.get(node.dataset.deviceTs));
+          } else if (node.dataset.taskTs && taskTs.has(node.dataset.taskTs)) {
+            node.dataset.ts = String(taskTs.get(node.dataset.taskTs));
+          }
+          const prefix = node.dataset.tsPrefix || "";
+          node.textContent = prefix + relTime(node.dataset.ts, nowSec);
+        }
+      }
+
       function renderKpis(counts) {
         const grid = document.getElementById("kpi-grid");
-        grid.replaceChildren();
+        const frag = document.createDocumentFragment();
         const items = [
           ["Devices Online", counts.devices_online + " / " + counts.devices_total, false],
           ["Active Agents", counts.sessions, false],
@@ -1111,15 +1230,17 @@ _HTML_TEMPLATE = """<!doctype html>
         for (const [label, val, isAlert] of items) {
           const card = el("div", isAlert ? "kpi alert" : "kpi");
           card.append(el("div", "kpi-label", label), el("div", "kpi-val", val));
-          grid.append(card);
+          frag.append(card);
         }
+        grid.replaceChildren(frag);
       }
 
-      function renderTaskTable(wrapperId, captionId, captionText, rows, emptyMsg, nowSec) {
+      function renderTaskTable(bucket, wrapperId, captionId, captionText, rows, emptyMsg, nowSec) {
         const wrap = document.getElementById(wrapperId);
-        wrap.replaceChildren();
+        const frag = document.createDocumentFragment();
         if (!rows || rows.length === 0) {
-          wrap.append(el("p", "empty", emptyMsg));
+          frag.append(el("p", "empty", emptyMsg));
+          wrap.replaceChildren(frag);
           return;
         }
         const table = el("table");
@@ -1148,21 +1269,24 @@ _HTML_TEMPLATE = """<!doctype html>
           tdWorker.append(el("code", "", t.owner || t.assignee || "-"));
 
           const tdNote = el("td", "", t.note || "-");
-          const tdUpd = el("td", "", relTime(t.updated_at, nowSec));
+          const tdUpd = el("td");
+          tdUpd.append(makeRelTimeNode(t.updated_at, nowSec, "", "", bucket + ":" + (t.global_id || t.id || "")));
 
           tr.append(th, tdState, tdTitle, tdWorker, tdNote, tdUpd);
           tbody.append(tr);
         }
         table.append(cap, thead, tbody);
-        wrap.append(table);
+        frag.append(table);
+        wrap.replaceChildren(frag);
       }
 
       function renderTeams(teams) {
         const grid = document.getElementById("grid-teams");
-        grid.replaceChildren();
+        const frag = document.createDocumentFragment();
         document.getElementById("count-teams").textContent = String((teams || []).length);
         if (!teams || teams.length === 0) {
-          grid.append(el("p", "empty", "No active teams."));
+          frag.append(el("p", "empty", "No active teams."));
+          grid.replaceChildren(frag);
           return;
         }
         for (const tm of teams) {
@@ -1193,16 +1317,18 @@ _HTML_TEMPLATE = """<!doctype html>
             ul.append(li);
           }
           card.append(ul);
-          grid.append(card);
+          frag.append(card);
         }
+        grid.replaceChildren(frag);
       }
 
       function renderDevices(devices, nowSec) {
         const grid = document.getElementById("grid-devices");
-        grid.replaceChildren();
+        const frag = document.createDocumentFragment();
         document.getElementById("count-devices").textContent = String((devices || []).length);
         if (!devices || devices.length === 0) {
-          grid.append(el("p", "empty", "No registered devices visible."));
+          frag.append(el("p", "empty", "No registered devices visible."));
+          grid.replaceChildren(frag);
           return;
         }
         for (const d of devices) {
@@ -1210,9 +1336,16 @@ _HTML_TEMPLATE = """<!doctype html>
           const head = el("div", "subcard-head");
           const left = el("div");
           left.append(el("strong", "", d.device_id));
-          const sub = [d.tier ? "tier: " + d.tier : "", d.updated_at ? "seen " + relTime(d.updated_at, nowSec) : "no heartbeat"]
-            .filter(Boolean).join(" · ");
-          left.append(el("div", "session-meta", sub));
+          const metaEl = el("div", "session-meta");
+          if (d.tier) {
+            metaEl.append(document.createTextNode("tier: " + d.tier + " · "));
+          }
+          if (d.updated_at) {
+            metaEl.append(makeRelTimeNode(d.updated_at, nowSec, "seen ", d.device_id, ""));
+          } else {
+            metaEl.append(document.createTextNode("no heartbeat"));
+          }
+          left.append(metaEl);
           head.append(left, makeBadge(d.online ? "online" : "offline", d.online ? "ok" : ""));
           card.append(head);
 
@@ -1235,8 +1368,9 @@ _HTML_TEMPLATE = """<!doctype html>
             }
             card.append(ul);
           }
-          grid.append(card);
+          frag.append(card);
         }
+        grid.replaceChildren(frag);
       }
 
       function applyFilter(section) {
@@ -1257,14 +1391,74 @@ _HTML_TEMPLATE = """<!doctype html>
         }
       }
 
-      function render(snap) {
+      function captureScrollAnchors() {
+        const topbar = document.querySelector(".topbar");
+        const topbarBottom = topbar ? topbar.getBoundingClientRect().bottom : 0;
+        const anchors = [];
+        for (const panel of document.querySelectorAll("section.panel")) {
+          if (panel.hidden) continue;
+          const rect = panel.getBoundingClientRect();
+          if (rect.bottom > topbarBottom) {
+            anchors.push({ el: panel, top: rect.top });
+          }
+        }
+        return anchors;
+      }
+
+      function computeTargetScrollY(anchors, fallbackY) {
+        if (anchors && anchors.length > 0) {
+          for (const anchor of anchors) {
+            if (anchor && anchor.el && !anchor.el.hidden) {
+              const newTop = anchor.el.getBoundingClientRect().top;
+              return Math.max(0, Math.round(window.scrollY + (newTop - anchor.top)));
+            }
+          }
+        }
+        return fallbackY;
+      }
+
+      function isAnyScrolling() {
+        return scrollingTargets.size > 0;
+      }
+
+      function restoreWindowScroll(x, y) {
+        if (Math.abs(window.scrollX - x) <= 1 && Math.abs(window.scrollY - y) <= 1) return;
+        ignoreScrollUntil = Date.now() + 80;
+        ignoreScrollX = x;
+        ignoreScrollY = y;
+        try {
+          window.scrollTo({ left: x, top: y, behavior: "instant" });
+        } catch (_) {
+          window.scrollTo(x, y);
+        }
+      }
+
+      function render(snap, preserveScroll) {
         if (!snap || typeof snap !== "object") return;
         lastSnapshot = snap;
         const nowSec = snap.generated_at || (Date.now() / 1000);
-        document.getElementById("hub-heading").textContent = "agent-bus Hub (" + (snap.hub_device || "hub") + ")";
-        document.getElementById("hub-meta").textContent =
-          "viewer: " + (snap.viewer_device || "?") + " (" + (snap.viewer_tier || "owner") + ") · updated " +
-          new Date(nowSec * 1000).toLocaleTimeString();
+        updateHeader(snap, nowSec);
+
+        const sig = snapshotSignature(snap);
+        if (sig === lastRenderSig) {
+          updateRelativeTimes(snap, nowSec);
+          return;
+        }
+
+        const mainEl = document.querySelector("main");
+        const savedX = window.scrollX;
+        const savedY = window.scrollY;
+        const anchors = (preserveScroll && savedY > 0) ? captureScrollAnchors() : [];
+        const tableScrolls = [];
+        if (preserveScroll) {
+          for (const wrap of document.querySelectorAll(".table-wrapper")) {
+            tableScrolls.push([wrap, wrap.scrollLeft, wrap.scrollTop]);
+          }
+          if (mainEl && savedY > 0) {
+            const h = Math.ceil(mainEl.getBoundingClientRect().height);
+            if (h > 0) mainEl.style.minBlockSize = h + "px";
+          }
+        }
 
         renderKpis(snap.counts || {});
         const tasks = snap.tasks || {};
@@ -1278,26 +1472,73 @@ _HTML_TEMPLATE = """<!doctype html>
         document.getElementById("count-open").textContent = String(opn.length);
         document.getElementById("count-closed").textContent = String(cls.length);
 
-        renderTaskTable("wrap-attention", "cap-attention", "Blocked, orphaned, and failed tasks",
+        renderTaskTable("attention", "wrap-attention", "cap-attention", "Blocked, orphaned, and failed tasks",
           att, "No blocked, orphaned, or recently failed tasks.", nowSec);
         renderTeams(snap.teams || []);
         renderDevices(snap.devices || [], nowSec);
-        renderTaskTable("wrap-open", "cap-open", "Open tasks across devices",
+        renderTaskTable("open", "wrap-open", "cap-open", "Open tasks across devices",
           opn, "No open tasks.", nowSec);
-        renderTaskTable("wrap-closed", "cap-closed", "Tasks closed in the last 24 hours",
+        renderTaskTable("recent_closed", "wrap-closed", "cap-closed", "Tasks closed in the last 24 hours",
           cls, "No tasks closed in the last 24 hours.", nowSec);
         applyFilter(activeFilter);
+        lastRenderSig = sig;
+
+        if (preserveScroll) {
+          for (const [wrap, sl, st] of tableScrolls) {
+            wrap.scrollLeft = sl;
+            wrap.scrollTop = st;
+          }
+          if (savedY > 0) {
+            const targetY = computeTargetScrollY(anchors, savedY);
+            restoreWindowScroll(savedX, targetY);
+            if (restoreRafId !== null) cancelAnimationFrame(restoreRafId);
+            restoreRafId = requestAnimationFrame(() => {
+              restoreRafId = null;
+              if (mainEl) mainEl.style.minBlockSize = "";
+              if (!isAnyScrolling() && !isTouching) {
+                restoreWindowScroll(savedX, computeTargetScrollY(anchors, targetY));
+              }
+            });
+          } else if (mainEl) {
+            mainEl.style.minBlockSize = "";
+          }
+        }
       }
 
-      async function refreshNow() {
+      function flushPending() {
+        if (!pendingSnapshot || isAnyScrolling() || isTouching) return;
+        if (!pendingForce && hasTextSelection()) {
+          const nowSec = pendingSnapshot.generated_at || (Date.now() / 1000);
+          updateHeader(pendingSnapshot, nowSec);
+          updateRelativeTimes(pendingSnapshot, nowSec);
+          return;
+        }
+        const next = pendingSnapshot;
+        pendingSnapshot = null;
+        pendingForce = false;
+        render(next, true);
+      }
+
+      async function refreshNow(force) {
+        if (inFlightCtrl) {
+          if (!force) return;
+          try { inFlightCtrl.abort(); } catch (_) {}
+        }
+        const mySeq = ++reqSeq;
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        inFlightCtrl = ctrl || { abort() {} };
+        const timeoutId = ctrl ? setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS) : null;
         const banner = document.getElementById("error-banner");
         try {
-          const resp = await fetch("/api/status", {
+          const fetchOpts = {
             method: "GET",
             credentials: "same-origin",
             cache: "no-store",
             headers: { "Accept": "application/json" }
-          });
+          };
+          if (ctrl) fetchOpts.signal = ctrl.signal;
+          const resp = await fetch("/api/status", fetchOpts);
+          if (mySeq !== reqSeq) return;
           if (!resp.ok) {
             banner.textContent = resp.status === 401
               ? "Session unauthorized (401). Reload the page to sign in again."
@@ -1306,29 +1547,88 @@ _HTML_TEMPLATE = """<!doctype html>
             return;
           }
           const data = await resp.json();
-          banner.hidden = true;
-          render(data);
+          if (mySeq !== reqSeq) return;
+          if (!banner.hidden) banner.hidden = true;
+          if (isAnyScrolling() || isTouching || (!force && hasTextSelection())) {
+            pendingSnapshot = data;
+            pendingForce = pendingForce || Boolean(force);
+            if (!isAnyScrolling() && !isTouching) {
+              const nowSec = data.generated_at || (Date.now() / 1000);
+              updateHeader(data, nowSec);
+              updateRelativeTimes(data, nowSec);
+            }
+            return;
+          }
+          pendingSnapshot = null;
+          pendingForce = false;
+          render(data, true);
         } catch (err) {
-          banner.textContent = "Network error while refreshing /api/status.";
+          if (mySeq !== reqSeq) return;
+          banner.textContent = (err && err.name === "AbortError")
+            ? "Status refresh timed out. Retrying automatically."
+            : "Network error while refreshing /api/status.";
           banner.hidden = false;
+        } finally {
+          if (timeoutId !== null) clearTimeout(timeoutId);
+          if (mySeq === reqSeq) inFlightCtrl = null;
         }
       }
+
+      function scrollTargetKey(ev) {
+        return (ev && ev.target) ? ev.target : document;
+      }
+
+      function clearScrollTarget(target) {
+        const timerId = scrollingTargets.get(target);
+        if (timerId !== undefined) clearTimeout(timerId);
+        scrollingTargets.delete(target);
+        if (!isAnyScrolling()) flushPending();
+      }
+
+      document.addEventListener("scroll", (ev) => {
+        const target = scrollTargetKey(ev);
+        if (
+          (target === document || target === window)
+          && Date.now() < ignoreScrollUntil
+          && Math.abs(window.scrollX - ignoreScrollX) <= 1
+          && Math.abs(window.scrollY - ignoreScrollY) <= 1
+        ) {
+          return;
+        }
+        const prev = scrollingTargets.get(target);
+        if (prev !== undefined) clearTimeout(prev);
+        scrollingTargets.set(target, setTimeout(() => clearScrollTarget(target), SCROLL_END_FALLBACK_MS));
+      }, { capture: true, passive: true });
+      document.addEventListener("scrollend", (ev) => {
+        clearScrollTarget(scrollTargetKey(ev));
+      }, { capture: true, passive: true });
+
+      function updateTouchState(ev) {
+        isTouching = Boolean(ev && ev.touches && ev.touches.length > 0);
+        if (!isTouching && !isAnyScrolling()) flushPending();
+      }
+      window.addEventListener("touchstart", updateTouchState, { capture: true, passive: true });
+      window.addEventListener("touchend", updateTouchState, { capture: true, passive: true });
+      window.addEventListener("touchcancel", updateTouchState, { capture: true, passive: true });
+      document.addEventListener("selectionchange", () => {
+        if (pendingSnapshot && !hasTextSelection()) flushPending();
+      });
 
       for (const btn of document.querySelectorAll(".filter-btn")) {
         btn.addEventListener("click", () => applyFilter(btn.dataset.section || "all"));
       }
-      document.getElementById("refresh-btn").addEventListener("click", () => refreshNow());
+      document.getElementById("refresh-btn").addEventListener("click", () => refreshNow(true));
 
       try {
         const seed = JSON.parse(document.getElementById("initial-status").textContent || "{}");
-        if (seed && seed.ok) render(seed);
+        if (seed && seed.ok) render(seed, false);
       } catch (_) {}
 
       setInterval(() => {
-        if (!document.hidden) refreshNow();
+        if (!document.hidden) refreshNow(false);
       }, POLL_MS);
       document.addEventListener("visibilitychange", () => {
-        if (!document.hidden) refreshNow();
+        if (!document.hidden) refreshNow(false);
       });
     })();
   </script>

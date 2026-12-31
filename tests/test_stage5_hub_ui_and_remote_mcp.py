@@ -1010,3 +1010,271 @@ def test_stage5_round2_regressions_mirror_int_deps_cors_401_and_wake_matching(li
         ts_th.join(timeout=5.0)
         ts_srv.server_close()
 
+
+def test_stage5_ui_preserves_scroll_position_and_valid_js(live_hub):
+    import re
+    import shutil
+    import subprocess
+    from agent_bus.hub.ui import render_status_html
+
+    seed = {
+        "ok": True,
+        "hub_device": "hub",
+        "viewer_device": "phone",
+        "viewer_tier": "readonly",
+        "generated_at": 1000,
+        "counts": {"devices_online": 1, "devices_total": 1, "sessions": 1, "teams": 0, "tasks_open": 1, "tasks_blocked": 0, "tasks_orphaned": 0, "tasks_done_recent": 0},
+        "teams": [],
+        "devices": [{"device_id": "cthgpu", "tier": "owner", "online": True, "updated_at": 990, "sessions": []}],
+        "tasks": {
+            "attention": [],
+            "open": [{"id": 1, "global_id": "hub/1", "state": "running", "title": "train", "owner": "cthgpu/@w1", "note": "step 1", "updated_at": 980}],
+            "recent_closed": [],
+        },
+    }
+    html = render_status_html(seed).decode("utf-8")
+    assert "replaceChildren()" not in html
+    assert "replaceChildren(frag)" in html
+    assert "overflow-anchor: auto" in html
+
+    scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
+    assert len(scripts) == 1
+    if not shutil.which("node"):
+        pytest.skip("node not available")
+
+    proc = subprocess.run(["node", "--check", "-"], input=scripts[0], text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+
+    # Behavioral JS harness: proves unchanged data preserves DOM nodes, timestamps update in place,
+    # multi-touch / scroll defer swaps until gesture end, and panel-anchored scroll restoration works!
+    harness = r"""
+const assert = require("assert");
+const seedJson = __SEED_JSON__;
+const uiCode = __UI_CODE__;
+
+class FakeNode {
+  constructor(tag, id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.className = "";
+    this.textContent = "";
+    this.dataset = {};
+    this.style = {};
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.scrollLeft = 0;
+    this.scrollTop = 0;
+    this._rect = { top: 0, bottom: 200, height: 200 };
+    this.listeners = {};
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n && n.tagName === "#FRAGMENT") this.children.push(...n.children);
+      else this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.append(...nodes);
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  getBoundingClientRect() { return { ...this._rect }; }
+}
+
+const byId = {};
+function reg(tag, id, cls = "", group = "") {
+  const n = new FakeNode(tag, id);
+  if (cls) n.className = cls;
+  if (group) n.dataset.group = group;
+  if (id) byId[id] = n;
+  return n;
+}
+reg("h1", "hub-heading");
+reg("div", "hub-meta");
+reg("div", "error-banner", "banner").hidden = true;
+reg("div", "kpi-grid", "kpi-grid");
+const secAtt = reg("section", "sec-attention", "panel", "attention");
+const secTeams = reg("section", "sec-teams", "panel", "teams");
+const secDev = reg("section", "sec-devices", "panel", "devices");
+const secOpen = reg("section", "sec-tasks", "panel", "tasks");
+const secClosed = reg("section", "sec-closed", "panel", "tasks");
+secAtt._rect = { top: 0, bottom: 0, height: 0 };
+secTeams._rect = { top: -200, bottom: -50, height: 150 };
+secDev._rect = { top: -40, bottom: 100, height: 140 };
+secOpen._rect = { top: 120, bottom: 420, height: 300 };
+secClosed._rect = { top: 440, bottom: 600, height: 160 };
+const panels = [secAtt, secTeams, secDev, secOpen, secClosed];
+
+reg("span", "count-attention", "badge");
+reg("span", "count-teams", "badge");
+reg("span", "count-devices", "badge");
+reg("span", "count-open", "badge");
+reg("span", "count-closed", "badge");
+const wraps = [
+  reg("div", "wrap-attention", "table-wrapper"),
+  reg("div", "wrap-open", "table-wrapper"),
+  reg("div", "wrap-closed", "table-wrapper"),
+];
+reg("div", "grid-teams", "card-grid");
+reg("div", "grid-devices", "card-grid");
+const refreshBtn = reg("button", "refresh-btn", "btn");
+const initNode = reg("script", "initial-status");
+initNode.textContent = JSON.stringify(seedJson);
+const mainEl = new FakeNode("main");
+mainEl._rect = { top: 60, bottom: 1460, height: 1400 };
+const topbarEl = new FakeNode("header");
+topbarEl._rect = { top: 0, bottom: 60, height: 60 };
+
+function collectDataTs(root, out) {
+  if (!root) return;
+  if (root.dataset && root.dataset.ts !== undefined) out.push(root);
+  for (const c of (root.children || [])) collectDataTs(c, out);
+}
+
+const docListeners = {};
+const winListeners = {};
+let pollFn = null;
+let rafQueue = [];
+let fetchPayload = null;
+let selectionActive = false;
+
+global.document = {
+  hidden: false,
+  getElementById: (id) => byId[id] || null,
+  createElement: (tag) => new FakeNode(tag),
+  createTextNode: (t) => ({ tagName: "#TEXT", textContent: String(t) }),
+  createDocumentFragment: () => new FakeNode("#FRAGMENT"),
+  querySelector: (sel) => (sel === "main" ? mainEl : sel === ".topbar" ? topbarEl : null),
+  querySelectorAll: (sel) => {
+    if (sel === ".filter-btn") return [];
+    if (sel === "section.panel") return panels;
+    if (sel === ".table-wrapper") return wraps;
+    if (sel === "[data-ts]") {
+      const out = [];
+      for (const n of [...wraps, byId["grid-devices"]]) collectDataTs(n, out);
+      return out;
+    }
+    return [];
+  },
+  addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+};
+
+const scrollCalls = [];
+function shiftPanelRects(dy) {
+  for (const p of panels) {
+    p._rect = { top: p._rect.top - dy, bottom: p._rect.bottom - dy, height: p._rect.height };
+  }
+}
+global.window = {
+  scrollX: 0,
+  scrollY: 0,
+  scrollTo: (arg1, arg2) => {
+    const x = typeof arg1 === "object" ? arg1.left : arg1;
+    const y = typeof arg1 === "object" ? arg1.top : arg2;
+    const dy = y - global.window.scrollY;
+    global.window.scrollX = x;
+    global.window.scrollY = y;
+    shiftPanelRects(dy);
+    scrollCalls.push([x, y]);
+  },
+  getSelection: () => selectionActive ? { type: "Range", toString: () => "train", containsNode: (n) => n === byId["hub-meta"] } : { type: "None", toString: () => "" },
+  addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn); },
+};
+global.setInterval = (fn) => { pollFn = fn; return 1; };
+global.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
+global.cancelAnimationFrame = () => {};
+global.fetch = async () => ({ ok: true, status: 200, json: async () => fetchPayload });
+
+eval(uiCode);
+
+(async () => {
+  const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+  const openTableBefore = byId["wrap-open"].children[0];
+  const devCardBefore = byId["grid-devices"].children[0];
+  assert(openTableBefore && devCardBefore, "initial render populated DOM");
+
+  // 1. Poll with only timestamp updates (device + task updated_at + generated_at) keeps exact DOM nodes!
+  fetchPayload = JSON.parse(JSON.stringify(seedJson));
+  fetchPayload.generated_at = 1060;
+  fetchPayload.devices[0].updated_at = 1045;
+  fetchPayload.tasks.open[0].updated_at = 1000;
+  pollFn();
+  await settle();
+  assert.strictEqual(byId["wrap-open"].children[0], openTableBefore, "open table DOM must not be rebuilt on timestamp-only update");
+  assert.strictEqual(byId["grid-devices"].children[0], devCardBefore, "device card DOM must not be rebuilt on heartbeat update");
+  const tsNodes = document.querySelectorAll("[data-ts]");
+  assert(tsNodes.some((n) => n.textContent === "seen 15s ago"), "device relative time updated in place");
+  assert(tsNodes.some((n) => n.textContent === "1m ago"), "task relative time updated in place");
+
+  // 2. Multi-touch & scrolling defer structural DOM replacement until gesture finishes:
+  for (const fn of (winListeners.touchstart || [])) fn({ touches: [{}, {}] });
+  fetchPayload = JSON.parse(JSON.stringify(seedJson));
+  fetchPayload.generated_at = 1070;
+  fetchPayload.counts.tasks_blocked = 1;
+  fetchPayload.tasks.attention = [{ id: 2, global_id: "hub/2", state: "blocked", title: "need input", owner: "cthgpu/@w1", note: "q?", updated_at: 1069 }];
+  pollFn();
+  await settle();
+  assert.strictEqual(byId["count-attention"].textContent, "0", "structural update must defer while touching");
+
+  // Lifting 1 of 2 fingers still defers:
+  for (const fn of (winListeners.touchend || [])) fn({ touches: [{}] });
+  assert.strictEqual(byId["count-attention"].textContent, "0", "must stay deferred while 1 finger remains");
+
+  // Scroll at y=500 where secDev is anchor (top=-40, bottom=100 > topbarBottom=60);
+  // simulate sec-attention unhiding (+180px shift downward of secDev) when final touch ends:
+  window.scrollY = 500;
+  const origReplace = byId["wrap-attention"].replaceChildren.bind(byId["wrap-attention"]);
+  byId["wrap-attention"].replaceChildren = (...a) => {
+    origReplace(...a);
+    const firstChild = byId["wrap-attention"].children[0];
+    const hasTasks = Boolean(firstChild && firstChild.tagName === "TABLE");
+    if (hasTasks && secAtt._rect.height === 0) {
+      secAtt._rect = { top: -180, bottom: 0, height: 180 };
+      secDev._rect = { top: secDev._rect.top + 180, bottom: secDev._rect.bottom + 180, height: 140 };
+    } else if (!hasTasks && secAtt._rect.height > 0) {
+      secAtt._rect = { top: 0, bottom: 0, height: 0 };
+      secDev._rect = { top: secDev._rect.top - 180, bottom: secDev._rect.bottom - 180, height: 140 };
+    }
+  };
+  for (const fn of (winListeners.touchend || [])) fn({ touches: [] });
+  assert.strictEqual(byId["count-attention"].textContent, "1", "deferred snapshot flushed when last finger lifted");
+  assert.strictEqual(window.scrollY, 680, "anchor scroll preserved visual viewport (+180px for new attention panel above)");
+  while (rafQueue.length) rafQueue.shift()();
+  assert.strictEqual(window.scrollY, 680, "scrollY must stay 680 after rAF releases minBlockSize");
+  assert.strictEqual(mainEl.style.minBlockSize, "", "minBlockSize released after rAF");
+
+  // 3. Overlapping scroll targets (document + table-wrapper) stay deferred until BOTH finish;
+  //    forced Refresh during scroll + active selection preserves force flag and header selection:
+  selectionActive = true;
+  const prevMeta = byId["hub-meta"].textContent;
+  window.scrollY = 690;
+  for (const fn of (docListeners.scroll || [])) fn({ target: document });
+  for (const fn of (docListeners.scroll || [])) fn({ target: wraps[1] });
+  fetchPayload = JSON.parse(JSON.stringify(seedJson));
+  fetchPayload.generated_at = 1100;
+  // Attention resolves (1 -> 0) while sec-attention was visible at top and secDev is surviving anchor below:
+  secAtt._rect = { top: -100, bottom: 80, height: 180 };
+  secDev._rect = { top: 90, bottom: 230, height: 140 };
+  for (const fn of (refreshBtn.listeners.click || [])) fn();
+  await settle();
+  // Table wrapper finishes scrolling while document is still scrolling -> must remain deferred!
+  for (const fn of (docListeners.scrollend || [])) fn({ target: wraps[1] });
+  assert.strictEqual(byId["count-attention"].textContent, "1", "must stay deferred while document still scrolls");
+  assert.strictEqual(byId["hub-meta"].textContent, prevMeta, "selected header node must not be overwritten");
+  // Document finishes scrolling -> forced refresh flushes despite active selection, and surviving anchor secDev shifts -180px!
+  for (const fn of (docListeners.scrollend || [])) fn({ target: document });
+  assert.strictEqual(byId["count-attention"].textContent, "0", "forced refresh flushed after document scrollend");
+  while (rafQueue.length) rafQueue.shift()();
+  assert.strictEqual(window.scrollY, 510, "surviving secDev anchor restored scrollY to 510 (690-180) after sec-attention hid");
+  console.log("UI_HARNESS_OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    harness_js = harness.replace("__SEED_JSON__", json.dumps(seed)).replace("__UI_CODE__", json.dumps(scripts[0]))
+    run_proc = subprocess.run(["node", "-e", harness_js], text=True, capture_output=True)
+    assert run_proc.returncode == 0, run_proc.stderr
+    assert "UI_HARNESS_OK" in run_proc.stdout
+
+
+
