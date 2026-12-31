@@ -9,12 +9,14 @@ from typing import TYPE_CHECKING
 from .. import policy
 from ..address import parse_peer_address
 from ..delivery import CUT_MARK
-from ..store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, BusError
+from ..store import ACTIVE_TASK_STATES, FINAL_TASK_STATES, MAX_MESSAGE_CHARS, BusError
 
 if TYPE_CHECKING:
     from .board import HubStore
 
 OPEN_STATES = ("queued", *ACTIVE_TASK_STATES)
+UI_ACTION_TIERS = frozenset({"owner", "peer"})
+UI_ACTOR_NODE = "@ui"
 NOTE_PREVIEW_CHARS = 240
 RECENT_CLOSED_WINDOW_S = 86400.0
 MAX_ATTENTION_TASKS = 50
@@ -154,6 +156,7 @@ def viewer_exposure_context(
                 viewer_leads.add(ld)
 
     allowed_creators: set[str] = set()
+    allowed_workers: set[str] = set()
     with store._board_lock:
         board = store._get_board_locked(create=False)
         if board is not None:
@@ -161,13 +164,18 @@ def viewer_exposure_context(
                 t_def = task_default_device(trow, store.device_id)
                 asg_s = qualify_hub_addr(trow.get("assignee"), t_def) or ""
                 own_s = qualify_hub_addr(trow.get("owner"), t_def) or ""
+                cr_s = qualify_hub_addr(trow.get("creator"), t_def) or ""
                 if (
                     policy._addr_belongs_to_device(asg_s, viewer_device, t_def)
                     or policy._addr_belongs_to_device(own_s, viewer_device, t_def)
                 ):
-                    cr = qualify_hub_addr(trow.get("creator"), t_def)
-                    if cr:
-                        allowed_creators.add(cr)
+                    if cr_s:
+                        allowed_creators.add(cr_s)
+                if trow.get("state") != "cancelled" and policy._addr_belongs_to_device(cr_s, viewer_device, t_def):
+                    if asg_s:
+                        allowed_workers.add(asg_s)
+                    if own_s:
+                        allowed_workers.add(own_s)
 
     return {
         "tier": tier,
@@ -175,6 +183,7 @@ def viewer_exposure_context(
         "exposure_map": exposure_map,
         "viewer_leads": viewer_leads,
         "allowed_creators": allowed_creators,
+        "allowed_workers": allowed_workers,
         "active_devices": active_devices,
     }
 
@@ -272,24 +281,162 @@ def viewer_may_read_task_payload(
     )
 
 
-def _project_status_task(trow: dict, hub_device: str, resolved_after: list) -> dict:
+def _viewer_may_message_target(addr: str | None, *, viewer_device: str, ctx: dict) -> bool:
+    tier = ctx.get("tier")
+    if not addr or tier not in UI_ACTION_TIERS:
+        return False
+    allow_targets = ctx.get("allow_targets") or ()
+    if allow_targets and not policy.target_matches(addr, allow_targets, my_device=viewer_device):
+        return False
+    if tier == "owner":
+        return True
+    try:
+        t_dev, t_loc = parse_peer_address(addr, allow_user=True)
+    except BusError:
+        return False
+    eff_dev = t_dev or viewer_device
+    full_a = f"{eff_dev}/{t_loc}"
+    meta = (ctx.get("exposure_map") or {}).get(full_a)
+    if not meta:
+        return True
+    exp = meta.get("expose") or "all"
+    if exp == "local":
+        return False
+    if exp == "team":
+        sender_ui = f"{viewer_device}/{UI_ACTOR_NODE}"
+        m_lead = qualify_hub_addr(meta.get("lead"), eff_dev)
+        viewer_leads = ctx.get("viewer_leads") or set()
+        allowed_creators = ctx.get("allowed_creators") or set()
+        allowed_workers = ctx.get("allowed_workers") or set()
+        return bool(
+            full_a in viewer_leads
+            or full_a in allowed_creators
+            or full_a in allowed_workers
+            or m_lead == sender_ui
+        )
+    return True
+
+
+def _project_status_task(trow: dict, hub_device: str, resolved_after: list,
+                         *, viewer_device: str, ctx: dict) -> dict:
     t_def = task_default_device(trow, hub_device)
     gid = trow.get("global_id") or f"{t_def}/{trow['id']}"
+    state = trow.get("state") or "queued"
+    creator = qualify_hub_addr(trow.get("creator"), t_def) or ""
+    assignee = qualify_hub_addr(trow.get("assignee"), t_def)
+    owner = qualify_hub_addr(trow.get("owner"), t_def)
+    worker = owner or assignee
+    can_act = ctx.get("tier") in UI_ACTION_TIERS
+    can_reply = bool(
+        can_act
+        and state in OPEN_STATES
+        and worker
+        and _viewer_may_message_target(worker, viewer_device=viewer_device, ctx=ctx)
+    )
+    can_cancel = bool(
+        can_act
+        and state in OPEN_STATES
+        and creator == f"{viewer_device}/{UI_ACTOR_NODE}"
+    )
     return {
         "id": gid,
         "global_id": gid,
         "authority": t_def,
         "title": trow.get("title") or "",
-        "state": trow.get("state") or "queued",
-        "creator": qualify_hub_addr(trow.get("creator"), t_def) or "",
-        "assignee": qualify_hub_addr(trow.get("assignee"), t_def),
-        "owner": qualify_hub_addr(trow.get("owner"), t_def),
+        "state": state,
+        "creator": creator,
+        "assignee": assignee,
+        "owner": owner,
         "note": _truncate_note(trow.get("note")),
         "after": resolved_after,
         "has_report": bool(trow.get("report_path")),
+        "can_reply": can_reply,
+        "can_cancel": can_cancel,
         "created_at": trow.get("created_at"),
         "updated_at": trow.get("updated_at"),
     }
+
+
+def execute_ui_action(remote_mcp, viewer_device: str, payload: dict) -> dict:
+    """Execute one peer/owner-gated interactive `/ui` action via `remote_mcp.call_tool`."""
+    if not isinstance(payload, dict):
+        raise BusError("action payload must be a JSON object")
+    tier, _allow = remote_mcp._device_policy(viewer_device)
+    if tier not in UI_ACTION_TIERS:
+        from .board import HubForbidden
+        raise HubForbidden(f"device {viewer_device!r} (tier {tier!r}) has read-only /ui access")
+    action = payload.get("action")
+    if not isinstance(action, str) or not action.strip():
+        raise BusError("missing 'action'")
+    action = action.strip().lower()
+
+    if action == "reply":
+        raw_tid = payload.get("task_id")
+        raw_text = payload.get("text")
+        if raw_tid is None or (isinstance(raw_tid, str) and not raw_tid.strip()):
+            raise BusError("reply requires 'task_id'")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise BusError("reply requires non-empty 'text'")
+        text = raw_text.strip()
+        if len(text) > MAX_MESSAGE_CHARS:
+            raise BusError(f"reply too long ({len(text)} > {MAX_MESSAGE_CHARS} chars)")
+        auth_dev, num, gid = remote_mcp._normalize_task_ref(raw_tid)
+        ctx = viewer_exposure_context(remote_mcp.store, viewer_device)
+        trow = remote_mcp._lookup_board_task(auth_dev, num, gid)
+        if trow is None or not task_visible_to_viewer(
+            trow, hub_device=remote_mcp.store.device_id, viewer_device=viewer_device, ctx=ctx,
+        ):
+            raise BusError(f"no visible task {gid}")
+        if trow.get("state") not in OPEN_STATES:
+            raise BusError(f"task {gid} is {trow.get('state')}, not open")
+        t_def = task_default_device(trow, remote_mcp.store.device_id)
+        worker = qualify_hub_addr(trow.get("owner") or trow.get("assignee"), t_def)
+        if not worker:
+            raise BusError(f"task {gid} has no assigned worker")
+        raw_to = payload.get("to")
+        if raw_to is not None:
+            if not isinstance(raw_to, str) or not raw_to.strip():
+                raise BusError("invalid 'to' target")
+            req_to = raw_to.strip()
+            if req_to != worker:
+                raise BusError(f"reply target {req_to!r} does not match task worker {worker!r}")
+        target = worker
+        res = remote_mcp.call_tool(viewer_device, "bus_send", {
+            "to": target, "task_id": gid, "text": text, "urgent": True, "me": UI_ACTOR_NODE,
+        })
+        return {"ok": True, "action": "reply", "result": res}
+
+    if action == "message":
+        raw_to = payload.get("to")
+        raw_text = payload.get("text")
+        if not isinstance(raw_to, str) or not raw_to.strip():
+            raise BusError("message requires 'to'")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise BusError("message requires non-empty 'text'")
+        text = raw_text.strip()
+        if len(text) > MAX_MESSAGE_CHARS:
+            raise BusError(f"message too long ({len(text)} > {MAX_MESSAGE_CHARS} chars)")
+        raw_urg = payload.get("urgent", True)
+        if not isinstance(raw_urg, bool):
+            raise BusError("'urgent' must be a boolean")
+        res = remote_mcp.call_tool(viewer_device, "bus_send", {
+            "to": raw_to.strip(), "text": text, "urgent": raw_urg, "me": UI_ACTOR_NODE,
+        })
+        return {"ok": True, "action": "message", "result": res}
+
+    if action == "cancel":
+        raw_tid = payload.get("task_id")
+        if raw_tid is None or (isinstance(raw_tid, str) and not raw_tid.strip()):
+            raise BusError("cancel requires 'task_id'")
+        raw_note = payload.get("note", "")
+        if not isinstance(raw_note, str):
+            raise BusError("'note' must be a string")
+        res = remote_mcp.call_tool(viewer_device, "task_cancel", {
+            "task_id": raw_tid, "note": raw_note.strip(), "me": UI_ACTOR_NODE,
+        })
+        return {"ok": True, "action": "cancel", "result": res}
+
+    raise BusError(f"unknown action {action!r}")
 
 
 def build_status_snapshot(store: "HubStore", viewer_device: str) -> dict:
@@ -335,7 +482,7 @@ def build_status_snapshot(store: "HubStore", viewer_device: str) -> dict:
         ]
 
     visible_tasks = [
-        _project_status_task(t, store.device_id, r_after)
+        _project_status_task(t, store.device_id, r_after, viewer_device=viewer_device, ctx=ctx)
         for t, r_after in raw_with_after
         if task_visible_to_viewer(t, hub_device=store.device_id, viewer_device=viewer_device, ctx=ctx)
     ]
@@ -361,7 +508,7 @@ def build_status_snapshot(store: "HubStore", viewer_device: str) -> dict:
             seen_ids.add(did)
             rec = visible_presence.get(did) or {}
             sessions = _format_device_sessions(did, rec.get("sessions") if isinstance(rec, dict) else None,
-                                               open_counts_by_addr)
+                                               open_counts_by_addr, viewer_device=viewer_device, ctx=ctx)
             devices_out.append({
                 "device_id": did,
                 "online": did in visible_presence,
@@ -374,7 +521,7 @@ def build_status_snapshot(store: "HubStore", viewer_device: str) -> dict:
             if did in seen_ids:
                 continue
             sessions = _format_device_sessions(did, rec.get("sessions") if isinstance(rec, dict) else None,
-                                               open_counts_by_addr)
+                                               open_counts_by_addr, viewer_device=viewer_device, ctx=ctx)
             devices_out.append({
                 "device_id": did,
                 "online": True,
@@ -388,7 +535,7 @@ def build_status_snapshot(store: "HubStore", viewer_device: str) -> dict:
         for did in cand_ids:
             rec = visible_presence.get(did) or {}
             sessions = _format_device_sessions(did, rec.get("sessions") if isinstance(rec, dict) else None,
-                                               open_counts_by_addr)
+                                               open_counts_by_addr, viewer_device=viewer_device, ctx=ctx)
             entry: dict = {
                 "device_id": did,
                 "online": did in visible_presence,
@@ -430,6 +577,7 @@ def build_status_snapshot(store: "HubStore", viewer_device: str) -> dict:
         "hub_device": store.device_id,
         "viewer_device": viewer_device,
         "viewer_tier": tier,
+        "can_act": tier in UI_ACTION_TIERS,
         "generated_at": now,
         "counts": {
             "devices_online": sum(1 for d in devices_out if d["online"]),
@@ -451,7 +599,8 @@ def build_status_snapshot(store: "HubStore", viewer_device: str) -> dict:
     }
 
 
-def _format_device_sessions(device_id: str, raw_sessions, open_counts: dict[str, int]) -> list[dict]:
+def _format_device_sessions(device_id: str, raw_sessions, open_counts: dict[str, int],
+                            *, viewer_device: str, ctx: dict) -> list[dict]:
     if not isinstance(raw_sessions, list):
         return []
     out: list[dict] = []
@@ -462,6 +611,11 @@ def _format_device_sessions(device_id: str, raw_sessions, open_counts: dict[str,
         full = f"{device_id}/{addr}"
         lead_raw = s.get("lead") if isinstance(s.get("lead"), str) and s.get("lead") else None
         lead_full = qualify_hub_addr(lead_raw, device_id) if lead_raw else None
+        st = s.get("state") if isinstance(s.get("state"), str) else ""
+        can_msg = bool(
+            st != "gone"
+            and _viewer_may_message_target(full, viewer_device=viewer_device, ctx=ctx)
+        )
         out.append({
             "device": device_id,
             "address": addr,
@@ -470,11 +624,12 @@ def _format_device_sessions(device_id: str, raw_sessions, open_counts: dict[str,
             "role": s.get("role") if isinstance(s.get("role"), str) else "",
             "lead": lead_full,
             "team_name": s.get("team_name") if isinstance(s.get("team_name"), str) and s.get("team_name") else None,
-            "state": s.get("state") if isinstance(s.get("state"), str) else "",
+            "state": st,
             "model": s.get("model") if isinstance(s.get("model"), str) else None,
             "cwd": s.get("cwd") if isinstance(s.get("cwd"), str) else None,
             "expose": s.get("expose") if isinstance(s.get("expose"), str) else "all",
             "open_tasks": max(_safe_nonneg_int(s.get("open_tasks")), open_counts.get(full, 0)),
+            "can_message": can_msg,
         })
     out.sort(key=lambda x: (0 if x["role"] == "orchestrator" else 1, x["address"]))
     return out
@@ -760,8 +915,111 @@ _HTML_TEMPLATE = """<!doctype html>
       font-size: 0.88rem;
     }
 
+    .banner.ok {
+      border-color: var(--ok-fg);
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+    }
+
     .banner[hidden] {
       display: none;
+    }
+
+    .btn-sm {
+      padding: 0.25rem 0.6rem;
+      font-size: 0.78rem;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-danger {
+      background: var(--err-bg);
+      border-color: var(--err-fg);
+      color: var(--err-fg);
+    }
+
+    .btn:disabled {
+      opacity: 0.6;
+      cursor: progress;
+    }
+
+    .row-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+
+    dialog {
+      border: 1px solid var(--border);
+      border-radius: 0.8rem;
+      background: var(--surface);
+      color: var(--text);
+      padding: 1rem;
+      inline-size: min(92vw, 30rem);
+      max-block-size: 85dvh;
+      overflow: auto;
+      box-shadow: 0 12px 32px rgb(0 0 0 / 0.28);
+    }
+
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+
+    dialog::backdrop {
+      overflow: hidden;
+      overscroll-behavior: contain;
+      background: rgb(0 0 0 / 0.45);
+    }
+
+    dialog h1 {
+      font-size: 1.02rem;
+      font-weight: 700;
+      margin-bottom: 0.25rem;
+    }
+
+    .dialog-form {
+      display: grid;
+      gap: 0.7rem;
+      margin-top: 0.65rem;
+    }
+
+    .field-group {
+      display: grid;
+      gap: 0.3rem;
+    }
+
+    .field-group[hidden] {
+      display: none;
+    }
+
+    .field-group label {
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .field-group textarea {
+      inline-size: 100%;
+      min-block-size: 5.5rem;
+      padding: 0.55rem 0.65rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+      font-size: 0.92rem;
+      resize: vertical;
+    }
+
+    .dialog-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 0.5rem;
     }
 
     .kpi-grid {
@@ -925,6 +1183,7 @@ _HTML_TEMPLATE = """<!doctype html>
       --label-4: "Worker";
       --label-5: "Note";
       --label-6: "Updated";
+      --label-7: "Actions";
     }
 
     caption.sr-only {
@@ -995,6 +1254,7 @@ _HTML_TEMPLATE = """<!doctype html>
       td:nth-child(4)::before { content: var(--label-4) ": "; font-weight: 600; color: var(--muted); }
       td:nth-child(5)::before { content: var(--label-5) ": "; font-weight: 600; color: var(--muted); }
       td:nth-child(6)::before { content: var(--label-6) ": "; font-weight: 600; color: var(--muted); }
+      td:nth-child(7)::before { content: var(--label-7) ": "; font-weight: 600; color: var(--muted); }
     }
   </style>
 </head>
@@ -1018,6 +1278,7 @@ _HTML_TEMPLATE = """<!doctype html>
 
   <main>
     <div id="error-banner" class="banner" role="alert" hidden></div>
+    <div id="status-notice" class="banner ok" role="status" aria-live="polite" hidden></div>
 
     <div class="kpi-grid" id="kpi-grid"></div>
 
@@ -1062,6 +1323,22 @@ _HTML_TEMPLATE = """<!doctype html>
     </section>
   </main>
 
+  <dialog id="action-dialog" closedby="closerequest" aria-labelledby="action-dialog-title">
+    <h1 id="action-dialog-title">Action</h1>
+    <div id="action-dialog-desc" class="meta-sub"></div>
+    <form id="action-form" class="dialog-form" novalidate>
+      <div id="action-field-group" class="field-group">
+        <label for="action-text" id="action-text-label">Message</label>
+        <textarea id="action-text" rows="4" maxlength="4096"></textarea>
+      </div>
+      <div id="action-dialog-error" class="banner" role="alert" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="action-cancel-btn">Close</button>
+        <button type="submit" class="btn btn-primary" id="action-submit-btn">Send</button>
+      </div>
+    </form>
+  </dialog>
+
   <script id="initial-status" type="application/json">__INITIAL_STATUS_JSON__</script>
   <script>
     (() => {
@@ -1081,6 +1358,86 @@ _HTML_TEMPLATE = """<!doctype html>
       let ignoreScrollUntil = 0;
       let ignoreScrollX = 0;
       let ignoreScrollY = 0;
+      let currentAction = null;
+      let actionBusy = false;
+      let noticeTimer = null;
+      let bannerFromRefresh = false;
+      const actionDialog = document.getElementById("action-dialog");
+      const actionForm = document.getElementById("action-form");
+      const actionTitleEl = document.getElementById("action-dialog-title");
+      const actionDescEl = document.getElementById("action-dialog-desc");
+      const actionFieldGroup = document.getElementById("action-field-group");
+      const actionTextLabel = document.getElementById("action-text-label");
+      const actionTextEl = document.getElementById("action-text");
+      const actionErrorEl = document.getElementById("action-dialog-error");
+      const actionCancelBtn = document.getElementById("action-cancel-btn");
+      const actionSubmitBtn = document.getElementById("action-submit-btn");
+
+      function isDialogOpen() {
+        return Boolean(actionDialog && actionDialog.open);
+      }
+
+      function showNotice(msg) {
+        const notice = document.getElementById("status-notice");
+        if (!notice) return;
+        notice.textContent = msg;
+        notice.hidden = false;
+        if (noticeTimer !== null) clearTimeout(noticeTimer);
+        noticeTimer = setTimeout(() => {
+          noticeTimer = null;
+          notice.hidden = true;
+        }, 6000);
+      }
+
+      function openActionDialog(opts) {
+        if (!actionDialog || !opts) return;
+        currentAction = opts;
+        actionBusy = false;
+        if (actionErrorEl) {
+          actionErrorEl.textContent = "";
+          actionErrorEl.hidden = true;
+        }
+        if (actionTextEl) actionTextEl.value = "";
+        if (opts.action === "reply") {
+          actionTitleEl.textContent = "Reply to " + (opts.task_id || "task");
+          actionDescEl.textContent = "Wake " + (opts.to || "") + (opts.title ? " · " + opts.title : "");
+          actionFieldGroup.hidden = false;
+          actionTextLabel.textContent = "Reply message (Ctrl/Cmd+Enter to send)";
+          actionTextEl.placeholder = "Type your answer to unblock this worker...";
+          actionCancelBtn.textContent = "Close";
+          actionSubmitBtn.textContent = "Send Reply";
+          actionSubmitBtn.className = "btn btn-primary";
+        } else if (opts.action === "message") {
+          actionTitleEl.textContent = "Message " + (opts.to || "session");
+          actionDescEl.textContent = "Sends an urgent wake message from @ui";
+          actionFieldGroup.hidden = false;
+          actionTextLabel.textContent = "Message (Ctrl/Cmd+Enter to send)";
+          actionTextEl.placeholder = "Type an instruction or note...";
+          actionCancelBtn.textContent = "Close";
+          actionSubmitBtn.textContent = "Send Message";
+          actionSubmitBtn.className = "btn btn-primary";
+        } else if (opts.action === "cancel") {
+          actionTitleEl.textContent = "Cancel " + (opts.task_id || "task") + "?";
+          actionDescEl.textContent = (opts.title || "This task") + " will be cancelled and its worker notified.";
+          actionFieldGroup.hidden = false;
+          actionTextLabel.textContent = "Reason (optional)";
+          actionTextEl.placeholder = "Optional note for the worker...";
+          actionCancelBtn.textContent = "Keep Task";
+          actionSubmitBtn.textContent = "Cancel Task";
+          actionSubmitBtn.className = "btn btn-danger";
+        }
+        actionSubmitBtn.disabled = false;
+        if (typeof actionDialog.showModal === "function") {
+          actionDialog.showModal();
+        } else {
+          actionDialog.setAttribute("open", "");
+        }
+        if (opts.action === "cancel") {
+          if (actionCancelBtn && typeof actionCancelBtn.focus === "function") actionCancelBtn.focus();
+        } else if (actionTextEl && typeof actionTextEl.focus === "function") {
+          actionTextEl.focus();
+        }
+      }
 
       function el(tag, cls, text) {
         const node = document.createElement(tag);
@@ -1127,6 +1484,8 @@ _HTML_TEMPLATE = """<!doctype html>
           title: t.title || "",
           worker: t.owner || t.assignee || "",
           note: t.note || "",
+          can_reply: Boolean(t.can_reply),
+          can_cancel: Boolean(t.can_cancel),
           has_updated_at: Boolean(t.updated_at),
         };
       }
@@ -1144,6 +1503,7 @@ _HTML_TEMPLATE = """<!doctype html>
           hub_device: snap.hub_device || "hub",
           viewer_device: snap.viewer_device || "?",
           viewer_tier: snap.viewer_tier || "owner",
+          can_act: Boolean(snap.can_act),
           counts: snap.counts || {},
           teams: snap.teams || [],
           devices: normDevices,
@@ -1235,7 +1595,7 @@ _HTML_TEMPLATE = """<!doctype html>
         grid.replaceChildren(frag);
       }
 
-      function renderTaskTable(bucket, wrapperId, captionId, captionText, rows, emptyMsg, nowSec) {
+      function renderTaskTable(bucket, wrapperId, captionId, captionText, rows, emptyMsg, nowSec, showActions) {
         const wrap = document.getElementById(wrapperId);
         const frag = document.createDocumentFragment();
         if (!rows || rows.length === 0) {
@@ -1248,7 +1608,10 @@ _HTML_TEMPLATE = """<!doctype html>
         cap.id = captionId;
         const thead = el("thead");
         const hr = el("tr");
-        for (const col of ["Task", "State", "Title", "Worker", "Note", "Updated"]) {
+        const cols = showActions
+          ? ["Task", "State", "Title", "Worker", "Note", "Updated", "Actions"]
+          : ["Task", "State", "Title", "Worker", "Note", "Updated"];
+        for (const col of cols) {
           hr.append(el("th", "", col));
         }
         thead.append(hr);
@@ -1258,21 +1621,54 @@ _HTML_TEMPLATE = """<!doctype html>
           const tr = el("tr");
           const th = el("th");
           th.scope = "row";
-          th.append(el("code", "", t.global_id || t.id));
+          const taskId = t.global_id || t.id;
+          th.append(el("code", "", taskId));
 
           const tdState = el("td");
           tdState.append(makeBadge(t.state));
 
           const tdTitle = el("td", "", t.title || "(untitled)");
 
+          const worker = t.owner || t.assignee || "";
           const tdWorker = el("td");
-          tdWorker.append(el("code", "", t.owner || t.assignee || "-"));
+          tdWorker.append(el("code", "", worker || "-"));
 
           const tdNote = el("td", "", t.note || "-");
           const tdUpd = el("td");
-          tdUpd.append(makeRelTimeNode(t.updated_at, nowSec, "", "", bucket + ":" + (t.global_id || t.id || "")));
+          tdUpd.append(makeRelTimeNode(t.updated_at, nowSec, "", "", bucket + ":" + (taskId || "")));
 
           tr.append(th, tdState, tdTitle, tdWorker, tdNote, tdUpd);
+          if (showActions) {
+            const tdAct = el("td");
+            const actWrap = el("div", "row-actions");
+            if (t.can_reply && worker) {
+              const rBtn = el("button", t.state === "blocked" ? "btn btn-sm btn-primary" : "btn btn-sm", "Reply");
+              rBtn.type = "button";
+              rBtn.dataset.action = "reply";
+              rBtn.dataset.taskId = String(taskId || "");
+              rBtn.dataset.to = worker;
+              rBtn.addEventListener("click", () => openActionDialog({
+                action: "reply", task_id: taskId, to: worker, title: t.title || "",
+              }));
+              actWrap.append(rBtn);
+            }
+            if (t.can_cancel) {
+              const cBtn = el("button", "btn btn-sm btn-danger", "Cancel");
+              cBtn.type = "button";
+              cBtn.dataset.action = "cancel";
+              cBtn.dataset.taskId = String(taskId || "");
+              cBtn.addEventListener("click", () => openActionDialog({
+                action: "cancel", task_id: taskId, title: t.title || "",
+              }));
+              actWrap.append(cBtn);
+            }
+            if (actWrap.childNodes.length > 0) {
+              tdAct.append(actWrap);
+            } else {
+              tdAct.textContent = "-";
+            }
+            tr.append(tdAct);
+          }
           tbody.append(tr);
         }
         table.append(cap, thead, tbody);
@@ -1313,6 +1709,15 @@ _HTML_TEMPLATE = """<!doctype html>
             const right = el("div", "toolbar");
             if (m.open_tasks > 0) right.append(makeBadge(m.open_tasks + " tasks", "warn"));
             right.append(makeBadge(m.state || "live"));
+            if (m.can_message) {
+              const mBtn = el("button", "btn btn-sm", "Msg");
+              mBtn.type = "button";
+              mBtn.setAttribute("aria-label", "Message " + m.full_address);
+              mBtn.dataset.action = "message";
+              mBtn.dataset.to = m.full_address;
+              mBtn.addEventListener("click", () => openActionDialog({ action: "message", to: m.full_address }));
+              right.append(mBtn);
+            }
             li.append(left, right);
             ul.append(li);
           }
@@ -1363,6 +1768,15 @@ _HTML_TEMPLATE = """<!doctype html>
               const sRight = el("div", "toolbar");
               if (s.open_tasks > 0) sRight.append(makeBadge(s.open_tasks + " open", "warn"));
               sRight.append(makeBadge(s.state || "live"));
+              if (s.can_message) {
+                const mBtn = el("button", "btn btn-sm", "Msg");
+                mBtn.type = "button";
+                mBtn.setAttribute("aria-label", "Message " + s.full_address);
+                mBtn.dataset.action = "message";
+                mBtn.dataset.to = s.full_address;
+                mBtn.addEventListener("click", () => openActionDialog({ action: "message", to: s.full_address }));
+                sRight.append(mBtn);
+              }
               li.append(sLeft, sRight);
               ul.append(li);
             }
@@ -1472,14 +1886,15 @@ _HTML_TEMPLATE = """<!doctype html>
         document.getElementById("count-open").textContent = String(opn.length);
         document.getElementById("count-closed").textContent = String(cls.length);
 
+        const canAct = Boolean(snap.can_act);
         renderTaskTable("attention", "wrap-attention", "cap-attention", "Blocked, orphaned, and failed tasks",
-          att, "No blocked, orphaned, or recently failed tasks.", nowSec);
+          att, "No blocked, orphaned, or recently failed tasks.", nowSec, canAct);
         renderTeams(snap.teams || []);
         renderDevices(snap.devices || [], nowSec);
         renderTaskTable("open", "wrap-open", "cap-open", "Open tasks across devices",
-          opn, "No open tasks.", nowSec);
+          opn, "No open tasks.", nowSec, canAct);
         renderTaskTable("recent_closed", "wrap-closed", "cap-closed", "Tasks closed in the last 24 hours",
-          cls, "No tasks closed in the last 24 hours.", nowSec);
+          cls, "No tasks closed in the last 24 hours.", nowSec, false);
         applyFilter(activeFilter);
         lastRenderSig = sig;
 
@@ -1506,7 +1921,7 @@ _HTML_TEMPLATE = """<!doctype html>
       }
 
       function flushPending() {
-        if (!pendingSnapshot || isAnyScrolling() || isTouching) return;
+        if (!pendingSnapshot || isAnyScrolling() || isTouching || isDialogOpen()) return;
         if (!pendingForce && hasTextSelection()) {
           const nowSec = pendingSnapshot.generated_at || (Date.now() / 1000);
           updateHeader(pendingSnapshot, nowSec);
@@ -1543,16 +1958,20 @@ _HTML_TEMPLATE = """<!doctype html>
             banner.textContent = resp.status === 401
               ? "Session unauthorized (401). Reload the page to sign in again."
               : "Status refresh failed (HTTP " + resp.status + ").";
+            bannerFromRefresh = true;
             banner.hidden = false;
             return;
           }
           const data = await resp.json();
           if (mySeq !== reqSeq) return;
-          if (!banner.hidden) banner.hidden = true;
-          if (isAnyScrolling() || isTouching || (!force && hasTextSelection())) {
+          if (!banner.hidden && bannerFromRefresh) {
+            banner.hidden = true;
+            bannerFromRefresh = false;
+          }
+          if (isAnyScrolling() || isTouching || isDialogOpen() || (!force && hasTextSelection())) {
             pendingSnapshot = data;
             pendingForce = pendingForce || Boolean(force);
-            if (!isAnyScrolling() && !isTouching) {
+            if (!isAnyScrolling() && !isTouching && !isDialogOpen()) {
               const nowSec = data.generated_at || (Date.now() / 1000);
               updateHeader(data, nowSec);
               updateRelativeTimes(data, nowSec);
@@ -1567,6 +1986,7 @@ _HTML_TEMPLATE = """<!doctype html>
           banner.textContent = (err && err.name === "AbortError")
             ? "Status refresh timed out. Retrying automatically."
             : "Network error while refreshing /api/status.";
+          bannerFromRefresh = true;
           banner.hidden = false;
         } finally {
           if (timeoutId !== null) clearTimeout(timeoutId);
@@ -1613,6 +2033,138 @@ _HTML_TEMPLATE = """<!doctype html>
       document.addEventListener("selectionchange", () => {
         if (pendingSnapshot && !hasTextSelection()) flushPending();
       });
+
+      if (actionCancelBtn) {
+        actionCancelBtn.addEventListener("click", () => {
+          if (actionDialog && typeof actionDialog.close === "function") actionDialog.close("cancel");
+          else if (actionDialog) actionDialog.removeAttribute("open");
+        });
+      }
+      if (actionDialog) {
+        actionDialog.addEventListener("close", () => {
+          actionDialog.returnValue = "";
+          currentAction = null;
+          actionBusy = false;
+          flushPending();
+        });
+      }
+      if (actionTextEl && actionForm) {
+        actionTextEl.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+            ev.preventDefault();
+            if (ev.isComposing || ev.keyCode === 229) return;
+            if (typeof actionForm.requestSubmit === "function") actionForm.requestSubmit();
+            else actionForm.dispatchEvent(new Event("submit", { cancelable: true }));
+          }
+        });
+      }
+      if (actionForm) {
+        actionForm.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          if (actionBusy || !currentAction) return;
+          const act = currentAction;
+          const txt = actionTextEl ? actionTextEl.value.trim() : "";
+          if ((act.action === "reply" || act.action === "message") && !txt) {
+            actionErrorEl.textContent = "Please enter a message before sending.";
+            actionErrorEl.hidden = false;
+            if (actionTextEl && typeof actionTextEl.focus === "function") actionTextEl.focus();
+            return;
+          }
+          actionBusy = true;
+          actionErrorEl.hidden = true;
+          const prevLabel = actionSubmitBtn.textContent;
+          actionSubmitBtn.disabled = true;
+          actionSubmitBtn.textContent = "Sending...";
+          const payload = { action: act.action };
+          if (act.action === "reply") {
+            payload.task_id = act.task_id;
+            payload.to = act.to;
+            payload.text = txt;
+          } else if (act.action === "message") {
+            payload.to = act.to;
+            payload.text = txt;
+            payload.urgent = true;
+          } else if (act.action === "cancel") {
+            payload.task_id = act.task_id;
+            payload.note = txt;
+          }
+          const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+          const tId = ctrl ? setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS) : null;
+          try {
+            const fetchOpts = {
+              method: "POST",
+              credentials: "same-origin",
+              cache: "no-store",
+              headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-Agent-Bus-UI": "1",
+              },
+              body: JSON.stringify(payload),
+            };
+            if (ctrl) fetchOpts.signal = ctrl.signal;
+            const resp = await fetch("/api/ui/action", fetchOpts);
+            let data = {};
+            try { data = await resp.json(); } catch (jErr) {
+              if (jErr && jErr.name === "AbortError") throw jErr;
+            }
+            const sameDialog = currentAction === act;
+            const actTarget = act.task_id || act.to || "action";
+            if (!resp.ok || !data.ok) {
+              const errMsg = (data && data.error)
+                ? String(data.error)
+                : ("Action failed (HTTP " + resp.status + ").");
+              if (sameDialog) {
+                actionErrorEl.textContent = errMsg;
+                actionErrorEl.hidden = false;
+              } else {
+                const banner = document.getElementById("error-banner");
+                if (banner) {
+                  bannerFromRefresh = false;
+                  banner.textContent = "Action for " + actTarget + " failed: " + errMsg;
+                  banner.hidden = false;
+                }
+              }
+              return;
+            }
+            if (sameDialog) {
+              if (typeof actionDialog.close === "function") actionDialog.close("submitted");
+              else actionDialog.removeAttribute("open");
+            }
+            if (act.action === "reply") showNotice("Reply sent to " + act.to + " (" + act.task_id + ").");
+            else if (act.action === "message") showNotice("Message sent to " + act.to + ".");
+            else if (act.action === "cancel") {
+              const st = data && data.result && data.result.state;
+              showNotice(st === "cancel_requested"
+                ? ("Cancel requested for " + act.task_id + " (pending authority).")
+                : ("Cancelled task " + act.task_id + "."));
+            }
+            refreshNow(true);
+          } catch (err) {
+            const errMsg = (err && err.name === "AbortError")
+              ? "Timed out; the message may already have been sent."
+              : "Network error while sending action.";
+            if (currentAction === act) {
+              actionErrorEl.textContent = errMsg;
+              actionErrorEl.hidden = false;
+            } else {
+              const banner = document.getElementById("error-banner");
+              if (banner) {
+                bannerFromRefresh = false;
+                banner.textContent = "Action for " + (act.task_id || act.to || "action") + ": " + errMsg;
+                banner.hidden = false;
+              }
+            }
+          } finally {
+            if (tId !== null) clearTimeout(tId);
+            if (currentAction === act) {
+              actionBusy = false;
+              actionSubmitBtn.disabled = false;
+              actionSubmitBtn.textContent = prevLabel;
+            }
+          }
+        });
+      }
 
       for (const btn of document.querySelectorAll(".filter-btn")) {
         btn.addEventListener("click", () => applyFilter(btn.dataset.section || "all"));

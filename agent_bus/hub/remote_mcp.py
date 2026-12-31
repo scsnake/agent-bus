@@ -349,8 +349,9 @@ class HubRemoteMcp:
             self._sessions.move_to_end(sid)
             return dict(meta)
 
-    def check_origin_and_host(self, headers, *, server_host: str, server_port: int, is_tls: bool) -> dict[str, str]:
-        """Enforce DNS-rebinding Host checks and MCP Origin validation; return optional CORS response headers."""
+    def check_origin_and_host(self, headers, *, server_host: str, server_port: int, is_tls: bool,
+                              allow_cors_origins: bool = True) -> dict[str, str]:
+        """Enforce DNS-rebinding Host checks and Origin validation; return optional CORS response headers."""
         host_hdr = headers.get("Host") or ""
         req_hostname = ""
         req_port = None
@@ -370,7 +371,7 @@ class HubRemoteMcp:
         except ValueError:
             raise McpHttpError(403, "Origin header rejected") from None
 
-        if norm_origin in self.config.get("allowed_origins", ()):
+        if allow_cors_origins and norm_origin in self.config.get("allowed_origins", ()):
             return {
                 "Access-Control-Allow-Origin": norm_origin,
                 "Access-Control-Expose-Headers": "Mcp-Session-Id",

@@ -257,35 +257,170 @@ def format_herdr_slot(pane_id: str | None, socket_path: str | None = None) -> st
 
 
 _HERDR_RPC_MAX_BYTES = 4 * 1024 * 1024
+_HERDR_WIN_MARKER_MAX_BYTES = 256
+_HERDR_WIN_SCRIPT_EXTS = (".cmd", ".bat", ".ps1", ".vbs", ".js", ".jse", ".wsf", ".wsh")
 
 
-def _herdr_owned_socket(sock_path: str | Path) -> bool:
-    """True when `sock_path` is an existing local Unix socket owned by the current user."""
+def _is_regular_non_symlink(path_str: str) -> bool:
     import os
     import stat
-    if not hasattr(os, "getuid"):
-        return False
     try:
-        st = os.stat(str(sock_path))
+        if os.path.islink(path_str):
+            return False
+        st = os.lstat(path_str)
     except OSError:
         return False
-    return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
+    return stat.S_ISREG(st.st_mode)
+
+
+def _herdr_owned_socket(sock_path: str | Path, *, win_acl_fn=None, timeout: float = 1.0,
+                        return_status: bool = False):
+    """True when `sock_path` is an existing local Herdr socket/marker owned by the current user.
+
+    On POSIX, verifies an `AF_UNIX` socket owned by `os.getuid()`.
+    On Windows, verifies a non-symlink regular marker file (`<= 256` bytes) with a private Windows ACL
+    (current user / SYSTEM / Administrators only) via `oslayer.windows.private_state`.
+    When `return_status=True`, returns `'ok'`, `'denied'`, or `'timeout'` (ACL check inconclusive/timed out).
+    """
+    import os
+    import stat
+
+    def _ret(status: str):
+        return status if return_status else (status == "ok")
+
+    if hasattr(os, "getuid") and win_acl_fn is None:
+        try:
+            st = os.stat(str(sock_path))
+        except OSError:
+            return _ret("denied")
+        return _ret("ok" if (stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()) else "denied")
+    if os.name != "nt" and win_acl_fn is None:
+        return _ret("denied")
+    p_str = str(sock_path)
+    try:
+        if os.path.islink(p_str):
+            return _ret("denied")
+        st = os.lstat(p_str)
+    except OSError:
+        return _ret("denied")
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _HERDR_WIN_MARKER_MAX_BYTES:
+        return _ret("denied")
+    if timeout <= 0:
+        return _ret("timeout")
+    try:
+        if win_acl_fn is not None:
+            res = win_acl_fn(p_str)
+            if res is None:
+                return _ret("timeout")
+            return _ret("ok" if res else "denied")
+        ok_state, _ = oslayer.windows.private_state(p_str, top=False, timeout=float(timeout))
+        if ok_state is True:
+            return _ret("ok")
+        if ok_state is None:
+            return _ret("timeout")
+        return _ret("denied")
+    except Exception:
+        return _ret("timeout")
+
+
+def _find_windows_herdr_bin(env=None) -> str | None:
+    """Resolve a native, non-symlink `herdr.exe` executable on Windows (rejects scripts and symlinks)."""
+    import os
+    env = os.environ if env is None else env
+    cand = (env.get("HERDR_BIN_PATH") or "").strip()
+    if cand and not cand.lower().endswith(_HERDR_WIN_SCRIPT_EXTS) and _is_regular_non_symlink(cand):
+        return cand
+    found = oslayer.which("herdr")
+    if found and not found.lower().endswith(_HERDR_WIN_SCRIPT_EXTS) and _is_regular_non_symlink(found):
+        return found
+    return None
+
+
+def _herdr_windows_cli_rpc(sock_path: str | Path, method: str, params: dict, timeout: float = 1.0,
+                           max_bytes: int = _HERDR_RPC_MAX_BYTES, return_error: bool = False,
+                           *, runner=None, bin_path: str | None = None, env=None) -> dict | None:
+    """Execute a read-only Herdr RPC on native Windows via `herdr.exe` honoring `HERDR_SOCKET_PATH`."""
+    import json
+    import os
+    import subprocess
+    if timeout <= 0 or max_bytes <= 0:
+        return None
+    if method == "pane.process_info":
+        pane_id = _clean_slot(params.get("pane_id") if isinstance(params, dict) else None)
+        if not pane_id or pane_id.startswith("-") or any(c.isspace() for c in pane_id):
+            return None
+        subcmd = ["pane", "process-info", "--pane", pane_id]
+    elif method == "session.snapshot":
+        subcmd = ["api", "snapshot"]
+    else:
+        return None
+    herdr_bin = bin_path or _find_windows_herdr_bin(env=env)
+    if not herdr_bin or herdr_bin.lower().endswith(_HERDR_WIN_SCRIPT_EXTS) or not _is_regular_non_symlink(herdr_bin):
+        return None
+    base_env = dict(os.environ if env is None else env)
+    base_env["HERDR_SOCKET_PATH"] = str(sock_path)
+    base_env.pop("HERDR_MACHINE", None)
+    base_env.pop("HERDR_SESSION", None)
+    argv = [herdr_bin, *subcmd]
+    try:
+        if runner is not None:
+            rc, out_b, err_b = runner(argv, base_env, float(timeout))
+            if isinstance(out_b, str):
+                out_b = out_b.encode("utf-8", errors="replace")
+            if isinstance(err_b, str):
+                err_b = err_b.encode("utf-8", errors="replace")
+        else:
+            r = subprocess.run(argv, env=base_env, capture_output=True, timeout=float(timeout))
+            rc, out_b, err_b = r.returncode, (r.stdout or b""), (r.stderr or b"")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    raw_b = out_b if (rc == 0 and out_b) else (err_b or out_b)
+    if not raw_b or len(raw_b) > max_bytes:
+        return None
+    try:
+        resp = json.loads(raw_b.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(resp, dict):
+        return None
+    res = resp.get("result")
+    if isinstance(res, dict):
+        return res
+    err = resp.get("error")
+    if return_error and isinstance(err, dict):
+        code = str(err.get("code") or "").lower()
+        if code == "server_not_running":
+            return {"_not_running": True}
+        return {"_error": err}
+    return None
 
 
 def herdr_socket_rpc(sock_path: str | Path, method: str, params: dict, timeout: float = 1.0,
-                     max_bytes: int = _HERDR_RPC_MAX_BYTES, return_error: bool = False) -> dict | None:
-    """Send one JSON-lines RPC request to a local Herdr Unix socket with a strict total deadline.
+                     max_bytes: int = _HERDR_RPC_MAX_BYTES, return_error: bool = False,
+                     *, owned_checked: bool = False) -> dict | None:
+    """Send one JSON-lines RPC request to a local Herdr server with a strict total deadline.
 
+    Uses `AF_UNIX` directly on POSIX and `herdr.exe` (with `HERDR_SOCKET_PATH` + Windows ACL check)
+    on native Windows where `herdr.sock` is a marker file for Herdr's named pipe.
     Returns the response's `result` dict, or `None` on I/O/timeout/error. When `return_error=True`
     and the server sends a structured JSON error reply, returns `{"_error": resp["error"]}`.
     """
     import json
+    import os
     import socket
     import time
-    if not hasattr(socket, "AF_UNIX") or timeout <= 0 or max_bytes <= 0:
+    if timeout <= 0 or max_bytes <= 0:
         return None
-    if not _herdr_owned_socket(sock_path):
+    deadline = time.monotonic() + float(timeout)
+    if not owned_checked and not _herdr_owned_socket(sock_path, timeout=float(timeout)):
         return None
+    rem_after_acl = deadline - time.monotonic()
+    if rem_after_acl <= 0:
+        return None
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
+        return _herdr_windows_cli_rpc(
+            sock_path, method, params, timeout=rem_after_acl, max_bytes=max_bytes, return_error=return_error,
+        )
     deadline = time.monotonic() + float(timeout)
     payload = (json.dumps({"id": "bus", "method": method, "params": params}) + "\n").encode("utf-8")
     try:
@@ -849,7 +984,8 @@ def _tmux_between_caller_and(anc_entries: list[tuple[int, str]], outer_pid: int 
 
 def _resolve_herdr_caller_pane(sock_path: str, env_pane: str, ancestors: list[int] | None = None,
                                anc_complete: bool = True, rpc=None,
-                               timeout: float = 0.8) -> tuple[str, str | None, int | None]:
+                               timeout: float | None = None,
+                               *, owned_checked: bool = False) -> tuple[str, str | None, int | None]:
     """Verify or re-resolve the caller's current Herdr pane ID (handles moved, stale, and slow panes).
 
     Returns `(status, pane_id, matched_pid)`:
@@ -863,19 +999,28 @@ def _resolve_herdr_caller_pane(sock_path: str, env_pane: str, ancestors: list[in
       but the scan for the moved pane was incomplete -> caller must NOT store stale `env_pane` AND
       must NOT fall through to a shared outer terminal slot.
     """
+    import os
     import time
+    is_win_cli = os.name == "nt"
+    if timeout is None:
+        timeout = 1.6 if is_win_cli else 0.8
+    per_call_cap = 0.8 if is_win_cli else 0.4
+    deadline = time.monotonic() + max(0.05, float(timeout))
     use_default_rpc = rpc is None
     if use_default_rpc:
-        if not _herdr_owned_socket(sock_path):
-            return "unverifiable", env_pane, None
-        rpc = lambda sp, m, p, timeout=0.4: herdr_socket_rpc(sp, m, p, timeout=timeout, return_error=True)
+        if not owned_checked:
+            rem_acl = deadline - time.monotonic()
+            if rem_acl <= 0 or not _herdr_owned_socket(sock_path, timeout=min(per_call_cap, rem_acl)):
+                return "unverifiable", env_pane, None
+        rpc = lambda sp, m, p, timeout=per_call_cap: herdr_socket_rpc(
+            sp, m, p, timeout=timeout, return_error=True, owned_checked=True,
+        )
     if ancestors is None:
         anc_entries, anc_complete = _caller_ancestry()
         ancestors = [p for p, _ in anc_entries]
     anc_index = {pid: idx for idx, pid in enumerate(ancestors)}
     if not anc_index:
         return "unverifiable", env_pane, None
-    deadline = time.monotonic() + max(0.05, float(timeout))
 
     def _is_not_found_error(res: object) -> bool:
         if not isinstance(res, dict):
@@ -898,7 +1043,7 @@ def _resolve_herdr_caller_pane(sock_path: str, env_pane: str, ancestors: list[in
         rem = deadline - time.monotonic()
         if rem <= 0:
             return False, False, pid_str, None
-        res = rpc(sock_path, "pane.process_info", {"pane_id": pid_str}, timeout=min(0.4, rem))
+        res = rpc(sock_path, "pane.process_info", {"pane_id": pid_str}, timeout=min(per_call_cap, rem))
         if _is_not_found_error(res):
             return True, True, pid_str, None
         info = res.get("process_info") if isinstance(res, dict) else None
@@ -921,7 +1066,7 @@ def _resolve_herdr_caller_pane(sock_path: str, env_pane: str, ancestors: list[in
     rem = deadline - time.monotonic()
     if rem <= 0:
         return ("unknown", None, None) if env_contradicted else ("unverifiable", env_pane, None)
-    snap_res = rpc(sock_path, "session.snapshot", {}, timeout=min(0.4, rem))
+    snap_res = rpc(sock_path, "session.snapshot", {}, timeout=min(per_call_cap, rem))
     snap = snap_res.get("snapshot") if isinstance(snap_res, dict) else None
     panes = snap.get("panes") if isinstance(snap, dict) else None
     if not isinstance(panes, list):
@@ -1045,10 +1190,14 @@ def _detect_term_slot_status(env=None, run_tmux=None, resolve_herdr=None, chain=
                 resolved_pane = _clean_slot(resolved)
                 herdr_status = "unverifiable" if resolved_pane else "miss"
         else:
-            if chain is not None or _herdr_owned_socket(herdr_sock):
+            herdr_sock_owned = _herdr_owned_socket(herdr_sock, timeout=0.8 if os.name == "nt" else 0.4)
+            if meta_out is not None:
+                meta_out["herdr_socket_owned"] = herdr_sock_owned
+            if herdr_sock_owned:
                 anc_entries, complete = _ancestry()
                 herdr_status, resolved_pane, herdr_pid = _resolve_herdr_caller_pane(
-                    herdr_sock, herdr_pane, ancestors=[p for p, _ in anc_entries], anc_complete=complete
+                    herdr_sock, herdr_pane, ancestors=[p for p, _ in anc_entries],
+                    anc_complete=complete, owned_checked=True,
                 )
             else:
                 herdr_status, resolved_pane, herdr_pid = "unverifiable", herdr_pane, None
@@ -1215,8 +1364,10 @@ def attach_term_slot(ident: dict, env=None, chain=None) -> dict:
         if slot.startswith("herdr:"):
             e = os.environ if env is None else env
             hsock = (e.get("HERDR_SOCKET_PATH") or "").strip()
-            if hsock and _herdr_owned_socket(hsock):
-                out["herdr_socket"] = os.path.abspath(hsock)
+            if hsock:
+                owned = meta["herdr_socket_owned"] if "herdr_socket_owned" in meta else _herdr_owned_socket(hsock)
+                if owned:
+                    out["herdr_socket"] = os.path.abspath(hsock)
         return out
     if clear_anchor:
         return {**ident, "clear_term_slot": True}

@@ -440,10 +440,10 @@ def system32() -> Path:
     return Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32"  # never a program from PATH
 
 
-def user_identity() -> tuple[str | None, str]:
+def user_identity(timeout: float = 20.0) -> tuple[str | None, str]:
     """Return `(domain_qualified_user, sid)` from `whoami.exe /user /fo csv /nh`."""
     r = subprocess.run([str(system32() / "whoami.exe"), "/user", "/fo", "csv", "/nh"], capture_output=True,
-                       encoding="utf-8", errors="replace", timeout=20)
+                       encoding="utf-8", errors="replace", timeout=max(0.05, float(timeout)))
     out = r.stdout or ""
     m = re.search(r'"([^"]+)",\s*"(S-1-[0-9-]+)"', out)
     if m:
@@ -553,8 +553,9 @@ def verify_icacls_output(output: str, current_sid: str | None = None,
     return True, f"private Windows ACL verified ({', '.join(dict.fromkeys(principals))})"
 
 
-def private_state(path, top: bool = False, runner=None, sid_fn=None) -> tuple[bool | None, str]:
+def private_state(path, top: bool = False, runner=None, sid_fn=None, timeout: float = 15.0) -> tuple[bool | None, str]:
     """Verify Windows folder/file privacy via `.acl-set` and `icacls.exe` (when available on Windows)."""
+    deadline = time.monotonic() + max(0.05, float(timeout))
     p = Path(path)
     icacls_exe = system32() / "icacls.exe"
     can_run_icacls = runner is not None or (os.name == "nt" and icacls_exe.is_file())
@@ -576,16 +577,22 @@ def private_state(path, top: bool = False, runner=None, sid_fn=None) -> tuple[bo
         if sid_fn is not None:
             sid_val = sid_fn()
         else:
-            whoami_user, sid_val = user_identity()
-    except OSError:
+            rem_w = deadline - time.monotonic()
+            if rem_w <= 0:
+                return None, f"timed out before checking ACL on {p}"
+            whoami_user, sid_val = user_identity(timeout=rem_w)
+    except (OSError, subprocess.SubprocessError):
         sid_val = None
     try:
         if runner is not None:
             rc, out_txt = runner([str(icacls_exe), str(p)])
         else:
+            rem_i = deadline - time.monotonic()
+            if rem_i <= 0:
+                return None, f"timed out running icacls on {p}"
             r = subprocess.run(
                 [str(icacls_exe), str(p)],
-                capture_output=True, encoding="utf-8", errors="replace", timeout=15,
+                capture_output=True, encoding="utf-8", errors="replace", timeout=rem_i,
             )
             rc, out_txt = r.returncode, (r.stdout or "") + (r.stderr or "")
     except (OSError, subprocess.SubprocessError) as e:

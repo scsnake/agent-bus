@@ -2006,3 +2006,113 @@ def test_platform_independent_classifiers_join_and_recovery(bus, clock, outbox, 
                                "cwd": "/proj/sh", "pid": 910, "term_slot": canon_slot, "has_token": True}])
     ops.recover(bus, "user:cli", apply=True, deliver=outbox)
     assert Path(canon_sock) in ops._saved_herdr_sockets(bus)
+
+
+def test_windows_herdr_marker_acl_and_cli_rpc(tmp_path):
+    """Windows Herdr uses a small regular marker file + `herdr.exe` CLI RPC honoring `HERDR_SOCKET_PATH`."""
+    import json
+
+    appdata = tmp_path / "AppData" / "Roaming"
+    herdr_dir = appdata / "herdr"
+    herdr_dir.mkdir(parents=True)
+    sock = herdr_dir / "herdr.sock"
+    sock.write_text("68456:1798703215704147900", encoding="utf-8")
+
+    # 1) `_herdr_owned_socket` Windows path: regular small marker + private ACL -> True; oversized / symlink / bad ACL -> False.
+    assert delivery._herdr_owned_socket(sock, win_acl_fn=lambda _p: True) is True
+    assert delivery._herdr_owned_socket(sock, win_acl_fn=lambda _p: False) is False
+    big = herdr_dir / "big.sock"
+    big.write_bytes(b"x" * 512)
+    assert delivery._herdr_owned_socket(big, win_acl_fn=lambda _p: True) is False
+    empty = herdr_dir / "empty.sock"
+    empty.write_bytes(b"")
+    assert delivery._herdr_owned_socket(empty, win_acl_fn=lambda _p: True) is False
+    link = herdr_dir / "link.sock"
+    try:
+        link.symlink_to(sock)
+    except OSError:
+        pass
+    else:
+        assert delivery._herdr_owned_socket(link, win_acl_fn=lambda _p: True) is False
+
+    # 2) `_herdr_socket_candidates` discovers `%APPDATA%/herdr/herdr.sock` and `sessions/<name>/herdr.sock`.
+    sess_sock = herdr_dir / "sessions" / "work" / "herdr.sock"
+    sess_sock.parent.mkdir(parents=True)
+    sess_sock.write_text("70000:1798703215704147999", encoding="utf-8")
+    cands = ops._herdr_socket_candidates(env={"APPDATA": str(appdata)}, win_acl_fn=lambda _p: True)
+    assert sock in cands and sess_sock in cands
+
+    # 3) `_herdr_windows_cli_rpc` strips `HERDR_MACHINE`/`HERDR_SESSION`, pins `HERDR_SOCKET_PATH`,
+    #    rejects script shims and leading-dash pane IDs, and maps `server_not_running` + `pane_not_found`.
+    seen_calls: list[tuple[list[str], dict[str, str]]] = []
+    fake_exe = tmp_path / "herdr.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    def fake_runner(argv, env, timeout):
+        seen_calls.append((argv, dict(env)))
+        if argv[1:] == ["pane", "process-info", "--pane", "w7:p1"]:
+            return 0, json.dumps({"id": "cli:pane:process_info", "result": {
+                "process_info": {"pane_id": "w7:p1", "shell_pid": 72848,
+                                 "foreground_processes": [{"pid": 74688, "name": "claude.exe"}]}
+            }}), ""
+        if argv[1:] == ["pane", "process-info", "--pane", "w99:p99"]:
+            return 1, "", json.dumps({"error": {"code": "pane_not_found", "message": "pane not found"}})
+        if argv[1:] == ["api", "snapshot"]:
+            return 0, json.dumps({"id": "cli:api:snapshot", "result": {
+                "snapshot": {"panes": [{"pane_id": "w7:p1"}, {"pane_id": "w8:p1"}]}
+            }}), ""
+        return 1, "", json.dumps({"error": {"code": "server_not_running", "message": "stopped"}})
+
+    base_env = {"HERDR_BIN_PATH": str(fake_exe), "HERDR_MACHINE": "remote-box", "HERDR_SESSION": "other"}
+    res_pi = delivery._herdr_windows_cli_rpc(
+        sock, "pane.process_info", {"pane_id": "w7:p1"}, runner=fake_runner, env=base_env,
+    )
+    assert res_pi is not None and res_pi["process_info"]["shell_pid"] == 72848
+    assert seen_calls[-1][0] == [str(fake_exe), "pane", "process-info", "--pane", "w7:p1"]
+    assert seen_calls[-1][1]["HERDR_SOCKET_PATH"] == str(sock)
+    assert "HERDR_MACHINE" not in seen_calls[-1][1] and "HERDR_SESSION" not in seen_calls[-1][1]
+
+    res_miss = delivery._herdr_windows_cli_rpc(
+        sock, "pane.process_info", {"pane_id": "w99:p99"}, return_error=True, runner=fake_runner, env=base_env,
+    )
+    assert res_miss == {"_error": {"code": "pane_not_found", "message": "pane not found"}}
+
+    res_down = delivery._herdr_windows_cli_rpc(
+        sock, "pane.process_info", {"pane_id": "w1:p9"}, return_error=True, runner=fake_runner, env=base_env,
+    )
+    assert res_down == {"_not_running": True}
+
+    res_snap = delivery._herdr_windows_cli_rpc(
+        sock, "session.snapshot", {}, runner=fake_runner, env=base_env,
+    )
+    assert res_snap is not None and len(res_snap["snapshot"]["panes"]) == 2
+
+    # Leading-dash pane_id and `.cmd`/`.ps1` shims are refused without spawning a subprocess.
+    assert delivery._herdr_windows_cli_rpc(
+        sock, "pane.process_info", {"pane_id": "--help"}, runner=fake_runner, env=base_env,
+    ) is None
+    bad_shim = tmp_path / "herdr.cmd"
+    bad_shim.write_text("@echo off\n", encoding="utf-8")
+    assert delivery._herdr_windows_cli_rpc(
+        sock, "session.snapshot", {}, bin_path=str(bad_shim), runner=fake_runner,
+    ) is None
+    exe_link = tmp_path / "herdr-link.exe"
+    try:
+        exe_link.symlink_to(fake_exe)
+    except OSError:
+        pass
+    else:
+        assert delivery._herdr_windows_cli_rpc(
+            sock, "session.snapshot", {}, bin_path=str(exe_link), runner=fake_runner,
+        ) is None
+        assert delivery._find_windows_herdr_bin(env={"HERDR_BIN_PATH": str(exe_link)}) != str(exe_link)
+
+    # 4) Moved pane resolution works end-to-end via the Windows CLI RPC callback.
+    def win_rpc(sp, method, params, timeout=0.8):
+        return delivery._herdr_windows_cli_rpc(
+            sp, method, params, timeout=timeout, return_error=True, runner=fake_runner, env=base_env,
+        )
+
+    assert delivery._resolve_herdr_caller_pane(
+        str(sock), "w99:p99", ancestors=[74688, 72848], anc_complete=False, rpc=win_rpc,
+    ) == ("matched", "w7:p1", 74688)

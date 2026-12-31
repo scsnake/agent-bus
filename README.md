@@ -270,7 +270,7 @@ bus daemon install --apply      # background sync daemon (systemd / launchd / Wi
 
 Pathway A hub extras:
 
-- **Mobile status UI (`GET /ui`, `GET /api/status`):** read-only live dashboard of devices, nodes, and tasks (bearer token with `--tier readonly` or `--tier peer`, preserved scroll on mobile Safari). Front the hub with `tailscale serve --bg --https=8796 https+insecure://<hub-ip>:8795` and set `"mcp": {"allowed_hosts": ["<host>.<tailnet>.ts.net"]}` in `hub.json` to browse over Let's Encrypt HTTPS without certificate warnings.
+- **Mobile status UI (`GET /ui`, `GET /api/status`, `POST /api/ui/action`):** live dashboard of devices, nodes, and tasks (preserved scroll on mobile Safari). Tokens with `--tier readonly` stay strictly view-only (zero action buttons, HTTP 403 on write); tokens with `--tier peer` or `--tier owner` unlock interactive reply (for `blocked`/open tasks), quick session messages, and task cancellation via a native modal dialog. Front the hub with `tailscale serve --bg --https=8796 https+insecure://<hub-ip>:8795` and set `"mcp": {"allowed_hosts": ["<host>.<tailnet>.ts.net"]}` in `hub.json` to browse over Let's Encrypt HTTPS without certificate warnings.
 - **Streamable HTTP Remote MCP (`POST /mcp`, `DELETE /mcp`):** connect remote or desktop MCP clients directly to the hub using a dedicated `--tier readonly` or `--tier peer` token.
 - **Webhook alerts (`alerts` in `config.json` or `hub.json`):** optional fire-and-forget Discord or Telegram notifications on `blocked` or `orphaned` tasks (off by default).
 

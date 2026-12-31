@@ -270,7 +270,7 @@ bus daemon install --apply      # 安裝背景同步常駐程式（systemd / lau
 
 路徑 A Hub 擴充功能：
 
-- **手機狀態頁（`GET /ui`、`GET /api/status`）：** 唯讀即時面板，顯示所有裝置、節點與任務（需 `--tier readonly` 或 `--tier peer` token，並修正手機 Safari 自動重新整理時的捲動位置）。搭配 `tailscale serve --bg --https=8796 https+insecure://<hub-ip>:8795` 與 `hub.json` 的 `"mcp": {"allowed_hosts": ["<host>.<tailnet>.ts.net"]}`，即可在手機瀏覽器以 Let's Encrypt HTTPS 無警告存取。
+- **手機狀態頁（`GET /ui`、`GET /api/status`、`POST /api/ui/action`）：** 即時面板，顯示所有裝置、節點與任務（修正手機 Safari 自動重新整理時的捲動位置）。`--tier readonly` token 嚴格維持唯讀（不顯示操作按鈕、寫入一律回傳 403）；`--tier peer` 或 `--tier owner` token 可透過原生對話框回覆 `blocked`／進行中任務、發送快速訊息給工作階段與取消任務。搭配 `tailscale serve --bg --https=8796 https+insecure://<hub-ip>:8795` 與 `hub.json` 的 `"mcp": {"allowed_hosts": ["<host>.<tailnet>.ts.net"]}`，即可在手機瀏覽器以 Let's Encrypt HTTPS 無警告存取。
 - **Streamable HTTP Remote MCP（`POST /mcp`、`DELETE /mcp`）：** 讓遠端或桌面端 MCP 用戶端以專屬 `--tier readonly` 或 `--tier peer` token 直接連上 Hub。
 - **Webhook 通知（`config.json` 或 `hub.json` 的 `alerts`）：** 任務變為 `blocked` 或 `orphaned` 時，選用發送 Discord 或 Telegram 通知（預設關閉）。
 

@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import socket
+import sqlite3
 import ssl
 import subprocess
 import threading
@@ -24,7 +25,7 @@ from ..envelope import SHA256_RE
 from ..store import MAX_REPORT_CHARS, BusError
 from .board import HubForbidden, HubFull, HubStore
 from .remote_mcp import HubRemoteMcp, McpHttpError, validate_mcp_config
-from .ui import UI_CSP, build_status_snapshot, render_status_html
+from .ui import UI_CSP, build_status_snapshot, execute_ui_action, render_status_html
 
 # 256 KiB comfortably holds a 16,384-char Unicode task body + JSON escaping + envelope metadata.
 MAX_JSON_BODY = 256 * 1024
@@ -400,6 +401,65 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/api/ui/action":
+            read_done = False
+            if (self.headers.get("X-Agent-Bus-UI") or "").strip() != "1":
+                return self._send_json(
+                    403, {"error": "missing X-Agent-Bus-UI header"},
+                    extra_headers=self._security_headers(), force_close=True,
+                )
+            try:
+                self.server.remote_mcp.check_origin_and_host(
+                    self.headers,
+                    server_host=self.server.bind_host,
+                    server_port=int(self.server.server_address[1]),
+                    is_tls=(self.server.ssl_context is not None),
+                    allow_cors_origins=False,
+                )
+            except McpHttpError as e:
+                return self._send_json(
+                    e.status, {"error": e.message},
+                    extra_headers=self._security_headers(), force_close=True,
+                )
+            try:
+                viewer = self._auth_read_viewer()
+            except sqlite3.Error as e:
+                return self._send_json(
+                    503, {"error": f"hub database busy; retry ({str(e)[:120]})"},
+                    extra_headers=self._security_headers(), force_close=True,
+                )
+            if not viewer:
+                return self._send_json(
+                    401, {"error": "unauthorized"},
+                    extra_headers=self._security_headers(), force_close=True,
+                )
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return self._send_json(
+                    415, {"error": "Content-Type must be application/json"},
+                    extra_headers=self._security_headers(), force_close=True,
+                )
+            try:
+                raw_body = self._read_body(MAX_JSON_BODY)
+                read_done = True
+                body = json.loads(raw_body.decode("utf-8") or "{}")
+                out = execute_ui_action(self.server.remote_mcp, viewer, body)
+                return self._send_json(200, out, extra_headers=self._security_headers())
+            except HubForbidden as e:
+                return self._send_json(
+                    403, {"error": str(e)[:300]},
+                    extra_headers=self._security_headers(), force_close=not read_done,
+                )
+            except (BusError, ValueError) as e:
+                return self._send_json(
+                    400, {"error": str(e)[:300]},
+                    extra_headers=self._security_headers(), force_close=not read_done,
+                )
+            except sqlite3.Error as e:
+                return self._send_json(
+                    503, {"error": f"hub database busy; the action may already have been queued ({str(e)[:120]})"},
+                    extra_headers=self._security_headers(), force_close=not read_done,
+                )
         if parsed.path == "/mcp":
             if not self.server.remote_mcp.enabled:
                 return self._send_json(404, {"error": "not found"}, force_close=True)

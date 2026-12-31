@@ -1272,9 +1272,360 @@ eval(uiCode);
 })().catch((e) => { console.error(e); process.exit(1); });
 """
     harness_js = harness.replace("__SEED_JSON__", json.dumps(seed)).replace("__UI_CODE__", json.dumps(scripts[0]))
-    run_proc = subprocess.run(["node", "-e", harness_js], text=True, capture_output=True)
+    run_proc = subprocess.run(["node"], input=harness_js, encoding="utf-8", capture_output=True)
     assert run_proc.returncode == 0, run_proc.stderr
     assert "UI_HARNESS_OK" in run_proc.stdout
+
+
+def test_hub_ui_interactive_actions_auth_csrf_and_tiers(tmp_path):
+    """POST /api/ui/action enforces peer/owner tiers, X-Agent-Bus-UI, same-origin, and dispatches reply/message/cancel."""
+    clk = Clock()
+    hub_dir = tmp_path / "hub-act"
+    init_hub(hub_dir, host="127.0.0.1", port=0, device_id="hub", apply=True)
+    cfg = json.loads((hub_dir / "hub.json").read_text(encoding="utf-8"))
+    cfg["mcp"] = {"allowed_origins": ["https://thirdparty.example"]}
+    (hub_dir / "hub.json").write_text(json.dumps(cfg), encoding="utf-8")
+    srv = make_hub_server(hub_dir, host="127.0.0.1", port=0, allow_http=True, now=clk)
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    # Also include hub's own origin in mcp.allowed_origins to prove same-origin UI actions still succeed!
+    srv.remote_mcp.config["allowed_origins"].append(base)
+    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    th.start()
+    store = srv.store
+    tokens = {
+        dev: store.auth.add_device(dev, tier=tier)["token"]
+        for dev, tier in [("mac", "owner"), ("worker", "peer"), ("phone-ro", "readonly"), ("phone-peer", "peer")]
+    }
+    try:
+        # Register worker presence (one public @w1, one unrelated team-only @secret) + blocked task.
+        store.publish_presence("worker", {
+            "device": "worker",
+            "sessions": [
+                {"address": "@w1", "kind": "claude", "role": "worker", "state": "live", "expose": "all"},
+                {"address": "@secret", "kind": "claude", "role": "worker", "state": "live", "expose": "team", "lead": "worker/@boss"},
+            ],
+        })
+        code, _, raw_create = _mcp_post(
+            base, tokens["phone-peer"],
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "task_create", "arguments": {"to": "worker/@w1", "title": "Fix bug", "me": "@ui"}}},
+        )
+        assert code == 200
+        created = json.loads(json.loads(raw_create.decode("utf-8"))["result"]["content"][0]["text"])
+        gid = created["global_id"]
+
+        # Worker claims and marks task blocked.
+        for call_id, t_name, t_args in [
+            (2, "task_claim", {"task_id": gid, "me": "@w1"}),
+            (3, "task_update", {"task_id": gid, "state": "blocked", "note": "Approve deploy?", "me": "@w1"}),
+        ]:
+            c, _, raw_r = _mcp_post(base, tokens["worker"],
+                                    {"jsonrpc": "2.0", "id": call_id, "method": "tools/call",
+                                     "params": {"name": t_name, "arguments": t_args}})
+            assert c == 200 and not json.loads(raw_r.decode("utf-8"))["result"]["isError"]
+
+        # 1) readonly snapshot reports can_act=False, can_reply=False, can_cancel=False, can_message=False.
+        c_ro, _, b_ro = _http_call(f"{base}/api/status", headers={"Authorization": f"Bearer {tokens['phone-ro']}"})
+        assert c_ro == 200
+        snap_ro = json.loads(b_ro.decode("utf-8"))
+        assert snap_ro["can_act"] is False
+        assert snap_ro["tasks"]["attention"][0]["can_reply"] is False
+        assert snap_ro["tasks"]["attention"][0]["can_cancel"] is False
+        assert all(not s["can_message"] for d in snap_ro["devices"] for s in d["sessions"])
+
+        # 2) peer snapshot reports can_act=True, can_reply=True, can_cancel=True (creator is phone-peer/@ui),
+        #    and can_message=True for @w1 (expose='all') while False for unrelated @secret (expose='team').
+        c_p, _, b_p = _http_call(f"{base}/api/status", headers={"Authorization": f"Bearer {tokens['phone-peer']}"})
+        assert c_p == 200
+        snap_p = json.loads(b_p.decode("utf-8"))
+        assert snap_p["can_act"] is True
+        assert snap_p["tasks"]["attention"][0]["can_reply"] is True
+        assert snap_p["tasks"]["attention"][0]["can_cancel"] is True
+        by_addr = {s["full_address"]: s for d in snap_p["devices"] for s in d["sessions"]}
+        assert by_addr["worker/@w1"]["can_message"] is True
+        if "worker/@secret" in by_addr:
+            assert by_addr["worker/@secret"]["can_message"] is False
+
+        def _act(token, payload, extra_hdrs=None, use_basic=False):
+            auth = _basic_header("user", token) if use_basic else f"Bearer {token}"
+            hdrs = {
+                "Authorization": auth,
+                "Content-Type": "application/json",
+                "X-Agent-Bus-UI": "1",
+            }
+            if extra_hdrs:
+                hdrs.update(extra_hdrs)
+            return _http_call(
+                f"{base}/api/ui/action",
+                method="POST",
+                headers=hdrs,
+                body=json.dumps(payload).encode("utf-8"),
+            )
+
+        # 3) CSRF / header / tier rejections:
+        c_nohdr, _, _ = _http_call(
+            f"{base}/api/ui/action", method="POST",
+            headers={"Authorization": f"Bearer {tokens['phone-peer']}", "Content-Type": "application/json"},
+            body=b'{"action":"message","to":"worker/@w1","text":"hi"}',
+        )
+        assert c_nohdr == 403
+        # Cross-origin Origin (even if in mcp.allowed_origins!) -> 403
+        c_xorig, _, _ = _act(tokens["phone-peer"], {"action": "message", "to": "worker/@w1", "text": "hi"},
+                             extra_hdrs={"Origin": "https://thirdparty.example"})
+        assert c_xorig == 403
+        # readonly token -> 403
+        c_ro_act, _, _ = _act(tokens["phone-ro"], {"action": "reply", "task_id": gid, "text": "yes"})
+        assert c_ro_act == 403
+        # Wrong Content-Type -> 415
+        c_ct, _, _ = _act(tokens["phone-peer"], {"action": "message", "to": "worker/@w1", "text": "hi"},
+                          extra_hdrs={"Content-Type": "text/plain"})
+        assert c_ct == 415
+
+        # 4) Peer reply to blocked task via HTTP Basic auth + same-origin Origin succeeds and queues wake for worker/@w1!
+        c_rep, _, b_rep = _act(
+            tokens["phone-peer"],
+            {"action": "reply", "task_id": gid, "to": "worker/@w1", "text": "Yes, go ahead"},
+            extra_hdrs={"Origin": base},
+            use_basic=True,
+        )
+        assert c_rep == 200, b_rep
+        rep_out = json.loads(b_rep.decode("utf-8"))
+        assert rep_out["ok"] is True and rep_out["result"]["to"] == "worker/@w1"
+        assert rep_out["result"]["from"] == "phone-peer/@ui"
+        assert rep_out["result"]["task"] == gid
+
+        # 5) Peer message to live session succeeds.
+        c_msg, _, b_msg = _act(tokens["phone-peer"], {"action": "message", "to": "worker/@w1", "text": "Ping"})
+        assert c_msg == 200, b_msg
+        assert json.loads(b_msg.decode("utf-8"))["result"]["to"] == "worker/@w1"
+
+        # 6) Mismatched reply target rejected with 400.
+        c_bad_to, _, _ = _act(tokens["phone-peer"], {"action": "reply", "task_id": gid, "to": "mac/@other", "text": "x"})
+        assert c_bad_to == 400
+
+        # 7) Peer cancel succeeds for task created by phone-peer/@ui.
+        c_can, _, b_can = _act(tokens["phone-peer"], {"action": "cancel", "task_id": gid, "note": "no longer needed"})
+        assert c_can == 200, b_can
+        assert json.loads(b_can.decode("utf-8"))["result"]["state"] == "cancelled"
+    finally:
+        srv.shutdown()
+        th.join(timeout=5.0)
+        srv.server_close()
+
+
+def test_hub_ui_interactive_dialog_js_harness():
+    """Verify via Node that readonly hides action buttons, peer dialog submits IME-safely, and polling defers while open."""
+    import re
+    import shutil
+    import subprocess
+    from agent_bus.hub.ui import render_status_html
+
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    peer_seed = {
+        "ok": True, "hub_device": "cthgpu", "viewer_device": "phone-peer", "viewer_tier": "peer",
+        "can_act": True, "generated_at": 1000,
+        "counts": {"devices_online": 1, "devices_total": 1, "sessions": 1, "teams": 0,
+                   "tasks_open": 1, "tasks_blocked": 1, "tasks_orphaned": 0, "tasks_done_recent": 0},
+        "devices": [{"device_id": "cthgpu", "online": True, "updated_at": 995, "session_count": 1,
+                     "sessions": [{"address": "@w1", "full_address": "cthgpu/@w1", "kind": "claude",
+                                   "role": "worker", "state": "live", "open_tasks": 1, "can_message": True}]}],
+        "teams": [],
+        "tasks": {
+            "attention": [{"id": "hub/1", "global_id": "hub/1", "state": "blocked", "title": "Deploy?",
+                           "owner": "cthgpu/@w1", "note": "Proceed?", "can_reply": True, "can_cancel": True, "updated_at": 990}],
+            "open": [{"id": "hub/1", "global_id": "hub/1", "state": "blocked", "title": "Deploy?",
+                      "owner": "cthgpu/@w1", "note": "Proceed?", "can_reply": True, "can_cancel": True, "updated_at": 990}],
+            "recent_closed": [],
+        },
+    }
+    html_text = render_status_html(peer_seed).decode("utf-8")
+    scripts = re.findall(r"<script>(.*?)</script>", html_text, flags=re.S)
+    assert len(scripts) == 1
+
+    harness = r"""
+const assert = require("assert");
+const seedJson = __SEED_JSON__;
+const uiCode = __UI_CODE__;
+
+class FakeNode {
+  constructor(tag, id = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.placeholder = "";
+    this.disabled = false;
+    this.open = false;
+    this.returnValue = "";
+    this.dataset = {};
+    this.style = {};
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.scrollLeft = 0;
+    this.scrollTop = 0;
+    this._rect = { top: 0, bottom: 200, height: 200 };
+    this.listeners = {};
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n && n.tagName === "#FRAGMENT") this.children.push(...n.children);
+      else this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  get childNodes() { return this.children; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "open") this.open = true; }
+  removeAttribute(k) { delete this.attrs[k]; if (k === "open") this.open = false; }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatchEvent(ev) { for (const fn of (this.listeners[ev.type] || [])) fn(ev); }
+  focus() { this._focused = true; }
+  showModal() { this.open = true; }
+  close(rv = "") { this.open = false; this.returnValue = rv; this.dispatchEvent({ type: "close" }); }
+  requestSubmit() { this.dispatchEvent({ type: "submit", preventDefault() {} }); }
+  getBoundingClientRect() { return { ...this._rect }; }
+}
+
+const byId = {};
+function reg(tag, id, cls = "", group = "") {
+  const n = new FakeNode(tag, id);
+  if (cls) n.className = cls;
+  if (group) n.dataset.group = group;
+  if (id) byId[id] = n;
+  return n;
+}
+reg("h1", "hub-heading");
+reg("div", "hub-meta");
+reg("div", "error-banner", "banner").hidden = true;
+reg("div", "status-notice", "banner ok").hidden = true;
+reg("div", "kpi-grid", "kpi-grid");
+const panels = [
+  reg("section", "sec-attention", "panel", "attention"),
+  reg("section", "sec-teams", "panel", "teams"),
+  reg("section", "sec-devices", "panel", "devices"),
+  reg("section", "sec-tasks", "panel", "tasks"),
+  reg("section", "sec-closed", "panel", "tasks"),
+];
+for (const id of ["count-attention", "count-teams", "count-devices", "count-open", "count-closed"]) reg("span", id, "badge");
+const wraps = [reg("div", "wrap-attention", "table-wrapper"), reg("div", "wrap-open", "table-wrapper"), reg("div", "wrap-closed", "table-wrapper")];
+reg("div", "grid-teams", "card-grid");
+reg("div", "grid-devices", "card-grid");
+reg("button", "refresh-btn", "btn");
+reg("dialog", "action-dialog");
+reg("h1", "action-dialog-title");
+reg("div", "action-dialog-desc");
+reg("form", "action-form");
+reg("div", "action-field-group");
+reg("label", "action-text-label");
+reg("textarea", "action-text");
+reg("div", "action-dialog-error", "banner").hidden = true;
+reg("button", "action-cancel-btn", "btn");
+reg("button", "action-submit-btn", "btn btn-primary");
+byId["initial-status"] = reg("script", "initial-status");
+byId["initial-status"].textContent = JSON.stringify(seedJson);
+
+function findNodes(root, pred, out = []) {
+  if (!root) return out;
+  if (pred(root)) out.push(root);
+  for (const c of (root.children || [])) findNodes(c, pred, out);
+  return out;
+}
+
+let pollFn = null;
+const fetchCalls = [];
+let nextStatus = JSON.parse(JSON.stringify(seedJson));
+
+global.document = {
+  hidden: false,
+  getElementById: (id) => byId[id] || null,
+  createElement: (tag) => new FakeNode(tag),
+  createTextNode: (t) => ({ tagName: "#TEXT", textContent: String(t) }),
+  createDocumentFragment: () => new FakeNode("#FRAGMENT"),
+  querySelector: (sel) => (sel === "main" ? new FakeNode("main") : sel === ".topbar" ? new FakeNode("header") : null),
+  querySelectorAll: (sel) => sel === "section.panel" ? panels : sel === ".table-wrapper" ? wraps : [],
+  addEventListener: () => {},
+};
+global.window = { scrollX: 0, scrollY: 0, scrollTo: () => {}, getSelection: () => ({ type: "None", toString: () => "" }), addEventListener: () => {} };
+global.setInterval = (fn) => { pollFn = fn; return 1; };
+global.requestAnimationFrame = (fn) => { fn(); return 1; };
+global.cancelAnimationFrame = () => {};
+global.fetch = async (url, opts) => {
+  fetchCalls.push({ url, opts });
+  if (url === "/api/ui/action") {
+    return { ok: true, status: 200, json: async () => ({ ok: true, action: "reply", result: { to: "cthgpu/@w1" } }) };
+  }
+  return { ok: true, status: 200, json: async () => nextStatus };
+};
+
+eval(uiCode);
+
+(async () => {
+  const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+  const replyBtns = findNodes(byId["wrap-attention"], (n) => n.tagName === "BUTTON" && n.dataset.action === "reply");
+  const msgBtns = findNodes(byId["grid-devices"], (n) => n.tagName === "BUTTON" && n.dataset.action === "message");
+  assert.strictEqual(replyBtns.length, 1, "peer renders Reply button");
+  assert.strictEqual(msgBtns.length, 1, "peer renders Msg button");
+
+  // Open Reply dialog -> verify modal opens and polling defers while open!
+  replyBtns[0].dispatchEvent({ type: "click" });
+  assert.strictEqual(byId["action-dialog"].open, true, "dialog opened");
+  nextStatus = JSON.parse(JSON.stringify(seedJson));
+  nextStatus.counts.tasks_blocked = 0;
+  nextStatus.tasks.attention = [];
+  pollFn();
+  await settle();
+  assert.strictEqual(byId["count-attention"].textContent, "1", "polling deferred while dialog open");
+
+  // IME-composing Ctrl+Enter must NOT submit!
+  byId["action-text"].value = "核准";
+  for (const fn of (byId["action-text"].listeners.keydown || [])) {
+    fn({ key: "Enter", ctrlKey: true, isComposing: true, keyCode: 229, preventDefault() {} });
+  }
+  await settle();
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/ui/action").length, 0, "IME composing must not submit");
+
+  // Non-composing Ctrl+Enter submits POST /api/ui/action with X-Agent-Bus-UI: 1 and closes dialog!
+  for (const fn of (byId["action-text"].listeners.keydown || [])) {
+    fn({ key: "Enter", ctrlKey: true, isComposing: false, keyCode: 13, preventDefault() {} });
+  }
+  await settle();
+  const actCalls = fetchCalls.filter((c) => c.url === "/api/ui/action");
+  assert.strictEqual(actCalls.length, 1, "action submitted once");
+  assert.strictEqual(actCalls[0].opts.headers["X-Agent-Bus-UI"], "1");
+  assert.deepStrictEqual(JSON.parse(actCalls[0].opts.body), {
+    action: "reply", task_id: "hub/1", to: "cthgpu/@w1", text: "核准",
+  });
+  assert.strictEqual(byId["action-dialog"].open, false, "dialog closed on success");
+  assert.strictEqual(byId["action-dialog"].returnValue, "", "returnValue reset on close");
+  assert.strictEqual(byId["status-notice"].hidden, false, "status notice displayed");
+
+  // Readonly snapshot renders ZERO action buttons:
+  nextStatus = JSON.parse(JSON.stringify(seedJson));
+  nextStatus.can_act = false;
+  nextStatus.viewer_tier = "readonly";
+  nextStatus.devices[0].sessions[0].can_message = false;
+  nextStatus.tasks.attention[0].can_reply = false;
+  nextStatus.tasks.attention[0].can_cancel = false;
+  nextStatus.tasks.open[0].can_reply = false;
+  nextStatus.tasks.open[0].can_cancel = false;
+  pollFn();
+  await settle();
+  assert.strictEqual(findNodes(byId["wrap-attention"], (n) => n.tagName === "BUTTON").length, 0, "readonly has zero task buttons");
+  assert.strictEqual(findNodes(byId["grid-devices"], (n) => n.tagName === "BUTTON").length, 0, "readonly has zero device buttons");
+  // Verify dialog event listeners were registered exactly once even after multiple renders!
+  assert.strictEqual((byId["action-form"].listeners.submit || []).length, 1, "action-form has single submit listener");
+  assert.strictEqual((byId["action-text"].listeners.keydown || []).length, 1, "action-text has single keydown listener");
+  console.log("UI_DIALOG_HARNESS_OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    harness_js = harness.replace("__SEED_JSON__", json.dumps(peer_seed)).replace("__UI_CODE__", json.dumps(scripts[0]))
+    run_proc = subprocess.run(["node"], input=harness_js, encoding="utf-8", capture_output=True)
+    assert run_proc.returncode == 0, run_proc.stderr
+    assert "UI_DIALOG_HARNESS_OK" in run_proc.stdout
+
 
 
 

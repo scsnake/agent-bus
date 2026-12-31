@@ -1987,11 +1987,13 @@ def _saved_herdr_sockets(bus: Bus) -> list[Path]:
 
 
 def _herdr_socket_candidates(herdr_dir: Path | None = None, env=None,
-                             extra_sockets: list[Path] | None = None) -> list[Path]:
-    """Candidate local Herdr Unix sockets owned by the current user."""
+                             extra_sockets: list[Path] | None = None,
+                             *, win_acl_fn=None, deadline: float | None = None,
+                             incomplete_out: list[str] | None = None) -> list[Path]:
+    """Candidate local Herdr sockets/markers owned by the current user (POSIX AF_UNIX or Windows marker)."""
     import os
-    import stat
-    if not hasattr(os, "getuid"):
+    import time
+    if not hasattr(os, "getuid") and os.name != "nt" and win_acl_fn is None:
         return []
     env = os.environ if env is None else env
     dirs: list[Path] = []
@@ -2004,6 +2006,9 @@ def _herdr_socket_candidates(herdr_dir: Path | None = None, env=None,
         xdg = (env.get("XDG_CONFIG_HOME") or "").strip()
         if xdg:
             dirs.append(Path(xdg) / "herdr")
+        appdata = (env.get("APPDATA") or "").strip()
+        if appdata and (os.name == "nt" or win_acl_fn is not None):
+            dirs.append(Path(appdata) / "herdr")
         dirs.append(oslayer.user_home() / ".config" / "herdr")
     raw: list[Path] = []
     allow_env_sock = (herdr_dir is None and not env_override) or (env is not os.environ)
@@ -2021,33 +2026,50 @@ def _herdr_socket_candidates(herdr_dir: Path | None = None, env=None,
                     raw.append(child / "herdr.sock")
         except OSError:
             pass
-    uid = os.getuid()
+    # Deduplicate by canonical path BEFORE running Windows ACL checks so one marker is verified at most once.
+    win_mode = os.name == "nt" or win_acl_fn is not None
+    deduped: list[Path] = []
     seen: set[str] = set()
-    out: list[Path] = []
     for p in raw:
+        p_str = str(p)
         try:
-            st = p.stat()
+            if win_mode and os.path.islink(p_str):
+                continue
+            os.lstat(p_str) if win_mode else os.stat(p_str)
         except OSError:
             continue
-        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
-            continue
-        real = os.path.realpath(p)
+        real = delivery._canonical_herdr_socket(p_str) or os.path.realpath(p_str)
         if real not in seen:
             seen.add(real)
+            deduped.append(p)
+    out: list[Path] = []
+    for p in deduped:
+        rem = 1.0 if deadline is None else (deadline - time.monotonic())
+        if rem <= 0:
+            if incomplete_out is not None:
+                incomplete_out.append(str(p))
+            continue
+        st = delivery._herdr_owned_socket(
+            p, win_acl_fn=win_acl_fn, timeout=min(1.0, rem), return_status=True,
+        )
+        if st == "ok":
             out.append(p)
+        elif st == "timeout" and incomplete_out is not None:
+            incomplete_out.append(str(p))
     return out
 
 
 def _query_one_herdr_socket(sock_path: Path, per_sock: float, total_deadline: float,
                             return_incomplete: bool = False):
-    """Query one Herdr Unix socket for all pane root/foreground PIDs within its own capped deadline."""
+    """Query one Herdr socket for all pane root/foreground PIDs within its own capped deadline."""
     import time
     now = time.monotonic()
     if now >= total_deadline:
         return ({}, True) if return_incomplete else {}
     sock_deadline = min(total_deadline, now + per_sock)
     snap_res = delivery.herdr_socket_rpc(
-        sock_path, "session.snapshot", {}, timeout=min(0.6, sock_deadline - now), return_error=True
+        sock_path, "session.snapshot", {}, timeout=min(0.6, sock_deadline - now),
+        return_error=True, owned_checked=True,
     )
     if isinstance(snap_res, dict) and snap_res.get("_not_running"):
         # Dead/stale socket file left by a stopped Herdr server (ECONNREFUSED/ENOENT): not an incomplete scan.
@@ -2073,7 +2095,7 @@ def _query_one_herdr_socket(sock_path: Path, per_sock: float, total_deadline: fl
             incomplete = True
             break
         pi_res = delivery.herdr_socket_rpc(sock_path, "pane.process_info", {"pane_id": pane_id},
-                                           timeout=min(0.4, rem))
+                                           timeout=min(0.4, rem), owned_checked=True)
         info = pi_res.get("process_info") if isinstance(pi_res, dict) else None
         if not isinstance(info, dict):
             incomplete = True
@@ -2116,11 +2138,14 @@ def _herdr_root_slots(query_herdr=None, herdr_dir: Path | None = None, env=None,
                 pane_slot[vpid] = cleaned
         return pane_slot
 
-    cands = _herdr_socket_candidates(herdr_dir=herdr_dir, env=env, extra_sockets=extra_sockets)
-    if not cands:
-        return {}
     total_deadline = time.monotonic() + max(0.1, float(total_timeout))
     per_sock = max(0.05, float(per_socket_timeout))
+    cands = _herdr_socket_candidates(
+        herdr_dir=herdr_dir, env=env, extra_sockets=extra_sockets,
+        deadline=total_deadline, incomplete_out=incomplete_out,
+    )
+    if not cands:
+        return {}
 
     def _record_sock(sp: Path, res: dict[int, str]) -> None:
         if sockets_out is not None and res:
