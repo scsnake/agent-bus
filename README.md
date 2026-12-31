@@ -6,7 +6,7 @@ A local task bus between AI coding agent sessions: **Claude Code**, **Codex CLI*
 
 One session gives a task to another session. The worker claims the task, does the work and reports the result. The bus wakes each session when it has something to do. You do not type into the other terminal.
 
-> **Status: v0.1.0 (ready for real use on macOS, Linux, and Windows 10).** Tested on macOS, Ubuntu Linux (kernel 6.8), and Windows 10 (22H2) with Claude Code, Codex CLI, and agy (DESIGN.md sections 7.11 and 10). Optional cross-device mode is off by default; Tailscale/private-network HTTPS hub (Pathway A) is verified live between macOS and Linux, and encrypted sync folder (Pathway C) is built and tested. Windows 11 is not tested yet. The local send methods use CLI features that are new, hidden, or internal (see [Limits](#limits)), so CLI updates can affect them.
+> **Status: v0.4.0 (ready for real use on macOS, Linux, and Windows 10).** Tested on macOS, Ubuntu Linux (kernel 6.8), and Windows 10 (22H2) with Claude Code, Codex CLI, and agy (DESIGN.md sections 7.11 and 10). Optional cross-device mode is off by default; Tailscale/private-network HTTPS hub (Pathway A, with mobile `/ui` status page, Streamable HTTP Remote MCP `/mcp`, and optional Discord/Telegram webhook alerts) is verified live across macOS, Linux, WSL, and Windows, and encrypted sync folder (Pathway C) and private Git (Pathway E) relays are built and tested. Works natively inside **Herdr (`0.9.5` TUI)**, `tmux`, and plain terminal tabs (`bus recover` rebinds `term_slot` anchors across all three). Windows 11 is not tested yet. The local send methods use CLI features that are new, hidden, or internal (see [Limits](#limits)), so CLI updates can affect them.
 
 ## Quick start
 
@@ -256,16 +256,23 @@ bus doctor --apply              # also the safe fixes: remove gone nodes, unassi
 
 ### Cross-device (optional, off by default)
 
-A fresh install runs locally only (`cross_device: false`, `device_id: "local"`). When you want sessions on two machines (for example a laptop and an always-on server on Tailscale) to share tasks and 512 KB reports, see [CROSS_DEVICE.md](CROSS_DEVICE.md) for the step-by-step Tailscale Hub and encrypted Sync Folder guides.
+A fresh install runs locally only (`cross_device: false`, `device_id: "local"`). When you want sessions on two or more machines (for example a laptop, a GPU server, WSL, and a Windows PC on Tailscale) to share tasks and 512 KB reports, see [CROSS_DEVICE.md](CROSS_DEVICE.md) for the step-by-step Tailscale Hub, encrypted Sync Folder, and private Git relay guides.
 
 ```sh
 bus remote init                 # 5-question wizard (dry run unless --apply)
 bus remote status               # show current cross-device mode and relay
 bus remote disable --apply      # return to local-only mode cleanly
 bus hub init --host <private-ip> --port 8795 --apply
+bus hub add-device phone --tier readonly --apply   # read-only token for /ui or /mcp
 bus hub install --apply         # background hub service (systemd / launchd)
-bus daemon install --apply      # background sync daemon (systemd / launchd)
+bus daemon install --apply      # background sync daemon (systemd / launchd / Windows Task Scheduler)
 ```
+
+Pathway A hub extras:
+
+- **Mobile status UI (`GET /ui`, `GET /api/status`):** read-only live dashboard of devices, nodes, and tasks (bearer token with `--tier readonly` or `--tier peer`, preserved scroll on mobile Safari). Front the hub with `tailscale serve --bg --https=8796 https+insecure://<hub-ip>:8795` and set `"mcp": {"allowed_hosts": ["<host>.<tailnet>.ts.net"]}` in `hub.json` to browse over Let's Encrypt HTTPS without certificate warnings.
+- **Streamable HTTP Remote MCP (`POST /mcp`, `DELETE /mcp`):** connect remote or desktop MCP clients directly to the hub using a dedicated `--tier readonly` or `--tier peer` token.
+- **Webhook alerts (`alerts` in `config.json` or `hub.json`):** optional fire-and-forget Discord or Telegram notifications on `blocked` or `orphaned` tasks (off by default).
 
 ### Agent hooks (optional)
 
@@ -367,6 +374,7 @@ Put changes in `~/.agent-bus/config.json`. Unknown keys are refused. Times are i
 | `retry_after` | 120 | Retry a failed delivery after this time (minimum 80) |
 | `max_attempts` | 5 | Delivery attempts before a message waits for its end |
 | `lock_ttl` | 120 | Sweep lock end after its last renewal (minimum 80) |
+| `wake_batch_s` | 5.0 | Quiet window (seconds) to coalesce rapid non-urgent wakes to the same session (`0` disables batching; bypassed by `urgent=true` / `--urgent`) |
 | `argv_text` | `"pointer"` | Codex and agy sends: `"pointer"` puts only the sender, ids, recipient address and action (`task_claim`, `task_get` or `bus_inbox(ack=true)`) in the command arguments, with no message text. `"full"` puts the whole text there (see [Security](#security)) |
 | `file_max_bytes` | 104857600 | Largest file to send or receive |
 | `file_total_bytes` | 1073741824 | All kept files on this device |
@@ -437,8 +445,10 @@ The race tests open two connections to one database and force a bad order at a f
 ## Credits
 
 - [agent-intercom](https://github.com/iambashar/agent-intercom): how to post into a Claude Code session and into agy.
-- [mcp_agent_mail](https://github.com/Dicklesworthstone/mcp_agent_mail) and [Ahmed/agentbus](https://github.com/Ahmed/agentbus): ideas for agent mail and shared boards.
+- [mcp_agent_mail](https://github.com/Dicklesworthstone/mcp_agent_mail) and [Ahmed/agentbus](https://github.com/Ahmed/agentbus): ideas for agent mail, advisory file locks, and shared boards.
+- [herdr](https://github.com/herdrdev/herdr) (`0.9.5` TUI): terminal multiplexer socket integration (`term_slot` anchors and recovery).
 - [agent-hover](https://github.com/scsnake/agent-hover): session state of all three CLIs (optional).
+- See [ECOSYSTEM_INTEGRATIONS.md](ECOSYSTEM_INTEGRATIONS.md) for the full list of ecosystem patterns studied and integrated.
 
 ## License
 

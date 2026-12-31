@@ -6,7 +6,7 @@
 
 一個工作階段把任務交給另一個工作階段。接手的一方認領任務、完成工作，再回報結果。有事要做時，匯流排會喚醒該工作階段。你不必切到另一個終端機打字。
 
-> **狀態：v0.1.0（已在 macOS、Linux 與 Windows 10 上實測可用）。** 已在 macOS、Ubuntu Linux（kernel 6.8）與 Windows 10（22H2）上測試 Claude Code、Codex CLI 與 agy（見 DESIGN.md 第 7.11 與第 10 節）。跨裝置模式預設關閉；Tailscale／私有網路 HTTPS Hub（路徑 A）已通過 macOS 與 Linux 實機測試，加密同步資料夾（路徑 C）已完成實作與測試。尚未在 Windows 11 上測試。本機傳送方式用到各 CLI 較新、隱藏或內部的功能（見[限制](#限制)），CLI 更新可能會造成變動。
+> **狀態：v0.4.0（已在 macOS、Linux 與 Windows 10 上實測可用）。** 已在 macOS、Ubuntu Linux（kernel 6.8）與 Windows 10（22H2）上測試 Claude Code、Codex CLI 與 agy（見 DESIGN.md 第 7.11 與第 10 節）。跨裝置模式預設關閉；Tailscale／私有網路 HTTPS Hub（路徑 A，含手機狀態頁 `/ui`、Streamable HTTP Remote MCP `/mcp` 與選用 Discord／Telegram webhook 通知）已跨 macOS、Linux、WSL 與 Windows 實機驗證，加密同步資料夾（路徑 C）與私有 Git 中繼（路徑 E）也已完成實作與測試。完整相容 **Herdr（`0.9.5` TUI）**、`tmux` 與一般終端機分頁（`bus recover` 可跨三者依 `term_slot` 重新綁定工作階段）。尚未在 Windows 11 上測試。本機傳送方式用到各 CLI 較新、隱藏或內部的功能（見[限制](#限制)），CLI 更新可能會造成變動。
 
 ## 快速開始
 
@@ -256,16 +256,23 @@ bus doctor --apply              # 另外做安全的修正：移除已結束的�
 
 ### 跨裝置模式（選用，預設關閉）
 
-全新安裝一律只在單機運作（`cross_device: false`、`device_id: "local"`）。需要讓兩台電腦（例如筆電與 Tailscale 上的常駐伺服器）互相分派任務並傳送 512 KB 報告時，請見 [CROSS_DEVICE.md](CROSS_DEVICE.md) 的 Tailscale Hub 與加密同步資料夾指南。
+全新安裝一律只在單機運作（`cross_device: false`、`device_id: "local"`）。需要讓多台電腦（例如筆電、GPU 伺服器、WSL 與 Tailscale 上的 Windows 電腦）互相分派任務並傳送 512 KB 報告時，請見 [CROSS_DEVICE.md](CROSS_DEVICE.md) 的 Tailscale Hub、加密同步資料夾與私有 Git 中繼指南。
 
 ```sh
 bus remote init                 # 五題引導精靈（未加 --apply 只預覽）
 bus remote status               # 檢視目前跨裝置狀態與中繼設定
 bus remote disable --apply      # 關閉跨裝置並安全回到單機模式
 bus hub init --host <私有IP> --port 8795 --apply
+bus hub add-device phone --tier readonly --apply   # 供 /ui 或 /mcp 使用的唯讀 token
 bus hub install --apply         # 安裝背景 Hub 服務（systemd / launchd）
-bus daemon install --apply      # 安裝背景同步常駐程式（systemd / launchd）
+bus daemon install --apply      # 安裝背景同步常駐程式（systemd / launchd / Windows 工作排程器）
 ```
+
+路徑 A Hub 擴充功能：
+
+- **手機狀態頁（`GET /ui`、`GET /api/status`）：** 唯讀即時面板，顯示所有裝置、節點與任務（需 `--tier readonly` 或 `--tier peer` token，並修正手機 Safari 自動重新整理時的捲動位置）。搭配 `tailscale serve --bg --https=8796 https+insecure://<hub-ip>:8795` 與 `hub.json` 的 `"mcp": {"allowed_hosts": ["<host>.<tailnet>.ts.net"]}`，即可在手機瀏覽器以 Let's Encrypt HTTPS 無警告存取。
+- **Streamable HTTP Remote MCP（`POST /mcp`、`DELETE /mcp`）：** 讓遠端或桌面端 MCP 用戶端以專屬 `--tier readonly` 或 `--tier peer` token 直接連上 Hub。
+- **Webhook 通知（`config.json` 或 `hub.json` 的 `alerts`）：** 任務變為 `blocked` 或 `orphaned` 時，選用發送 Discord 或 Telegram 通知（預設關閉）。
 
 ### 代理 hooks（選用）
 
@@ -366,6 +373,7 @@ timeout = 5
 | `retry_after` | 120 | 傳送失敗後多久重試（最小 80） |
 | `max_attempts` | 5 | 訊息改為等待到期前的傳送次數 |
 | `lock_ttl` | 120 | 清理鎖在最後一次續約後的有效時間（最小 80） |
+| `wake_batch_s` | 5.0 | 合併短時間內同一工作階段非緊急喚醒的安靜視窗（秒；設為 `0` 關閉，傳入 `urgent=true`／`--urgent` 可略過） |
 | `argv_text` | `"pointer"` | 傳給 Codex 與 agy 的內容：`"pointer"` 只在命令參數中放寄件者、編號、收件者位址與對應動作（`task_claim`、`task_get` 或 `bus_inbox(ack=true)`），不含訊息本文；`"full"` 放入全文（見[安全](#安全)） |
 | `file_max_bytes` | 104857600 | 可傳送或接收的單檔上限 |
 | `file_total_bytes` | 1073741824 | 本裝置保存的檔案合計上限 |
@@ -436,8 +444,10 @@ uv run python tools/fault_check.py     # 把舊錯誤放回去；每一個都必
 ## 致謝
 
 - [agent-intercom](https://github.com/iambashar/agent-intercom)：如何把訊息送進 Claude Code 工作階段與 agy。
-- [mcp_agent_mail](https://github.com/Dicklesworthstone/mcp_agent_mail) 與 [Ahmed/agentbus](https://github.com/Ahmed/agentbus)：代理郵件與共用看板的構想。
+- [mcp_agent_mail](https://github.com/Dicklesworthstone/mcp_agent_mail) 與 [Ahmed/agentbus](https://github.com/Ahmed/agentbus)：代理郵件、建議性檔案鎖定與共用看板的構想。
+- [herdr](https://github.com/herdrdev/herdr)（`0.9.5` TUI）：終端機多工器 socket 整合（`term_slot` 錨點與重開機還原）。
 - [agent-hover](https://github.com/scsnake/agent-hover)：三種 CLI 的工作階段狀態（可選）。
+- 完整生態系調查與整合紀錄見 [ECOSYSTEM_INTEGRATIONS.md](ECOSYSTEM_INTEGRATIONS.md)。
 
 ## 授權
 
