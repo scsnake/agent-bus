@@ -1507,11 +1507,14 @@ Goals:
    - Accept `term_slot` in `Bus.add_node` and `Bus.set_node`.
 2. **Detection (`agent_bus/delivery.py`):**
    - `detect_term_slot(env=None) -> str | None`:
-     - If `TMUX` and `TMUX_PANE` are set: query `tmux display-message -p -t <TMUX_PANE> "#{session_name}:#{window_index}.#{pane_index}"` (timeout 2 s) and return `f"tmux:{out}"`. (`%pane_id` resets after a tmux server restart; `session:window.pane` survives `tmux-resurrect`.)
+     - If `TMUX` and `TMUX_PANE` are set: query `tmux -u display-message -p -t <TMUX_PANE> "#{pane_pid} #{session_name}:#{window_index}.#{pane_index}"` (timeout 2 s) and form `f"tmux:{out}"`. (`%pane_id` resets after a tmux server restart; `session:window.pane` survives `tmux-resurrect`.) Missing-target outputs without a numeric PID (such as `" :."`) are rejected as failed queries; when a complete process ancestry proves `pane_pid` is not an ancestor, the inherited `TMUX_PANE` is ignored.
+     - If `HERDR_PANE_ID` (or `HERDR_PANE`) and `HERDR_SOCKET_PATH` are set: verify/re-resolve the caller's current pane via Herdr's local Unix socket API (`pane.process_info` / `session.snapshot`, handling moved panes and rejecting contradicted inherited env), and form `f"herdr:<server_id>:<pane_id>"` where `<server_id>` is `<label>-<sha256[:12]>` of the canonical socket path (so distinct config roots and custom sockets never collide). Socket verification and recovery discovery are POSIX-only; unverified Herdr env slots are never saved as recovery anchors or used for automatic take-over.
+     - When both `tmux` and `herdr` are present, pick the nearest multiplexer in process ancestry (handling both tmux-inside-herdr and herdr-inside-tmux).
      - Else if `ITERM_SESSION_ID` is set: take the UUID after `:` (or the trimmed value if no `:`) and return `f"iterm:{uid}"`. iTerm2 preserves this UUID across logout/reboot restore.
+     - Else check `WEZTERM_PANE` (`wezterm:<gui_pid>:<pane>` or `wezterm:<pane>`) and `WT_SESSION` (`wt:<uuid>`).
      - Else return `None`.
-   - `delivery.shell_identity` attaches `"term_slot"` (when detected). `ops.join` / `ops.lead` store it on the node when present.
-   - When a fresh session runs `bus join --take-over` (or `bus lead --take-over`) without giving a `NAME` and its `term_slot` uniquely matches one `gone` node of the same `kind` (and matching `cwd` when both are set), `ops.join` automatically picks that `gone` node's name.
+   - `delivery.shell_identity` attaches `"term_slot"` (when detected, excluding dedicated shared `agy server` / `agy --hub` / `codex app-server` processes — which clear stale anchors — and multi-lock `agy` / multi-thread `codex` TUIs — which omit a slot without clearing). `ops.join` / `ops.lead` store it on the node when present.
+   - When a fresh session runs `bus join --take-over` (or `bus lead --take-over`) without giving a `NAME` and its `term_slot` (or any linked/grouped tmux alias of that pane) uniquely matches one `gone` node of the same `kind` (and matching `cwd` when both are set), `ops.join` automatically picks that `gone` node's name.
 
 ### 13.2 Reboot detection and sweep grace window
 
@@ -1551,12 +1554,13 @@ User-only (`user:*`) service operation `ops.recover(bus, actor, apply=False, wak
    - Claude: live `~/.claude/sessions/*.json` entries (`kind="claude"`, `native_id`, `cwd`, `pid`).
    - agy: live `.env` files + `agy.running_conversations()` (`has_token` flag distinguishes wakeable vs `needs_token`).
    - Optional `term_slot` mapping for live PIDs:
-     - `tmux list-panes -a` maps pane shell PIDs to `tmux:<session>:<win>.<pane>` via parent process chain.
-     - Optional `~/.agent-hover/state/*.json` (if present, read-only) maps `(agent, agent_session)` to `iterm:<UUID>`.
+     - `tmux -u list-panes -a` (filtering out `pane_dead == 1`, preserving all aliases for linked/grouped windows) and local Herdr Unix sockets (`$XDG_CONFIG_HOME/herdr`, `~/.config/herdr`, `$AGENT_BUS_HERDR_DIR` override; queried in parallel with strict per-RPC and per-socket deadlines) collect root pane PIDs into one map before ancestor propagation so the nearest multiplexer wins in either nesting direction, stopping at any unresolved inner tmux/Herdr boundary. Shared multi-chat processes (`agy server` / `agy --hub`, `codex app-server`, and multi-lock `agy` / multi-thread `codex` TUIs) are excluded from multiplexer pane-slot assignment.
+     - Optional `~/.agent-hover/state/*.json` (if present, read-only) maps `(agent, agent_session)` to `iterm:<UUID>` (skipped for processes beneath an unresolved multiplexer or when `process_list()` is unavailable).
+     - On `recover --apply`, reconnected nodes refresh their stored `term_slot` (without modifying `seen_at`, using pre-discovery CAS) only from verified multiplexer anchors (`tmux:` or `herdr:`, never hover `iterm:` hints), preserving a stored alias if it remains one of the linked pane's aliases.
 2. **Classification of every node in `bus.nodes()`:**
    - `reconnected`: same `(kind, native_id)` is live and wakeable (or Codex verified live via process/post-reboot activity).
    - `needs_token`: `agy` node whose `agy` process is live (lock held) without a valid `.env` token; reports PID, unread count, and `bus agy-capture` hint.
-   - `rebindable`: `gone` node whose saved `term_slot` has a bidirectional 1-to-1 match with a live unjoined session of the same `kind` (and same `cwd` when both are set).
+   - `rebindable`: `gone` node whose saved `term_slot` has a bidirectional 1-to-1 match with a live unjoined session (matching any linked/grouped tmux alias in `term_slots`) of the same `kind` (and same `cwd` when both are set).
    - `missing`: `gone` node with no live match; includes exact `resume_cmd` (`claude --resume <id>`, `codex resume <id>`, `agy --resume <id> -i "..."`) and saved `term_slot`.
 3. **Dry run vs `--apply`:**
    - Default (`apply=False`): skips automatic sweep and modifies nothing; prints all four buckets, resume commands, and a hint to add `--apply`.

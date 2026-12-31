@@ -49,8 +49,41 @@ def bus(tmp_path, clock):
 
 @pytest.fixture(autouse=True)
 def no_real_claude_sessions(tmp_path_factory, monkeypatch):
-    """The tests often run inside a real Claude or agy-profile session: never read real home registries.
-    A test that needs a registry or AGY_PROFILE_REAL_HOME sets it itself."""
+    """The tests often run inside a real Claude, agy-profile, tmux, or Herdr session: never read real home registries
+    or leak the host's live multiplexer ancestry into unit tests.
+    A test that needs a registry, Herdr dir, custom ancestry, or AGY_PROFILE_REAL_HOME sets it itself."""
+    import functools
+    import os
+    from agent_bus import delivery, ops
+
     monkeypatch.delenv("AGY_PROFILE_REAL_HOME", raising=False)
+    monkeypatch.delenv("HERDR_SOCKET_PATH", raising=False)
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    monkeypatch.delenv("HERDR_PANE", raising=False)
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    monkeypatch.delenv("ITERM_SESSION_ID", raising=False)
+    monkeypatch.delenv("WEZTERM_PANE", raising=False)
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    monkeypatch.delenv("WT_SESSION", raising=False)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path_factory.mktemp("no-claude")))
     monkeypatch.setenv("AGY_DAEMON_DIR", str(tmp_path_factory.mktemp("no-agy")))
+    monkeypatch.setenv("AGENT_BUS_HERDR_DIR", str(tmp_path_factory.mktemp("no-herdr")))
+    orig_ancestry = delivery._caller_ancestry
+
+    @functools.wraps(orig_ancestry)
+    def _isolated_ancestry(chain=None, limit=40):
+        if chain is not None:
+            return orig_ancestry(chain=chain, limit=limit)
+        return ([(os.getpid(), "pytest"), (1, "init")], True)
+
+    monkeypatch.setattr(delivery, "_caller_ancestry", _isolated_ancestry)
+    orig_tmux_roots = ops._tmux_root_slots
+
+    @functools.wraps(orig_tmux_roots)
+    def _isolated_tmux_roots(run_tmux=None, failed_out=None):
+        if run_tmux is not None:
+            return orig_tmux_roots(run_tmux=run_tmux, failed_out=failed_out)
+        return {}
+
+    monkeypatch.setattr(ops, "_tmux_root_slots", _isolated_tmux_roots)

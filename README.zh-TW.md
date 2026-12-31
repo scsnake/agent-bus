@@ -152,7 +152,7 @@ bus whoami                      # 此工作階段的位址與節點
 | `bus role NAME orchestrator\|worker` | 使用者（從終端機）轉換另一個節點的角色 |
 | `bus team [LEAD] NAME \| --clear` | 設定或清除協調者的自訂團隊顯示名稱（預設使用領隊的 `@名稱`） |
 | `bus prune [--apply]` | 移除已結束、且沒有未結束任務的節點（沒加 `--apply` 時只試跑） |
-| `bus recover [--apply] [--no-wake] [--no-rebind]` | 重開機後還原：重新連結已恢復的節點、送出佇列訊息、延長逾期任務租約、喚醒進行中的任務，並依相同 `term_slot`（tmux 窗格或 iTerm2 分頁）重新綁定新工作階段（沒加 `--apply` 時只試跑） |
+| `bus recover [--apply] [--no-wake] [--no-rebind]` | 重開機後還原：重新連結已恢復的節點、送出佇列訊息、延長逾期任務租約、喚醒進行中的任務，並依相同 `term_slot`（tmux 窗格、Herdr 窗格或 iTerm2 分頁）重新綁定新工作階段（沒加 `--apply` 時只試跑） |
 | `bus adopt [--apply] [--name ADDRESS=NAME]` | 依未結束的任務，把沒有加入的工作階段變成節點：分派任務的成為協調者，執行任務的加入它的群組（沒加 `--apply` 時只試跑） |
 | `bus task reassign ID TO [--force]` | 把任務交給另一個工作階段。已開始的任務需 `--force`：原任務取消，TO 收到一份副本 |
 

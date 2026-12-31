@@ -13,7 +13,7 @@ import inspect
 import re
 from pathlib import Path
 
-from . import adapters, files, oslayer, servers
+from . import adapters, delivery, files, oslayer, servers
 from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, check_node_name, is_node,
                       is_remote_address, parse_address, parse_peer_address, parse_task_ref, routable, split_address)
 from .delivery import (CUT_MARK, attempt, native_address_of, native_model, node_cwd, node_model, node_state,
@@ -894,12 +894,72 @@ def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", l
     """
     kind, native = ident["kind"], ident["native_id"]
     me = bus.node_by_native(kind, native)
+    ident_slots: set[str] = set()
+    stale_tmux_slot = False
+    auto_taken = False
+
+    def _has_gone_slot_candidate(pred) -> bool:
+        return any(
+            n["kind"] == kind and n.get("term_slot") and pred(n["term_slot"])
+            and _alive(bus, n) is False
+            and not (n["kind"] == "agy" and adapters.agy.process_running(n["native_id"]) is not None)
+            and (not n.get("cwd") or not ident.get("cwd") or n["cwd"] == ident["cwd"])
+            for n in bus.nodes()
+        )
+
     if not name and not me and take_over and ident.get("term_slot"):
-        matches = [n for n in bus.nodes() if n["kind"] == kind and n.get("term_slot") == ident["term_slot"]
-                   and _alive(bus, n) is False
-                   and (not n.get("cwd") or not ident.get("cwd") or n["cwd"] == ident["cwd"])]
-        if len(matches) == 1:
-            name = matches[0]["name"]
+        skip_match = False
+        if ident.get("term_slot_unverified"):
+            slot = ident["term_slot"]
+            if slot.startswith("tmux:"):
+                pred = lambda s: s.startswith("tmux:")
+            elif slot.startswith("herdr:") and slot.count(":") >= 2:
+                h_pfx = ":".join(slot.split(":", 2)[:2]) + ":"
+                pred = lambda s, _p=h_pfx: s.startswith(_p)
+            else:
+                pred = lambda s: s == slot
+            if _has_gone_slot_candidate(pred):
+                raise BusError("terminal slot unverified: retry `bus join --take-over` or pass an explicit NAME")
+            skip_match = True
+        else:
+            ident_slots = set(ident.get("term_slots") or ()) | {ident["term_slot"]}
+            if ident["term_slot"].startswith("tmux:") and not ident.get("term_slots"):
+                tmux_err: list[str] = []
+                tmux_roots = _tmux_root_slots(failed_out=tmux_err)
+                if tmux_err:
+                    if _has_gone_slot_candidate(lambda s: s.startswith("tmux:")):
+                        raise BusError("tmux alias scan failed: retry `bus join --take-over` or pass an explicit NAME")
+                    skip_match = True
+                elif ident.get("tmux_pane_pid") is not None:
+                    pid_aliases = tmux_roots.get(ident["tmux_pane_pid"])
+                    if pid_aliases and ident["term_slot"] in pid_aliases:
+                        ident_slots.update(pid_aliases)
+                    else:
+                        if _has_gone_slot_candidate(lambda s: s.startswith("tmux:")):
+                            raise BusError("tmux pane changed during probe: retry `bus join --take-over` or pass an explicit NAME")
+                        stale_tmux_slot = True
+                        skip_match = True
+                else:
+                    for aliases in tmux_roots.values():
+                        if ident["term_slot"] in aliases:
+                            ident_slots.update(aliases)
+                            break
+        if not skip_match:
+            matches = [
+                n for n in bus.nodes()
+                if n["kind"] == kind and n.get("term_slot") in ident_slots
+                and _alive(bus, n) is False
+                and not (n["kind"] == "agy" and adapters.agy.process_running(n["native_id"]) is not None)
+                and (not n.get("cwd") or not ident.get("cwd") or n["cwd"] == ident["cwd"])
+            ]
+            if len(matches) == 1:
+                name = matches[0]["name"]
+                auto_taken = True
+    elif not name and not me and take_over and ident.get("term_slot_inconclusive"):
+        inc = ident["term_slot_inconclusive"]
+        prefixes = (inc,) if isinstance(inc, str) else tuple(inc)
+        if _has_gone_slot_candidate(lambda s: any(s.startswith(p) for p in prefixes)):
+            raise BusError("terminal slot scan inconclusive: retry `bus join --take-over` or pass an explicit NAME")
     name = check_node_name(name) if name else (me["name"] if me else derive_name(bus, ident))
     if me and me["name"] != name:
         raise BusError(f"this session is already @{me['name']}: rename it with `bus rename {name}`")
@@ -914,25 +974,66 @@ def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", l
                            f"open tasks and reports, or pick another name")
     new_lead = _pick_lead(bus, name, lead, me) if role == "worker" else None
     old = me or taken
+    verified_slot = None if (stale_tmux_slot or ident.get("term_slot_unverified")) else ident.get("term_slot")
+    if verified_slot and old and old.get("term_slot") and verified_slot.startswith("tmux:") and old["term_slot"] != verified_slot:
+        # Preserve an existing valid linked/grouped tmux alias on rejoin or takeover (e.g. keep `tmux:main:0.0`
+        # when joining from a temporary linked `tmux:side:1.0` view). Resolve aliases BEFORE opening `bus.tx()`.
+        if not ident_slots:
+            ident_slots = set(ident.get("term_slots") or ()) | {verified_slot}
+            if not ident.get("term_slots"):
+                tmux_err2: list[str] = []
+                tmux_roots2 = _tmux_root_slots(failed_out=tmux_err2)
+                if ident.get("tmux_pane_pid") is not None and not tmux_err2:
+                    pid_aliases2 = tmux_roots2.get(ident["tmux_pane_pid"])
+                    if pid_aliases2 and verified_slot in pid_aliases2:
+                        ident_slots.update(pid_aliases2)
+                    else:
+                        # Pane moved or renumbered between display-message and list-panes: drop stale slot.
+                        verified_slot = None
+                        ident_slots = set()
+                elif not tmux_err2:
+                    for aliases in tmux_roots2.values():
+                        if verified_slot in aliases:
+                            ident_slots.update(aliases)
+                            break
+        if verified_slot and old["term_slot"] in ident_slots:
+            verified_slot = old["term_slot"]
     notices = []
     with bus.tx():
         cols = {"role": role, "lead": new_lead, "cwd": ident.get("cwd")}
         if role == "worker":
             cols["team_name"] = None
-        if ident.get("term_slot"):
-            cols["term_slot"] = ident["term_slot"]
+        if verified_slot:
+            cols["term_slot"] = verified_slot
+        elif taken and ident.get("term_slot_unverified") and ident.get("term_slot") == taken.get("term_slot"):
+            pass  # unverified probe agrees with the node's stored anchor: preserve it on takeover
+        elif taken or ident.get("clear_term_slot"):
+            cols["term_slot"] = None
         if label is not None:
             cols["label"] = label
         if expose is not None:
             from .policy import check_expose
             cols["expose"] = check_expose(expose)
         if me:
+            cur = bus.node(name)
+            if cur is None or cur["kind"] != kind or cur["native_id"] != native:
+                raise BusError(f"@{name} changed concurrently: retry `bus join`")
             node = bus.set_node(name, **cols)
         elif taken:
+            cur = bus.node(name)
+            if cur is None or cur["kind"] != taken["kind"] or cur["native_id"] != taken["native_id"]:
+                raise BusError(f"@{name} was taken over concurrently: retry `bus join`")
+            if auto_taken and (
+                cur.get("term_slot") not in ident_slots
+                or (cur.get("cwd") and ident.get("cwd") and cur["cwd"] != ident["cwd"])
+            ):
+                raise BusError(f"@{name} changed terminal anchor concurrently: retry `bus join`")
             node = bus.set_node(name, kind=kind, native_id=native, **cols)
         else:
             node = bus.add_node(name, kind, native, role, new_lead, label or "", ident.get("cwd"),
-                                term_slot=ident.get("term_slot"), expose=cols.get("expose", "all"))
+                                term_slot=verified_slot, expose=cols.get("expose", "all"))
+        if cols.get("term_slot") and cols["term_slot"].startswith("herdr:") and ident.get("herdr_socket"):
+            _remember_herdr_socket(bus, cols["term_slot"], ident["herdr_socket"])
         bus.set_gone(name, None)
         moved = bus.readdress(list(ident.get("raw") or []) + [f"{kind}:{native}"], _addr(name))
         notices += _convert(bus, old, node, renewed=bool(taken) and taken["kind"] != kind)
@@ -1581,42 +1682,373 @@ def resume_command(node: dict) -> str:
     return f"cd {shlex.quote(cwd)} && {cmd}" if cwd else cmd
 
 
-def _tmux_pane_map(procs=None, run_tmux=None) -> dict[int, str]:
-    """Map live process PIDs to `tmux:<session>:<window_index>.<pane_index>` via ancestor pane PIDs."""
+_MUX_EXE_RE = re.compile(
+    r"(?:^|[/\\])(?:herdr(?:-[^/\s\\]+)?(?:\.exe)?|tmux(?:\.exe)?)(?:\s|$|:)",
+    re.IGNORECASE,
+)
+_NON_MUX_RUNNERS = frozenset({
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh",
+    "python", "python3", "node", "ruby", "perl", "env", "sudo", "ssh",
+    "uv", "uvx", "npx", "bun", "deno", "mise", "asdf", "direnv",
+    "timeout", "gtimeout", "caffeinate", "nohup", "nice", "ionice", "setsid",
+    "claude", "codex", "agy",
+})
+_VERSIONED_RUNNER_RE = re.compile(r"^(?:python|ruby|perl|node|php|lua|bash|zsh)\d*(?:\.\d+)*$")
+
+
+def _mux_boundary_kind(cmdline: str, pid: int | None = None) -> str | None:
+    """Return `'herdr'`, `'tmux'`, or None when `cmdline` is a multiplexer executable (handles spaces, quotes, `tmux: server`)."""
+    if not isinstance(cmdline, str):
+        return None
+    s = cmdline.strip()
+    if not s:
+        return None
+
+    def _kind_from_base(b: str) -> str | None:
+        if b in ("herdr", "herdr.exe") or b.startswith("herdr-"):
+            return "herdr"
+        if b in ("tmux", "tmux.exe"):
+            return "tmux"
+        return None
+
+    from .servers import _split_args
+    toks = _split_args(s)
+    if toks:
+        qbase = toks[0].replace("\\", "/").rsplit("/", 1)[-1].split(":", 1)[0].lower()
+        k = _kind_from_base(qbase)
+        if k:
+            return k
+        if qbase in _NON_MUX_RUNNERS or _VERSIONED_RUNNER_RE.match(qbase):
+            return None
+    # Split off arguments that start with `-`, `/`, `\`, `./`, or `../`.
+    exe_part = re.split(r"\s+(?=\.{0,2}[/\\]|-)", s, maxsplit=1)[0]
+    first = exe_part.split(None, 1)[0]
+    base = first.replace("\\", "/").rsplit("/", 1)[-1].split(":", 1)[0].lower()
+    k = _kind_from_base(base)
+    if k:
+        return k
+    if base in _NON_MUX_RUNNERS or _VERSIONED_RUNNER_RE.match(base):
+        return None
+    # Paths containing spaces (e.g. `/Users/Some Body/bin/herdr server`) start with `/`, `./`, `../`, or `C:\`.
+    if exe_part.startswith(("/", "./", "../")) or (len(exe_part) >= 3 and exe_part[1] == ":" and exe_part[2] in ("/", "\\")):
+        m = _MUX_EXE_RE.search(exe_part)
+        if not m:
+            return None
+        # Disambiguate relative args (e.g. `/opt/bin/launch projects/herdr`) using exact kernel argv when available.
+        if pid and pid > 1:
+            argv = delivery._read_proc_argv(pid)
+            if argv and argv[0] and argv[0].startswith(first):
+                abase = argv[0].replace("\\", "/").rsplit("/", 1)[-1].split(":", 1)[0].lower()
+                return _kind_from_base(abase)
+        return "tmux" if "tmux" in m.group(0).lower() else "herdr"
+    return None
+
+
+def _is_mux_boundary(cmdline: str, pid: int | None = None) -> bool:
+    """True when `cmdline` is a tmux or Herdr multiplexer executable (handles spaces, quotes, and `tmux: server`)."""
+    return _mux_boundary_kind(cmdline, pid=pid) is not None
+
+
+def _propagate_pane_slots(pane_slot: dict[int, str], procs=None,
+                          stop_at_mux: bool = False,
+                          blocked_kinds_out: dict[int, str] | None = None) -> tuple[dict[int, str], set[int]] | dict[int, str]:
+    """Propagate root pane PID -> term_slot mappings down to descendant processes.
+
+    When `stop_at_mux=True`, stops walking past any unresolved tmux/Herdr multiplexer process so a
+    timed-out or unreachable inner multiplexer never inherits an outer multiplexer's slot; returns
+    `(resolved, mux_blocked)` where `mux_blocked` lists PIDs beneath an unresolved multiplexer.
+    """
+    procs = oslayer.process_list() if procs is None else procs
+    if not procs:
+        return (dict(pane_slot), set()) if stop_at_mux else dict(pane_slot)
+    ppid_of = {pid: ppid for pid, ppid, _, _ in procs}
+    cmd_of = {pid: cmd for pid, _, _, cmd in procs}
+    resolved = dict(pane_slot)
+    blocked: set[int] = set()
+    boundary_cache: dict[int, str | None] = {}
+    for pid in ppid_of:
+        if pid in pane_slot:
+            continue
+        cur, seen = pid, set()
+        while cur and cur > 1 and cur not in seen:
+            if stop_at_mux and cur != pid:
+                if cur not in boundary_cache:
+                    boundary_cache[cur] = _mux_boundary_kind(cmd_of.get(cur, ""), pid=cur)
+                bkind = boundary_cache[cur]
+                if bkind is not None:
+                    blocked.add(pid)
+                    if blocked_kinds_out is not None:
+                        blocked_kinds_out[pid] = bkind
+                    break
+            if cur in pane_slot:
+                resolved[pid] = pane_slot[cur]
+                break
+            seen.add(cur)
+            cur = ppid_of.get(cur, 0)
+    return (resolved, blocked) if stop_at_mux else resolved
+
+
+def _tmux_root_slots(run_tmux=None, failed_out: list[str] | None = None) -> dict[int, list[str]]:
+    """Map live (non-dead) tmux root pane PIDs to all `tmux:<session>:<window>.<pane>` aliases."""
     import subprocess
-    from . import oslayer
     try:
         if run_tmux is not None:
             raw = run_tmux()
         else:
+            tmux_bin = oslayer.which("tmux") or "tmux"
             r = subprocess.run(
-                ["tmux", "list-panes", "-a", "-F", "#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}"],
+                [tmux_bin, "-u", "list-panes", "-a", "-F",
+                 "#{pane_dead} #{pane_pid} #{session_name}:#{window_index}.#{pane_index}"],
                 capture_output=True, encoding="utf-8", errors="replace", timeout=2,
             )
-            raw = r.stdout if r.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
+            if r.returncode != 0:
+                if failed_out is not None:
+                    detail = (r.stderr or "").strip() or f"exit {r.returncode}"
+                    failed_out.append(detail)
+                raw = ""
+            else:
+                raw = r.stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        if failed_out is not None:
+            failed_out.append(str(exc) or type(exc).__name__)
         return {}
-    pane_slot: dict[int, str] = {}
+    pane_slots: dict[int, list[str]] = {}
     for line in (raw or "").splitlines():
-        parts = line.split("\t", 1)
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].strip():
-            pane_slot[int(parts[0])] = f"tmux:{parts[1].strip()}"
-    if not pane_slot:
-        return {}
-    procs = oslayer.process_list() if procs is None else procs
-    if not procs:
+        parts3 = line.split(None, 2)
+        if len(parts3) == 3 and parts3[0] in ("0", "1") and parts3[1].isdigit() and parts3[2].strip():
+            if parts3[0] == "1":
+                continue  # remain-on-exit dead pane: PID may be reused by an unrelated process
+            pid, body = int(parts3[1]), parts3[2].strip()
+        else:
+            parts2 = line.split(None, 1)
+            if len(parts2) == 2 and parts2[0].isdigit() and parts2[1].strip():
+                pid, body = int(parts2[0]), parts2[1].strip()
+            else:
+                continue
+        slot = f"tmux:{body}"
+        aliases = pane_slots.setdefault(pid, [])
+        if slot not in aliases:
+            aliases.append(slot)
+    return pane_slots
+
+
+def _tmux_pane_map(procs=None, run_tmux=None) -> dict[int, str]:
+    """Map live process PIDs to `tmux:<session>:<window_index>.<pane_index>` via ancestor pane PIDs."""
+    roots = {pid: slots[0] for pid, slots in _tmux_root_slots(run_tmux=run_tmux).items() if slots}
+    return _propagate_pane_slots(roots, procs=procs)
+
+
+def _remember_herdr_socket(bus: Bus, term_slot: str, socket_path: str) -> None:
+    """Persist custom Herdr socket path keyed by server_id (LRU, capped at 32) so `bus recover` discovers it."""
+    import json
+    parts = term_slot.split(":", 2)
+    if len(parts) < 3 or parts[0] != "herdr" or not parts[1]:
+        return
+    server_id = parts[1]
+    raw = bus.meta_get("herdr_sockets")
+    try:
+        saved = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    # Move to newest end (insertion order = LRU recency); keep temporarily absent paths (e.g. rebooting servers).
+    saved.pop(server_id, None)
+    for k, v in list(saved.items()):
+        if not isinstance(v, str) or not v.strip():
+            saved.pop(k, None)
+    saved[server_id] = str(socket_path)
+    if len(saved) > 32:
+        for k in list(saved.keys())[:-32]:
+            saved.pop(k, None)
+    bus.meta_set("herdr_sockets", json.dumps(saved))
+
+
+def _saved_herdr_sockets(bus: Bus) -> list[Path]:
+    """Return previously recorded custom Herdr socket paths from `bus` metadata."""
+    import json
+    raw = bus.meta_get("herdr_sockets")
+    if not raw:
+        return []
+    try:
+        saved = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(saved, dict):
+        return []
+    return [Path(v) for v in saved.values() if isinstance(v, str) and v.strip()]
+
+
+def _herdr_socket_candidates(herdr_dir: Path | None = None, env=None,
+                             extra_sockets: list[Path] | None = None) -> list[Path]:
+    """Candidate local Herdr Unix sockets owned by the current user."""
+    import os
+    import stat
+    if not hasattr(os, "getuid"):
+        return []
+    env = os.environ if env is None else env
+    dirs: list[Path] = []
+    env_override = (env.get("AGENT_BUS_HERDR_DIR") or "").strip() if herdr_dir is None else ""
+    if herdr_dir is not None:
+        dirs.append(Path(herdr_dir))
+    elif env_override:
+        dirs.append(Path(env_override))
+    else:
+        xdg = (env.get("XDG_CONFIG_HOME") or "").strip()
+        if xdg:
+            dirs.append(Path(xdg) / "herdr")
+        dirs.append(oslayer.user_home() / ".config" / "herdr")
+    raw: list[Path] = []
+    allow_env_sock = (herdr_dir is None and not env_override) or (env is not os.environ)
+    env_sock = (env.get("HERDR_SOCKET_PATH") or "").strip() if allow_env_sock else ""
+    if env_sock:
+        raw.append(Path(env_sock))
+    if extra_sockets:
+        raw.extend(Path(p) for p in extra_sockets)
+    for d in dirs:
+        raw.append(d / "herdr.sock")
+        sess_dir = d / "sessions"
+        try:
+            if sess_dir.is_dir():
+                for child in sorted(sess_dir.iterdir()):
+                    raw.append(child / "herdr.sock")
+        except OSError:
+            pass
+    uid = os.getuid()
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in raw:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
+            continue
+        real = os.path.realpath(p)
+        if real not in seen:
+            seen.add(real)
+            out.append(p)
+    return out
+
+
+def _query_one_herdr_socket(sock_path: Path, per_sock: float, total_deadline: float,
+                            return_incomplete: bool = False):
+    """Query one Herdr Unix socket for all pane root/foreground PIDs within its own capped deadline."""
+    import time
+    now = time.monotonic()
+    if now >= total_deadline:
+        return ({}, True) if return_incomplete else {}
+    sock_deadline = min(total_deadline, now + per_sock)
+    snap_res = delivery.herdr_socket_rpc(
+        sock_path, "session.snapshot", {}, timeout=min(0.6, sock_deadline - now), return_error=True
+    )
+    if isinstance(snap_res, dict) and snap_res.get("_not_running"):
+        # Dead/stale socket file left by a stopped Herdr server (ECONNREFUSED/ENOENT): not an incomplete scan.
+        return ({}, False) if return_incomplete else {}
+    snap = snap_res.get("snapshot") if isinstance(snap_res, dict) else None
+    panes = snap.get("panes") if isinstance(snap, dict) else None
+    if not isinstance(panes, list):
+        return ({}, True) if return_incomplete else {}
+    # Healthy server responded to snapshot: scale its deadline gently with pane count (still capped by total_deadline).
+    sock_deadline = min(total_deadline, max(sock_deadline, time.monotonic() + min(total_deadline - now, 0.1 * len(panes) + 0.6)))
+    out: dict[int, str] = {}
+    incomplete = False
+    for p in panes:
+        if not isinstance(p, dict):
+            incomplete = True
+            continue
+        pane_id = p.get("pane_id")
+        if not delivery._clean_slot(pane_id):
+            incomplete = True
+            continue
+        rem = sock_deadline - time.monotonic()
+        if rem <= 0:
+            incomplete = True
+            break
+        pi_res = delivery.herdr_socket_rpc(sock_path, "pane.process_info", {"pane_id": pane_id},
+                                           timeout=min(0.4, rem))
+        info = pi_res.get("process_info") if isinstance(pi_res, dict) else None
+        if not isinstance(info, dict):
+            incomplete = True
+            continue
+        ret_pane = delivery._clean_slot(info.get("pane_id"))
+        actual_pane = ret_pane if (ret_pane and not any(c.isspace() for c in ret_pane)) else pane_id
+        slot = delivery.format_herdr_slot(actual_pane, socket_path=str(sock_path))
+        if not slot:
+            incomplete = True
+            continue
+        pids = delivery._herdr_info_pids(info)
+        bad_shell = info.get("shell_pid") is not None and delivery._valid_pid(info.get("shell_pid")) is None
+        bad_fg = info.get("foreground_processes") is not None and not isinstance(info.get("foreground_processes"), list)
+        if not pids or bad_shell or bad_fg:
+            incomplete = True
+        for pid in pids:
+            out[pid] = slot
+    return (out, incomplete) if return_incomplete else out
+
+
+def _herdr_root_slots(query_herdr=None, herdr_dir: Path | None = None, env=None,
+                      per_socket_timeout: float = 1.0, total_timeout: float = 3.0,
+                      extra_sockets: list[Path] | None = None,
+                      incomplete_out: list[str] | None = None,
+                      sockets_out: dict[str, str] | None = None) -> dict[int, str]:
+    """Map Herdr pane shell/foreground PIDs to `herdr:<server_id>:<pane_id>` (without descendant propagation)."""
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    import time
+    pane_slot: dict[int, str] = {}
+    if query_herdr is not None:
+        try:
+            entries = query_herdr() or ()
+        except Exception:
+            return {}
+        for pid, slot in entries:
+            cleaned = delivery._clean_slot(slot)
+            vpid = delivery._valid_pid(pid)
+            if vpid is not None and cleaned and cleaned.startswith("herdr:"):
+                pane_slot[vpid] = cleaned
         return pane_slot
-    ppid_of = {pid: ppid for pid, ppid, _, _ in procs}
-    resolved = dict(pane_slot)
-    for pid in ppid_of:
-        cur, seen = pid, set()
-        while cur and cur > 1 and cur not in seen:
-            if cur in resolved:
-                resolved[pid] = resolved[cur]
-                break
-            seen.add(cur)
-            cur = ppid_of.get(cur, 0)
-    return resolved
+
+    cands = _herdr_socket_candidates(herdr_dir=herdr_dir, env=env, extra_sockets=extra_sockets)
+    if not cands:
+        return {}
+    total_deadline = time.monotonic() + max(0.1, float(total_timeout))
+    per_sock = max(0.05, float(per_socket_timeout))
+
+    def _record_sock(sp: Path, res: dict[int, str]) -> None:
+        if sockets_out is not None and res:
+            sid = delivery.herdr_server_id(str(sp))
+            if sid:
+                sockets_out[sid] = os.path.abspath(sp)
+
+    if len(cands) == 1:
+        res, inc = _query_one_herdr_socket(cands[0], per_sock, total_deadline, return_incomplete=True)
+        _record_sock(cands[0], res)
+        if inc and incomplete_out is not None:
+            incomplete_out.append(str(cands[0]))
+        return res
+    with ThreadPoolExecutor(max_workers=min(len(cands), 8)) as pool:
+        futs = [(sp, pool.submit(_query_one_herdr_socket, sp, per_sock, total_deadline, True)) for sp in cands]
+        for sp, fut in futs:
+            try:
+                res, inc = fut.result()
+                pane_slot.update(res)
+                _record_sock(sp, res)
+                if inc and incomplete_out is not None:
+                    incomplete_out.append(str(sp))
+            except Exception:
+                if incomplete_out is not None:
+                    incomplete_out.append(str(sp))
+                continue
+    return pane_slot
+
+
+def _herdr_pane_map(procs=None, query_herdr=None, herdr_dir: Path | None = None, env=None,
+                    per_socket_timeout: float = 1.0, total_timeout: float = 3.0) -> dict[int, str]:
+    """Map live process PIDs to `herdr:<server_id>:<pane_id>` via Herdr's local Unix socket API."""
+    roots = _herdr_root_slots(query_herdr=query_herdr, herdr_dir=herdr_dir, env=env,
+                              per_socket_timeout=per_socket_timeout, total_timeout=total_timeout)
+    return _propagate_pane_slots(roots, procs=procs)
 
 
 def _hover_slot_map(hover_dir: Path | None = None) -> dict[tuple[str, str], dict]:
@@ -1640,27 +2072,95 @@ def _hover_slot_map(hover_dir: Path | None = None) -> dict[tuple[str, str], dict
     return out
 
 
-def discover_live_sessions(bus: Bus, procs=None, files_of=None, hover_dir: Path | None = None) -> list[dict]:
+def _mux_slot_map(procs=None, herdr_dir: Path | None = None, run_tmux=None, query_herdr=None,
+                  return_blocked: bool = False, extra_herdr_sockets: list[Path] | None = None,
+                  herdr_incomplete: list[str] | None = None,
+                  herdr_sockets_out: dict[str, str] | None = None,
+                  tmux_failed_out: list[str] | None = None,
+                  blocked_kinds_out: dict[int, str] | None = None):
+    """Merge tmux and herdr root pane PIDs before propagation so the nearest ancestor multiplexer wins.
+
+    Stops walking past any unresolved inner tmux/Herdr process so a failed inner scan never assigns an
+    outer multiplexer's slot. Preserves all aliases for linked/grouped tmux windows when `return_blocked="aliases"`.
+    """
+    tmux_roots = _tmux_root_slots(run_tmux=run_tmux, failed_out=tmux_failed_out) if tmux_failed_out is not None else _tmux_root_slots(run_tmux=run_tmux)
+    herdr_roots = _herdr_root_slots(query_herdr=query_herdr, herdr_dir=herdr_dir,
+                                    extra_sockets=extra_herdr_sockets, incomplete_out=herdr_incomplete,
+                                    sockets_out=herdr_sockets_out)
+    mux_aliases: dict[int, list[str]] = {pid: list(slots) for pid, slots in tmux_roots.items() if slots}
+    for pid, slot in herdr_roots.items():
+        mux_aliases[pid] = [slot]
+    resolved_aliases, blocked = _propagate_pane_slots(
+        mux_aliases, procs=procs, stop_at_mux=True, blocked_kinds_out=blocked_kinds_out
+    )
+    if return_blocked == "aliases":
+        return resolved_aliases, blocked
+    resolved = {pid: slots[0] for pid, slots in resolved_aliases.items() if slots}
+    return (resolved, blocked) if return_blocked else resolved
+
+
+def discover_live_sessions(bus: Bus, procs=None, files_of=None, hover_dir: Path | None = None,
+                           herdr_dir: Path | None = None,
+                           warnings_out: list[str] | None = None,
+                           herdr_sockets_out: dict[str, str] | None = None) -> list[dict]:
     """Read-only inventory of live local sessions across Claude, Codex, and agy (DESIGN.md 13.4)."""
-    from . import oslayer
     procs = oslayer.process_list() if procs is None else procs
-    tmux_slots = _tmux_pane_map(procs=procs)
+    procs_unknown = procs is None
+    cmd_by_pid = {p: cmd for p, _ppid, _age, cmd in (procs or ())}
+    herdr_incomplete: list[str] = []
+    tmux_failed: list[str] = []
+    blocked_kinds: dict[int, str] = {}
+    mux_aliases, mux_blocked = _mux_slot_map(
+        procs=procs, herdr_dir=herdr_dir, return_blocked="aliases",
+        extra_herdr_sockets=_saved_herdr_sockets(bus), herdr_incomplete=herdr_incomplete,
+        herdr_sockets_out=herdr_sockets_out, tmux_failed_out=tmux_failed,
+        blocked_kinds_out=blocked_kinds,
+    )
+    if herdr_incomplete and warnings_out is not None:
+        warnings_out.append(
+            f"herdr scan incomplete for {len(herdr_incomplete)} socket(s): {', '.join(herdr_incomplete)}"
+        )
+    if tmux_failed and any(k == "tmux" for k in blocked_kinds.values()) and warnings_out is not None:
+        warnings_out.append(f"tmux scan failed ({tmux_failed[0]})")
     hover_slots = _hover_slot_map(hover_dir=hover_dir)
     found: dict[tuple[str, str], dict] = {}
 
-    def slot_for(kind: str, native_id: str, pid: int | None) -> str | None:
-        if pid and pid in tmux_slots:
-            return tmux_slots[pid]
+    def slot_fields(kind: str, native_id: str, pid: int | None, shared_server: bool = False,
+                    confirmed_shared: bool = False) -> dict:
+        if confirmed_shared:
+            return {"term_slot": None, "clear_term_slot": True}  # confirmed shared process: clear any stale anchor
+        if shared_server:
+            return {"term_slot": None}  # unverified server state: omit slot without clearing stored anchor
+        if pid and pid in mux_aliases:
+            aliases = mux_aliases[pid]
+            out = {"term_slot": aliases[0]}
+            if len(aliases) > 1:
+                out["term_slots"] = list(aliases)
+            return out
+        if pid and pid in mux_blocked:
+            return {"term_slot": None}  # inside an unresolved tmux/Herdr server: skip shared outer iTerm tab
+        if pid and (procs_unknown or pid not in cmd_by_pid):
+            return {"term_slot": None}  # cannot classify multiplexer ancestry when process_list failed or PID started after snapshot
         h = hover_slots.get((kind, native_id))
-        return h["term_slot"] if h else None
+        return {"term_slot": h["term_slot"] if h else None}
 
     for e in adapters.claude.find_entries(lambda x: bool(x.get("sessionId") and x.get("messagingSocketPath"))):
         sid, pid = e["sessionId"], e.get("pid")
+        sf = slot_fields("claude", sid, pid)
+        prev = found.get(("claude", sid))
+        if prev is not None:
+            if prev.get("term_slot") != sf.get("term_slot") or prev.get("term_slots") != sf.get("term_slots"):
+                prev["term_slot"] = None
+                prev.pop("term_slots", None)
+            continue
         found[("claude", sid)] = {
             "kind": "claude", "native_id": sid, "cwd": e.get("cwd"), "pid": pid,
-            "term_slot": slot_for("claude", sid, pid), "has_token": True,
+            "has_token": True, **sf,
         }
 
+    # Collect live agy conversations. Identify shared `agy server` / `agy --hub` PIDs by command line
+    # (even with 1 chat) OR by holding >1 active presence lock in `running_conversations` (not stale `.env` files).
+    agy_raw: dict[str, tuple[int | None, bool, str | None]] = {}
     agy_dir = bus.root / "agy"
     for f in sorted(agy_dir.glob("*.env")) if agy_dir.is_dir() else []:
         try:
@@ -1673,28 +2173,135 @@ def discover_live_sessions(bus: Bus, procs=None, files_of=None, hover_dir: Path 
             pid = int(vals.get("PID") or 0) or None
         except ValueError:
             pid = None
-        conv = f.stem
-        found[("agy", conv)] = {
-            "kind": "agy", "native_id": conv, "cwd": None, "pid": pid,
-            "term_slot": slot_for("agy", conv, pid), "has_token": True,
-        }
+        h = hover_slots.get(("agy", f.stem))
+        agy_raw[f.stem] = (pid, True, h["cwd"] if h else None)
 
-    for conv, pid in adapters.agy.running_conversations(procs=procs, files_of=files_of).items():
-        if ("agy", conv) not in found:
+    files_fn = oslayer.open_files if files_of is None else files_of
+    locks_by_pid: dict[int, set[str]] = {}
+    running_convs = adapters.agy.running_conversations(procs=procs, files_of=files_of, pid_convs_out=locks_by_pid)
+    for conv, pid in running_convs.items():
+        if conv not in agy_raw:
             h = hover_slots.get(("agy", conv))
             has_tok = adapters.agy.daemon_for_pid(pid) is not None
-            found[("agy", conv)] = {
-                "kind": "agy", "native_id": conv, "cwd": h["cwd"] if h else None, "pid": pid,
-                "term_slot": slot_for("agy", conv, pid), "has_token": has_tok,
-            }
+            agy_raw[conv] = (pid, has_tok, h["cwd"] if h else None)
+        else:
+            # Active lock owner supersedes a stale `.env` PID unless the `.env` PID also holds the lock.
+            # `adapters.agy.resolve_token` intentionally prefers any live `.env` first (tested contract), so mark
+            # `has_tok=False` here to route to `needs_token` rather than sending to the stale `.env` daemon.
+            env_pid, _env_tok, env_cwd = agy_raw[conv]
+            if pid and env_pid != pid and not any(
+                adapters.agy._path_matches_lock(p, conv) for p in files_fn(env_pid)
+            ):
+                h = hover_slots.get(("agy", conv))
+                agy_raw[conv] = (pid, False, env_cwd or (h["cwd"] if h else None))
 
-    for tid, pid in adapters.codex.running_threads(procs=procs, files_of=files_of).items():
+    if not locks_by_pid:
+        for conv, pid in running_convs.items():
+            if pid:
+                locks_by_pid.setdefault(pid, set()).add(conv)
+
+    agy_pid_counts: dict[int, int] = {}
+    for _conv, (pid, _has_tok, _cwd) in agy_raw.items():
+        if pid:
+            agy_pid_counts[pid] = agy_pid_counts.get(pid, 0) + 1
+
+    agy_st_by_pid: dict[int, tuple[str, bool]] = {}
+    for p in set(locks_by_pid) | {pid for pid, _ht, _cwd in agy_raw.values() if pid}:
+        if p and not procs_unknown and p in cmd_by_pid:
+            agy_st_by_pid[p] = delivery._classify_pid_cmd(p, cmd_by_pid.get(p), delivery._classify_agy_cmd, return_exact=True)
+        else:
+            agy_st_by_pid[p] = ("unknown", False)
+
+    for conv, (pid, has_tok, cwd) in agy_raw.items():
+        agy_st, agy_exact = agy_st_by_pid.get(pid, ("unknown", False)) if pid else ("unknown", False)
+        pid_locks = locks_by_pid.get(pid, set()) if pid else set()
+        other_conv_locked = bool(pid_locks and (len(pid_locks) > 1 or conv not in pid_locks))
+        ambiguous_multi_env = bool(pid and not pid_locks and agy_pid_counts.get(pid, 0) > 1)
+        # If multiple non-shared agy processes hold the same conversation lock in different panes, omit the ambiguous slot.
+        non_shared_holders = [
+            p for p, convs in locks_by_pid.items()
+            if conv in convs and agy_st_by_pid.get(p, ("unknown", False))[0] != "shared"
+        ]
+        holder_slots = {
+            tuple(mux_aliases[p]) if p in mux_aliases else (None,)
+            for p in non_shared_holders
+        }
+        ambiguous_holders = len(non_shared_holders) > 1 and len(holder_slots) > 1
+        # Clear an existing anchor only when exact argv or an unambiguous flattened command proves a dedicated server.
+        confirmed_shared_agy = bool(
+            pid and agy_st == "shared"
+            and not non_shared_holders
+            and (agy_exact or delivery._is_unambiguous_flat_server_cmd(cmd_by_pid.get(pid), "agy"))
+        )
+        shared_server = bool(
+            confirmed_shared_agy
+            or ambiguous_holders
+            or (pid and (procs_unknown or pid not in cmd_by_pid or other_conv_locked or ambiguous_multi_env or agy_st != "single"))
+        )
+        found[("agy", conv)] = {
+            "kind": "agy", "native_id": conv, "cwd": cwd, "pid": pid,
+            "has_token": has_tok,
+            **slot_fields("agy", conv, pid, shared_server=shared_server, confirmed_shared=confirmed_shared_agy),
+        }
+
+    codex_by_pid: dict[int, set[str]] = {}
+    codex_threads = adapters.codex.running_threads(
+        procs=procs, files_of=files_of, include_shared=True, pid_tids_out=codex_by_pid,
+    )
+    if not codex_by_pid:
+        for tid, pid in codex_threads.items():
+            if pid:
+                codex_by_pid.setdefault(pid, set()).add(tid)
+    codex_st_by_pid: dict[int, tuple[str, bool]] = {}
+    for pid in codex_by_pid:
+        if pid and not procs_unknown and pid in cmd_by_pid:
+            codex_st_by_pid[pid] = delivery._classify_pid_cmd(pid, cmd_by_pid.get(pid), delivery._classify_codex_cmd, return_exact=True)
+        else:
+            codex_st_by_pid[pid] = ("unknown", False)
+    for tid, pid in codex_threads.items():
         h = hover_slots.get(("codex", tid))
+        codex_st, codex_exact = codex_st_by_pid.get(pid, ("unknown", False)) if pid else ("unknown", False)
+        pid_tids = codex_by_pid.get(pid, set()) if pid else set()
+        multi_codex = bool(pid_tids and (len(pid_tids) > 1 or tid not in pid_tids))
+        # If multiple non-shared Codex TUIs hold the same rollout in different panes, omit the ambiguous slot.
+        non_shared_holders = [
+            p for p, tids in codex_by_pid.items()
+            if tid in tids and codex_st_by_pid.get(p, ("unknown", False))[0] != "shared"
+        ]
+        holder_slots = {
+            tuple(mux_aliases[p]) if p in mux_aliases else (None,)
+            for p in non_shared_holders
+        }
+        ambiguous_holders = len(non_shared_holders) > 1 and len(holder_slots) > 1
+        # Clear an existing anchor only when exact argv or an unambiguous flattened command proves `codex app-server`.
+        confirmed_shared_codex = bool(
+            pid and codex_st == "shared"
+            and not non_shared_holders
+            and (codex_exact or delivery._is_unambiguous_flat_server_cmd(cmd_by_pid.get(pid), "codex"))
+        )
+        shared_codex = bool(confirmed_shared_codex or ambiguous_holders or (pid and (multi_codex or codex_st != "single")))
         found[("codex", tid)] = {
             "kind": "codex", "native_id": tid,
             "cwd": (h["cwd"] if h else None) or adapters.codex.cwd_native(bus, tid),
-            "pid": pid, "term_slot": slot_for("codex", tid, pid), "has_token": True,
+            "pid": pid, "has_token": True,
+            **slot_fields("codex", tid, pid, shared_server=shared_codex, confirmed_shared=confirmed_shared_codex),
         }
+
+    if warnings_out is not None and mux_blocked:
+        blocked_agents_by_kind: dict[str, list[int]] = {}
+        for s in found.values():
+            spid = s.get("pid")
+            if spid and spid in mux_blocked:
+                bkind = blocked_kinds.get(spid, "mux")
+                if bkind == "tmux" and tmux_failed:
+                    continue  # already warned via `tmux scan failed`
+                if bkind == "herdr" and herdr_incomplete:
+                    continue  # already warned via `herdr scan incomplete`
+                blocked_agents_by_kind.setdefault(bkind, []).append(spid)
+        for bkind, pids in sorted(blocked_agents_by_kind.items()):
+            warnings_out.append(
+                f"{bkind} pane unresolved for live agent pid(s) {', '.join(str(p) for p in sorted(set(pids)))}"
+            )
 
     return list(found.values())
 
@@ -1725,46 +2332,107 @@ def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True,
     # During reboot grace, any unbounced queued message held across downtime is eligible for recovery.
     expired_since = 0.0 if rb["in_grace"] else None
 
-    live = discover_live_sessions(bus) if live_sessions is None else list(live_sessions)
+    # Snapshot node bindings BEFORE live discovery so a concurrent `bus join` that updates a node's
+    # `term_slot`, `seen_at`, `cwd`, or `gone_at` during discovery is never overwritten by an older observation.
+    pre_slots = {
+        n["name"]: (n["native_id"], n.get("term_slot"), n.get("seen_at"), n.get("cwd"), n.get("gone_at"))
+        for n in bus.nodes()
+    }
+    scan_warnings: list[str] = []
+    discovered_herdr_sockets: dict[str, str] = {}
+    if live_sessions is None:
+        live = discover_live_sessions(bus, warnings_out=scan_warnings, herdr_sockets_out=discovered_herdr_sockets)
+    else:
+        live = list(live_sessions)
     by_key = {(s["kind"], s["native_id"]): s for s in live}
     nodes = bus.nodes()
     bound_keys = {(n["kind"], n["native_id"]) for n in nodes}
     unjoined_live = [s for s in live if (s["kind"], s["native_id"]) not in bound_keys and s.get("has_token", True)]
 
     reconnected, needs_token, rebindable, missing = [], [], [], []
+    reconnected_live_slots: dict[str, tuple[str | None, list[str]]] = {}  # name -> (orig_slot, fresh_live_aliases)
     unmatched_nodes = []
+
+    def _live_aliases(hit: dict) -> list[str]:
+        raw_list = hit.get("term_slots")
+        if isinstance(raw_list, list) and raw_list:
+            return [s for s in raw_list if isinstance(s, str) and s]
+        one = hit.get("term_slot")
+        return [one] if isinstance(one, str) and one else []
 
     for n in nodes:
         addr = _addr(n)
         key = (n["kind"], n["native_id"])
         live_hit = by_key.get(key)
+        from_fallback = False
         # Fallback liveness check (e.g., unit tests that fake liveness or live Claude/agy without live_sessions).
         if live_hit is None and live_sessions is None:
             al = _alive(bus, n)
             if al is True:
                 live_hit = {"kind": n["kind"], "native_id": n["native_id"], "cwd": n.get("cwd"),
                             "pid": None, "term_slot": n.get("term_slot"), "has_token": True}
+                from_fallback = True
         # Codex seen after reboot counts as live even without open_files detection (e.g. Windows).
         if live_hit is None and n["kind"] == "codex" and rb["reboot_at"] and (n.get("seen_at") or 0) >= rb["reboot_at"]:
             live_hit = {"kind": "codex", "native_id": n["native_id"], "cwd": n.get("cwd"),
                         "pid": None, "term_slot": n.get("term_slot"), "has_token": True}
+            from_fallback = True
 
         active_tasks = [t for t in bus.owned_tasks(addr, ("claimed", "running"))]
         queued_msgs = bus.queued_for([addr], include_expired_since=expired_since)
 
         if live_hit is not None:
             if n["kind"] == "agy" and not live_hit.get("has_token", True):
+                clear_nt = bool(not from_fallback and live_hit.get("clear_term_slot"))
+                nt_aliases = [] if from_fallback else _live_aliases(live_hit)
+                nt_stored = n.get("term_slot")
+                nt_target = (nt_stored if nt_stored in nt_aliases
+                             else (sorted(nt_aliases)[0] if len(nt_aliases) > 1
+                                   else (nt_aliases[0] if nt_aliases else None)))
+                pre_nt = pre_slots.get(n["name"])
+                if clear_nt:
+                    if nt_stored is not None and pre_nt is not None and pre_nt[0] == n["native_id"]:
+                        reconnected_live_slots[n["name"]] = (pre_nt[1], [], None)
+                    nt_slot = None
+                elif nt_aliases and nt_target and nt_target.startswith(("tmux:", "herdr:")):
+                    if pre_nt is not None and pre_nt[0] == n["native_id"]:
+                        reconnected_live_slots[n["name"]] = (pre_nt[1], nt_aliases, nt_target)
+                    nt_slot = nt_target
+                else:
+                    nt_slot = nt_stored
                 needs_token.append({
                     "address": addr, "name": n["name"], "native_id": n["native_id"], "pid": live_hit.get("pid"),
-                    "term_slot": live_hit.get("term_slot") or n.get("term_slot"),
+                    "term_slot": nt_slot,
                     "queued": len(queued_msgs), "active_tasks": [t["id"] for t in active_tasks],
                     "hint": "run `bus agy-capture` inside this agy conversation",
                 })
                 continue
+            live_aliases = [] if from_fallback else _live_aliases(live_hit)
+            cur_stored = n.get("term_slot")
+            clear_confirmed = bool(not from_fallback and live_hit.get("clear_term_slot"))
+            chosen_target = (cur_stored if cur_stored in live_aliases
+                             else (sorted(live_aliases)[0] if len(live_aliases) > 1
+                                   else (live_aliases[0] if live_aliases else None)))
+            can_apply_target = bool(
+                chosen_target and (
+                    chosen_target == cur_stored
+                    or chosen_target.startswith(("tmux:", "herdr:"))
+                )
+            )
+            pre = pre_slots.get(n["name"])
+            if clear_confirmed and cur_stored is not None:
+                if pre is not None and pre[0] == n["native_id"]:
+                    reconnected_live_slots[n["name"]] = (pre[1], [], None)
+                report_slot = None
+            else:
+                if live_aliases and chosen_target and chosen_target.startswith(("tmux:", "herdr:")):
+                    if pre is not None and pre[0] == n["native_id"]:
+                        reconnected_live_slots[n["name"]] = (pre[1], live_aliases, chosen_target)
+                report_slot = chosen_target if can_apply_target else cur_stored
             reconnected.append({
                 "address": addr, "name": n["name"], "kind": n["kind"], "native_id": n["native_id"],
                 "was_gone": n.get("gone_at") is not None,
-                "term_slot": live_hit.get("term_slot") or n.get("term_slot"),
+                "term_slot": report_slot,
                 "queued": len(queued_msgs), "active_tasks": [t["id"] for t in active_tasks],
                 "flushed": 0, "leases_extended": [], "woken": False,
             })
@@ -1772,8 +2440,8 @@ def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True,
 
         unmatched_nodes.append((n, addr, active_tasks, queued_msgs))
 
-    # Bidirectional 1-to-1 matching by term_slot: require uniqueness in both directions so two gone
-    # nodes sharing one pane/tab never steal a fresh session ambiguously.
+    # Bidirectional 1-to-1 matching by term_slot (including all aliases of linked/grouped tmux windows):
+    # require uniqueness in both directions so two gone nodes matching the same pane never steal a session.
     node_cands: dict[str, list[dict]] = {}
     cand_nodes: dict[tuple[str, str], list[str]] = {}
     for n, _addr_n, _active, _queued in unmatched_nodes:
@@ -1784,7 +2452,7 @@ def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True,
         cands = [
             s for s in unjoined_live
             if s["kind"] == n["kind"]
-            and s.get("term_slot") == slot
+            and slot in _live_aliases(s)
             and (not n.get("cwd") or not s.get("cwd") or n["cwd"] == s["cwd"])
         ]
         node_cands[n["name"]] = cands
@@ -1855,7 +2523,49 @@ def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True,
                         bus.meta_set(meta_key, marker)
                         entry["woken"] = True
 
+        def _apply_slot_update(entry: dict) -> None:
+            slot_info = reconnected_live_slots.get(entry["name"])
+            if slot_info is None:
+                return
+            orig_slot, live_aliases, target_slot = slot_info
+            with bus.tx():
+                cur = bus.node(entry["name"])
+                pre = pre_slots.get(entry["name"])
+                cur_slot = cur.get("term_slot") if cur is not None else None
+                # Refresh or clear stored term_slot only when:
+                # 1) No concurrent join changed `native_id`, `term_slot`, `seen_at`, `cwd`, or cleared `gone_at` since before discovery,
+                # 2) For confirmed shared server (`target_slot is None`), clear stale anchor to NULL,
+                # 3) For verified multiplexer anchor (`tmux:` or `herdr:`), update if not already one of `live_aliases`,
+                # 4) Update `term_slot` directly without touching `seen_at` (which Codex liveness uses).
+                if (cur is not None and pre is not None
+                        and cur["native_id"] == entry["native_id"] == pre[0]
+                        and cur_slot == orig_slot == pre[1]
+                        and cur.get("seen_at") == pre[2]
+                        and cur.get("cwd") == pre[3]
+                        and not (pre[4] is not None and cur.get("gone_at") is None)):
+                    if target_slot is None:
+                        bus.db.execute("UPDATE nodes SET term_slot=NULL WHERE name=?", (entry["name"],))
+                        entry["term_slot"] = None
+                    else:
+                        live_pfx = target_slot.split(":", 1)[0] if ":" in target_slot else ""
+                        if live_pfx in ("tmux", "herdr"):
+                            if cur_slot not in live_aliases:
+                                bus.db.execute("UPDATE nodes SET term_slot=? WHERE name=?", (target_slot, entry["name"]))
+                                entry["term_slot"] = target_slot
+                            else:
+                                entry["term_slot"] = cur_slot
+                            if live_pfx == "herdr":
+                                sid = target_slot.split(":", 2)[1] if ":" in target_slot else ""
+                                if sid in discovered_herdr_sockets:
+                                    _remember_herdr_socket(bus, target_slot, discovered_herdr_sockets[sid])
+                elif cur is not None:
+                    entry["term_slot"] = cur_slot
+
+        for nt in needs_token:
+            _apply_slot_update(nt)
+
         for r in reconnected:
+            _apply_slot_update(r)
             _recover_ready(r, r["name"], r["address"], r["active_tasks"], is_rebound=False)
 
         if rebind:
@@ -1866,11 +2576,24 @@ def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True,
                 notice = None
                 with bus.tx():
                     cur = bus.node(r["name"])
-                    if cur is None or cur["native_id"] != r["old_native_id"]:
-                        continue  # node changed or was taken over concurrently
+                    pre = pre_slots.get(r["name"])
+                    if (cur is None or pre is None
+                            or cur["native_id"] != r["old_native_id"]
+                            or cur["native_id"] != pre[0]
+                            or cur.get("term_slot") != pre[1]
+                            or cur.get("seen_at") != pre[2]
+                            or cur.get("cwd") != pre[3]
+                            or (pre[4] is not None and cur.get("gone_at") is None)):
+                        r["skipped"] = "changed concurrently"
+                        continue  # node changed, rejoined, moved, or was taken over concurrently
                     if bus.node_by_native(r["kind"], r["new_native_id"]) is not None:
+                        r["skipped"] = "changed concurrently"
                         continue  # candidate session joined another node concurrently
                     node = bus.set_node(r["name"], **cols)
+                    if r["term_slot"] and r["term_slot"].startswith("herdr:"):
+                        sid = r["term_slot"].split(":", 2)[1]
+                        if sid in discovered_herdr_sockets:
+                            _remember_herdr_socket(bus, r["term_slot"], discovered_herdr_sockets[sid])
                     bus.set_gone(r["name"], None)
                     role_info = "orchestrator" if node["role"] == "orchestrator" else (
                         f"worker of {_lead_addr(node['lead'])}" if node["lead"] else "unassigned worker"
@@ -1890,7 +2613,7 @@ def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True,
                 rebindable=len(rebindable), missing=len(missing),
                 rebound=sum(1 for r in rebindable if r["rebound"]))
 
-    return {
+    res = {
         "apply": apply,
         "reboot": rb,
         "reconnected": reconnected,
@@ -1898,3 +2621,6 @@ def recover(bus: Bus, actor: str, apply: bool = False, wake_active: bool = True,
         "rebindable": rebindable,
         "missing": missing,
     }
+    if scan_warnings:
+        res["warnings"] = scan_warnings
+    return res

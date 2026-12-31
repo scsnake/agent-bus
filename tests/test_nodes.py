@@ -317,7 +317,7 @@ def test_n_status_counts_nodes(bus, alive):
 @pytest.fixture
 def cli_as(monkeypatch):
     who = {}
-    monkeypatch.setattr(cli, "shell_identity", lambda b, allow_subagent=False: who["id"])
+    monkeypatch.setattr(cli, "shell_identity", lambda b, allow_subagent=False, **_kw: who["id"])
     return who
 
 

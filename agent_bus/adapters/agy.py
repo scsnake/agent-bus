@@ -448,7 +448,8 @@ def identity(bus: Bus | None = None) -> str | None:
 AGY_LOCK_RE = None  # compiled lazily below
 
 
-def running_conversations(procs=None, files_of=None) -> dict[str, int]:
+def running_conversations(procs=None, files_of=None,
+                          pid_convs_out: dict[int, set[str]] | None = None) -> dict[str, int]:
     """{conversation_id: pid} for live agy processes holding presence/<uuid>.lock open.
 
     Best-effort: returns {} on Windows or when process listing / open_files is unavailable.
@@ -461,16 +462,25 @@ def running_conversations(procs=None, files_of=None) -> dict[str, int]:
     if not procs:
         return {}
     files_of = oslayer.open_files if files_of is None else files_of
+    from ..delivery import _classify_agy_cmd, _classify_pid_cmd, _extract_cli_args, _read_proc_argv
     found: dict[str, int] = {}
+    shared_found: dict[str, int] = {}
     for pid, _ppid, _age, cmd in procs:
-        parts = cmd.split()
-        exe = os.path.basename(parts[0]).lower() if parts else ""
-        if exe not in ("agy", "agy.exe"):
+        if "agy" not in cmd.lower():
             continue
+        if _extract_cli_args(cmd, ("agy", "agy.exe")) is None:
+            argv = _read_proc_argv(pid)
+            if not argv or _extract_cli_args(argv, ("agy", "agy.exe")) is None:
+                continue
+        target_map = shared_found if _classify_pid_cmd(pid, cmd, _classify_agy_cmd) == "shared" else found
         for path in files_of(pid):
             m = AGY_LOCK_RE.search(path)
             if m and TARGET_RE["agy"].fullmatch(m.group(1)):
-                found.setdefault(m.group(1), pid)
+                if pid_convs_out is not None:
+                    pid_convs_out.setdefault(pid, set()).add(m.group(1))
+                target_map.setdefault(m.group(1), pid)
+    for conv, pid in shared_found.items():
+        found.setdefault(conv, pid)
     return found
 
 

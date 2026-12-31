@@ -71,7 +71,7 @@ def thread_row(native_id: str) -> dict | None:
     import glob
     import sqlite3
     from pathlib import Path
-    home = Path(os.environ.get("CODEX_HOME") or oslayer.user_home() / ".codex")
+    home = Path(os.environ.get("CODEX_HOME") or oslayer.user_home() / ".codex").resolve()
     dbs = sorted(glob.glob(str(home / "state_*.sqlite")), key=lambda p: int("".join(filter(str.isdigit, Path(p).stem)) or 0))
     if not dbs:
         return None
@@ -105,27 +105,72 @@ def cwd_native(bus: Bus, native_id: str) -> str | None:
 CODEX_ROLLOUT_RE = None
 
 
-def running_threads(procs=None, files_of=None) -> dict[str, int]:
-    """{thread_id: pid} for live codex processes holding a rollout session file open.
-
-    Best-effort: returns {} on Windows or when process listing / open_files is unavailable.
-    """
+def rollout_thread_id(path: str, env=None) -> str | None:
+    """Extract Codex thread UUID from a rollout file path under `$CODEX_HOME/sessions` or `.codex/sessions`."""
     import re
+    from pathlib import Path
     global CODEX_ROLLOUT_RE
     if CODEX_ROLLOUT_RE is None:
         CODEX_ROLLOUT_RE = re.compile(r"[/\\]\.codex[/\\]sessions[/\\].*rollout-.*-([0-9a-fA-F-]{36})\.jsonl$")
+    m = CODEX_ROLLOUT_RE.search(path)
+    if m:
+        return m.group(1)
+    env_map = os.environ if env is None else env
+    codex_home = (env_map.get("CODEX_HOME") or "").strip() or str(oslayer.user_home() / ".codex")
+    norm = path.replace("\\", "/")
+    candidates = {str(Path(codex_home) / "sessions").replace("\\", "/").rstrip("/") + "/"}
+    try:
+        real_home = os.path.realpath(codex_home)
+        if real_home:
+            candidates.add(str(Path(real_home) / "sessions").replace("\\", "/").rstrip("/") + "/")
+        real_sess = os.path.realpath(str(Path(codex_home) / "sessions"))
+        if real_sess:
+            candidates.add(real_sess.replace("\\", "/").rstrip("/") + "/")
+    except OSError:
+        pass
+    for sess_prefix in candidates:
+        matched = norm.startswith(sess_prefix) or (os.name == "nt" and norm.lower().startswith(sess_prefix.lower()))
+        if matched:
+            m2 = re.search(r"rollout-.*-([0-9a-fA-F-]{36})\.jsonl$", norm[len(sess_prefix):])
+            if m2:
+                return m2.group(1)
+    return None
+
+
+def running_threads(procs=None, files_of=None, include_shared: bool = False,
+                    pid_tids_out: dict[int, set[str]] | None = None) -> dict[str, int]:
+    """{thread_id: pid} for live codex processes holding a rollout session file open.
+
+    Best-effort: returns {} on Windows or when process listing / open_files is unavailable.
+    By default excludes shared `codex app-server` processes; pass `include_shared=True` to include them
+    (preferring non-shared TUI holders over shared `app-server` holders when both hold the same rollout).
+    """
     procs = oslayer.process_list() if procs is None else procs
     if not procs:
         return {}
     files_of = oslayer.open_files if files_of is None else files_of
+    from ..delivery import _classify_codex_cmd, _classify_pid_cmd, _extract_cli_args, _read_proc_argv
     found: dict[str, int] = {}
+    shared_found: dict[str, int] = {}
     for pid, _ppid, _age, cmd in procs:
-        parts = cmd.split()
-        names = [os.path.basename(p).lower() for p in parts[:2]]
-        if not any(n in ("codex", "codex.exe") for n in names) or "app-server" in parts[1:3]:
+        if "codex" not in cmd.lower():
             continue
+        if _extract_cli_args(cmd, ("codex", "codex.exe")) is None:
+            argv = _read_proc_argv(pid)
+            if not argv or _extract_cli_args(argv, ("codex", "codex.exe")) is None:
+                continue
+        st = _classify_pid_cmd(pid, cmd, _classify_codex_cmd)
+        if st == "shared":
+            if not include_shared:
+                continue
+        target_map = shared_found if st == "shared" else found
         for path in files_of(pid):
-            m = CODEX_ROLLOUT_RE.search(path)
-            if m:
-                found.setdefault(m.group(1), pid)
+            tid = rollout_thread_id(path)
+            if tid:
+                if pid_tids_out is not None:
+                    pid_tids_out.setdefault(pid, set()).add(tid)
+                target_map.setdefault(tid, pid)
+    if include_shared:
+        for tid, pid in shared_found.items():
+            found.setdefault(tid, pid)
     return found

@@ -3,6 +3,7 @@
 The CLI-specific parts are in adapters/ (one module per CLI). This module only picks the adapter for an
 address kind, so it does not change when a CLI is added.
 """
+from pathlib import Path
 import sqlite3
 import time
 
@@ -191,60 +192,1058 @@ def _clean_slot(value: str | None) -> str | None:
     s = value.strip()
     if not s or len(s) > 160 or any(ord(c) < 32 for c in s):
         return None
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
     return s
 
 
-def detect_term_slot(env=None, run_tmux=None) -> str | None:
-    """Stable terminal anchor of the calling shell (DESIGN.md 13.1), or None.
+def _normalize_win_path(path: str) -> str | None:
+    """Return lowercase forward-slash form if `path` is a Windows pipe or drive path, else None."""
+    norm = path.replace("\\", "/").rstrip("/")
+    if norm.startswith("//./pipe/") or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()):
+        return norm.lower()
+    return None
 
-    tmux: `tmux:<session>:<window_index>.<pane_index>` (survives tmux-resurrect; `%pane_id` does not).
-    iTerm2: `iterm:<UUID>` (the UUID after `:` in ITERM_SESSION_ID, preserved across logout/reboot restore).
+
+def _canonical_herdr_socket(socket_path: str | None) -> str | None:
+    """Canonical string for a Herdr socket/pipe path so relative paths, symlinks, and separators hash identically."""
+    import os
+    if not isinstance(socket_path, str):
+        return None
+    s = socket_path.strip()
+    if not s or any(ord(c) < 32 for c in s):
+        return None
+    win = _normalize_win_path(s)
+    if win is not None:
+        if win.startswith("//./pipe/") or os.name != "nt":
+            return win
+    try:
+        resolved = os.path.realpath(s)
+    except OSError:
+        resolved = os.path.abspath(s)
+    win_resolved = _normalize_win_path(resolved)
+    return win_resolved if win_resolved is not None else resolved
+
+
+def herdr_server_id(socket_path: str | None) -> str | None:
+    """Collision-free `<label>-<sha256[:12]>` identifier for a Herdr server socket path."""
+    import hashlib
+    canon = _canonical_herdr_socket(socket_path)
+    if not canon:
+        return None
+    digest = hashlib.sha256(canon.encode("utf-8", errors="surrogateescape")).hexdigest()[:12]
+    parts = [p for p in canon.replace("\\", "/").split("/") if p]
+    label = "custom"
+    if len(parts) >= 3 and parts[-3] == "sessions" and parts[-1] == "herdr.sock":
+        cand = _clean_slot(parts[-2])
+        if cand and cand not in (".", "..") and ":" not in cand and not any(c.isspace() for c in cand):
+            label = cand
+    elif parts and parts[-1] == "herdr.sock":
+        label = "default"
+    return f"{label}-{digest}"
+
+
+def format_herdr_slot(pane_id: str | None, socket_path: str | None = None) -> str | None:
+    """Format a validated `herdr:<server_id>:<pane_id>` terminal slot, or None if invalid/ambiguous."""
+    pane = _clean_slot(pane_id)
+    if not pane or any(c.isspace() for c in pane):
+        return None
+    sid = herdr_server_id(socket_path)
+    if not sid:
+        return None
+    return _clean_slot(f"herdr:{sid}:{pane}")
+
+
+_HERDR_RPC_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _herdr_owned_socket(sock_path: str | Path) -> bool:
+    """True when `sock_path` is an existing local Unix socket owned by the current user."""
+    import os
+    import stat
+    if not hasattr(os, "getuid"):
+        return False
+    try:
+        st = os.stat(str(sock_path))
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
+
+
+def herdr_socket_rpc(sock_path: str | Path, method: str, params: dict, timeout: float = 1.0,
+                     max_bytes: int = _HERDR_RPC_MAX_BYTES, return_error: bool = False) -> dict | None:
+    """Send one JSON-lines RPC request to a local Herdr Unix socket with a strict total deadline.
+
+    Returns the response's `result` dict, or `None` on I/O/timeout/error. When `return_error=True`
+    and the server sends a structured JSON error reply, returns `{"_error": resp["error"]}`.
+    """
+    import json
+    import socket
+    import time
+    if not hasattr(socket, "AF_UNIX") or timeout <= 0 or max_bytes <= 0:
+        return None
+    if not _herdr_owned_socket(sock_path):
+        return None
+    deadline = time.monotonic() + float(timeout)
+    payload = (json.dumps({"id": "bus", "method": method, "params": params}) + "\n").encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            s.settimeout(rem)
+            try:
+                s.connect(str(sock_path))
+            except (ConnectionRefusedError, FileNotFoundError):
+                return {"_not_running": True} if return_error else None
+            view = memoryview(payload)
+            sent = 0
+            while sent < len(payload):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                s.settimeout(rem)
+                n = s.send(view[sent:])
+                if n <= 0:
+                    return None
+                sent += n
+            buf = bytearray()
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                s.settimeout(rem)
+                chunk = s.recv(min(65536, max_bytes - len(buf) + 1))
+                if not chunk:
+                    break
+                nl = chunk.find(b"\n")
+                if nl != -1:
+                    if len(buf) + nl > max_bytes:
+                        return None
+                    buf.extend(chunk[:nl])
+                    break
+                if len(buf) + len(chunk) > max_bytes:
+                    return None
+                buf.extend(chunk)
+        if not buf:
+            return None
+        resp = json.loads(buf.decode("utf-8", errors="replace"))
+        if not isinstance(resp, dict):
+            return None
+        res = resp.get("result")
+        if isinstance(res, dict):
+            return res
+        if return_error and isinstance(resp.get("error"), dict):
+            return {"_error": resp["error"]}
+        return None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _valid_pid(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 1 else None
+
+
+def _herdr_info_pids(info: dict) -> list[int]:
+    """Extract validated PIDs (shell_pid and foreground_processes) from a `pane.process_info` dict."""
+    pids: list[int] = []
+    seen: set[int] = set()
+    sp = _valid_pid(info.get("shell_pid"))
+    if sp is not None:
+        pids.append(sp)
+        seen.add(sp)
+    fg = info.get("foreground_processes")
+    if isinstance(fg, list):
+        for fp in fg:
+            if isinstance(fp, dict):
+                fpid = _valid_pid(fp.get("pid"))
+                if fpid is not None and fpid not in seen:
+                    pids.append(fpid)
+                    seen.add(fpid)
+    return pids
+
+
+def _caller_ancestry(chain=None, limit: int = 40) -> tuple[list[tuple[int, str]], bool]:
+    """Return `([(pid, comm), ...], complete)` from current PID upward. `complete` is True only when we can trust a miss."""
+    import os
+    if chain is not None:
+        entries = [(os.getpid(), "")] + [(p, str(c)) for p, c in chain]
+        return entries, len(chain) > 0
+    raw = oslayer.parent_chain(limit=limit)
+    entries = [(os.getpid(), "")] + [(p, str(c)) for p, c in raw]
+    if not raw or len(raw) >= limit:
+        return entries, False
+    # On POSIX, `parent_chain` stops early if `ps` fails; confirm the top PID actually reaches PID <= 1.
+    top_pid = raw[-1][0]
+    if os.name == "posix":
+        import subprocess
+        try:
+            r = subprocess.run([oslayer.posix._ps_bin(), "-o", "ppid=", "-p", str(top_pid)],
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=1)
+            ppid_s = r.stdout.strip() if r.returncode == 0 else ""
+            complete = ppid_s.isdigit() and int(ppid_s) <= 1
+        except (OSError, subprocess.SubprocessError, AttributeError):
+            complete = False
+        return entries, complete
+    # On Windows, `parent_chain` stops early if an intermediate parent exited, was reused, or uses MSYS/Cygwin PIDs.
+    return entries, False
+
+
+_AGY_VALUE_FLAGS = frozenset({
+    "--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort", "--hub-port",
+    "--input-format", "--json-schema", "--log-file", "--mode", "--model", "-m",
+    "--output-format", "--print-timeout", "--project", "--profile", "--settings",
+})
+_AGY_PROMPT_FLAGS = frozenset({"-i", "--prompt-interactive", "-p", "--print", "--prompt"})
+_CODEX_VALUE_FLAGS = frozenset({
+    "-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd",
+    "-s", "--sandbox", "-a", "--ask-for-approval", "--effort", "--add-dir",
+    "--color", "--output-schema", "-o", "--output-last-message",
+    "--enable", "--disable", "--local-provider", "-i", "--image",
+    "--env", "--remote", "--remote-auth-token-env",
+})
+_AGY_OPTIONAL_VALUE_FLAGS = frozenset({"-r", "--resume", "--conversation"})
+_CLI_WRAPPERS = frozenset({"node", "node.exe", "env", "bun", "bun.exe", "deno", "deno.exe", "sh", "bash", "zsh"})
+
+
+def _wrapper_target_idx(wrapper: str, toks: list[str], names: tuple[str, ...]) -> int | None:
+    """Return index of the wrapped CLI executable in `toks[1:]`, skipping only wrapper flags (and `env` VAR=VAL)."""
+    i = 1
+    while i < len(toks):
+        tok = toks[i]
+        if tok == "--":
+            i += 1
+            break
+        if wrapper == "env" and "=" in tok and not tok.startswith("-"):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    if i < len(toks):
+        base = toks[i].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if base in names:
+            return i
+    return None
+
+
+def _extract_cli_args(cmdline: str | list[str], names: tuple[str, ...]) -> tuple[list[str], bool] | None:
+    """Return `(args, exact_argv)` after a matching CLI executable (`names`), or None if not that CLI."""
+    import re
+    from .servers import _split_args
+
+    def _base(tok: str) -> str:
+        return tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+    if isinstance(cmdline, list):
+        toks = [t for t in cmdline if isinstance(t, str)]
+        if not toks or not toks[0]:
+            return None
+        first = _base(toks[0])
+        if first in names:
+            return toks[1:], True
+        if first in _CLI_WRAPPERS:
+            idx = _wrapper_target_idx(first, toks, names)
+            if idx is not None:
+                return toks[idx + 1:], True
+        return None
+
+    stripped = cmdline.strip()
+    if not stripped:
+        return None
+    # Check raw whitespace tokens first for unquoted POSIX paths containing literal apostrophes (e.g. `/Users/O'Brien/bin/agy`).
+    if stripped[0] not in ('"', "'"):
+        raw_parts = stripped.split()
+        if raw_parts:
+            rfirst = _base(raw_parts[0])
+            if rfirst in names:
+                return raw_parts[1:], False
+            if rfirst in _CLI_WRAPPERS:
+                idx = _wrapper_target_idx(rfirst, raw_parts, names)
+                if idx is not None:
+                    return raw_parts[idx + 1:], False
+    toks = _split_args(stripped)
+    if not toks:
+        return None
+    first = _base(toks[0])
+    if first in names:
+        return toks[1:], False
+    if first in _CLI_WRAPPERS:
+        idx = _wrapper_target_idx(first, toks, names)
+        if idx is not None:
+            return toks[idx + 1:], False
+        # Handle wrapper + unquoted path with spaces (e.g. `node /Users/Some Body/bin/agy -i don't stop`)
+        if len(toks) > 1 and stripped[0] not in ('"', "'"):
+            rest = stripped[len(toks[0]):].lstrip()
+            if rest and rest[0] not in ('"', "'"):
+                exe_part = re.split(r"\s+(?=\.{0,2}[/\\]|-)", rest, maxsplit=1)[0]
+                if exe_part.startswith(("/", "./", "../", "~/")) or (len(exe_part) >= 3 and exe_part[1] == ":" and exe_part[2] in ("/", "\\")):
+                    pat = r"(?:^|[/\\])(?:" + "|".join(re.escape(n) for n in names) + r")(?=\s|$)"
+                    m = re.search(pat, exe_part, re.IGNORECASE)
+                    if m and '"' not in exe_part[:m.start()]:
+                        return _split_args(rest[m.end():]), False
+        return None
+    # Handle unquoted path with spaces (e.g. `/Users/Some Body/bin/agy -i don't stop`)
+    if stripped[0] not in ('"', "'"):
+        exe_part = re.split(r"\s+(?=\.{0,2}[/\\]|-)", stripped, maxsplit=1)[0]
+        if exe_part.startswith(("/", "./", "../", "~/")) or (len(exe_part) >= 3 and exe_part[1] == ":" and exe_part[2] in ("/", "\\")):
+            pat = r"[/\\](?:" + "|".join(re.escape(n) for n in names) + r")(?=\s|$)"
+            m = re.search(pat, exe_part, re.IGNORECASE)
+            if m and '"' not in exe_part[:m.start()]:
+                return _split_args(stripped[m.end():]), False
+    return None
+
+
+def _is_agy_hub_flag(tok: str) -> bool:
+    if tok in ("--hub", "-hub"):
+        return True
+    if tok.startswith(("--hub=", "-hub=")):
+        val = tok.split("=", 1)[1].strip().lower()
+        return val not in ("0", "false", "no", "off")
+    return False
+
+
+def _norm_go_flag(tok: str) -> str:
+    """Normalize Go `flag` single-dash long options (`-profile`, `-hub`) to `--...`."""
+    if tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+        return "-" + tok
+    return tok
+
+
+def _has_agy_server_marker(tokens: list[str]) -> bool:
+    for tok in tokens:
+        if tok == "--":
+            return False
+        if tok == "server" or _is_agy_hub_flag(tok):
+            return True
+    return False
+
+
+def _classify_agy_cmd(cmdline: str | list[str] | None) -> str:
+    """Classify an `agy` command line as `'shared'` (`agy server` / `agy --hub`), `'single'`, or `'unknown'`."""
+    if isinstance(cmdline, list):
+        extracted = _extract_cli_args(cmdline, ("agy", "agy.exe"))
+    else:
+        if not isinstance(cmdline, str) or not cmdline.strip() or not getattr(cmdline, "has_args", True):
+            return "unknown"
+        extracted = _extract_cli_args(cmdline, ("agy", "agy.exe"))
+    if extracted is None:
+        return "unknown"
+    args, exact_argv = extracted
+    i = 0
+    saw_value_flag = False
+    first_pos: str | None = None
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return "single"
+        if _is_agy_hub_flag(tok):
+            return "shared"
+        norm = _norm_go_flag(tok)
+        if norm in _AGY_PROMPT_FLAGS or any(norm.startswith(f + "=") for f in _AGY_PROMPT_FLAGS if f.startswith("--")):
+            if exact_argv:
+                # Exact argv preserves boundaries: `-i hello --hub` still activates `--hub` in agy.
+                i += 2 if norm in _AGY_PROMPT_FLAGS else 1
+                continue
+            # Flattened `ps` output cannot distinguish `agy -i "check --hub"` from `agy -i hello --hub`.
+            return "unknown" if any(_is_agy_hub_flag(t) for t in args[i + 1:]) else "single"
+        if norm in _AGY_OPTIONAL_VALUE_FLAGS:
+            saw_value_flag = True
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if norm in _AGY_VALUE_FLAGS:
+            saw_value_flag = True
+            i += 2
+            continue
+        if norm.startswith("-"):
+            if "=" in norm and norm.split("=", 1)[0] in _AGY_VALUE_FLAGS:
+                saw_value_flag = True
+            i += 1
+            continue
+        if exact_argv:
+            if first_pos is None:
+                first_pos = tok
+                if tok == "server":
+                    return "shared"
+            i += 1
+            continue
+        if tok == "server":
+            return "shared"
+        # Flattened `ps` output loses quotes inside value-flag args (e.g. `agy --project Some Project --hub`).
+        if saw_value_flag and _has_agy_server_marker(args[i + 1:]):
+            return "unknown"
+        return "single"
+    return "single"
+
+
+def _classify_codex_cmd(cmdline: str | list[str] | None) -> str:
+    """Classify a `codex` command line as `'shared'` (`codex app-server`), `'single'`, or `'unknown'`."""
+    if isinstance(cmdline, list):
+        extracted = _extract_cli_args(cmdline, ("codex", "codex.exe"))
+    else:
+        if not isinstance(cmdline, str) or not cmdline.strip() or not getattr(cmdline, "has_args", True):
+            return "unknown"
+        extracted = _extract_cli_args(cmdline, ("codex", "codex.exe"))
+    if extracted is None:
+        return "unknown"
+    args, exact_argv = extracted
+    i = 0
+    saw_value_flag = False
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return "single"
+        if tok in _CODEX_VALUE_FLAGS:
+            saw_value_flag = True
+            i += 2
+            continue
+        if tok.startswith("-"):
+            if "=" in tok and tok.split("=", 1)[0] in _CODEX_VALUE_FLAGS:
+                saw_value_flag = True
+            i += 1
+            continue
+        if tok == "app-server":
+            return "shared"
+        # Flattened `ps` output loses quotes inside value-flag args (e.g. `codex -C /Users/Some Body app-server`).
+        if not exact_argv and saw_value_flag:
+            for rem in args[i + 1:]:
+                if rem == "--":
+                    break
+                if rem == "app-server":
+                    return "unknown"
+        return "single"
+    return "single"
+
+
+def is_shared_agy_server_cmd(cmdline: str | list[str] | None) -> bool:
+    """True when `cmdline` is a shared `agy server` or `agy --hub` process serving multiple chats."""
+    return _classify_agy_cmd(cmdline) == "shared"
+
+
+def is_shared_codex_server_cmd(cmdline: str | list[str] | None) -> bool:
+    """True when `cmdline` is a shared `codex app-server` process."""
+    return _classify_codex_cmd(cmdline) == "shared"
+
+
+def _read_proc_argv(pid: int) -> list[str] | None:
+    """Read exact argv for `pid` without spawning subprocesses (`/proc/<pid>/cmdline` on Linux, `sysctl` on macOS)."""
+    import sys
+    if not pid or pid <= 1:
+        return None
+    if sys.platform == "darwin":
+        try:
+            argv, _env = oslayer.posix.darwin_proc_args_env(pid)
+            return argv or None
+        except Exception:
+            return None
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.endswith(b"\x00"):
+        raw = raw[:-1]
+    return [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00")]
+
+
+def _classify_pid_cmd(pid: int | None, cmd: str | None, classifier,
+                      return_exact: bool = False):
+    """Classify `pid` using exact kernel argv when available, falling back to flattened `cmd`."""
+    if pid and pid > 1:
+        argv = _read_proc_argv(pid)
+        if argv:
+            res = classifier(argv)
+            if res != "unknown":
+                return (res, True) if return_exact else res
+    res = classifier(cmd)
+    return (res, False) if return_exact else res
+
+
+def _is_unambiguous_flat_server_cmd(cmdline: str | None, kind: str) -> bool:
+    """True when a flattened `ps` string proves a dedicated server without preceding value flags or trailing prompt text."""
+    if not isinstance(cmdline, str) or not cmdline.strip() or not getattr(cmdline, "has_args", True):
+        return False
+    names = ("agy", "agy.exe") if kind == "agy" else ("codex", "codex.exe")
+    extracted = _extract_cli_args(cmdline, names)
+    if extracted is None:
+        return False
+    args, _exact = extracted
+    if kind == "agy":
+        # Safe flattened forms: `agy server ...` or `agy --hub` / `agy -hub` with no preceding value flags (including `--flag=...`).
+        for tok in args:
+            if tok == "--":
+                return False
+            if _is_agy_hub_flag(tok):
+                return True
+            norm = _norm_go_flag(tok)
+            flag_name = norm.split("=", 1)[0]
+            if flag_name in _AGY_VALUE_FLAGS or flag_name in _AGY_OPTIONAL_VALUE_FLAGS or flag_name in _AGY_PROMPT_FLAGS:
+                return False
+            if tok.startswith("-"):
+                continue
+            return tok == "server"
+        return False
+    # Codex: `codex app-server [--flag ...]` with no preceding value flags (including `--flag=...`) and no non-option prompt words after `app-server`.
+    for i, tok in enumerate(args):
+        if tok == "--":
+            return False
+        if tok.split("=", 1)[0] in _CODEX_VALUE_FLAGS:
+            return False
+        if tok.startswith("-"):
+            continue
+        if tok != "app-server":
+            return False
+        # Verify trailing tokens are only known `app-server` options (reject e.g. `codex app-server --listen fails on startup`).
+        rest = args[i + 1:]
+        j = 0
+        while j < len(rest):
+            t = rest[j]
+            if t in ("--listen", "-c", "--config"):
+                if j + 1 >= len(rest):
+                    return False
+                j += 2
+            elif t.startswith(("--listen=", "-c=", "--config=")) or t == "--analytics-default-enabled":
+                j += 1
+            else:
+                return False
+        return True
+    return False
+
+
+def _pid_cli_server_state(pid: int | None, classifier, procs=None, kind: str | None = None) -> str:
+    """Inspect `pid`'s command line with `classifier`, returning `'shared'`, `'single'`, or `'unknown'`.
+
+    When exact kernel argv is unavailable and `kind` is set (`'agy'` or `'codex'`), ambiguous flattened `ps`
+    commands that could be prompt text or spaced flag values return `'unknown'` instead of `'shared'`.
+    """
+    def _from_flat(cmd) -> str:
+        res = classifier(cmd)
+        if res == "shared" and kind in ("agy", "codex") and not _is_unambiguous_flat_server_cmd(cmd, kind):
+            return "unknown"
+        return res
+
+    if not pid or pid <= 1:
+        return "unknown"
+    if procs is not None:
+        for p, _ppid, _age, cmd in procs:
+            if p == pid:
+                return _from_flat(cmd)
+        return "unknown"
+    import os
+    import subprocess
+    if os.name == "posix":
+        argv = _read_proc_argv(pid)
+        if argv:
+            return classifier(argv)
+        try:
+            r = subprocess.run([oslayer.posix._ps_bin(), "-o", "args=", "-p", str(pid)],
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=1)
+            if r.returncode == 0 and r.stdout.strip():
+                return _from_flat(r.stdout)
+        except (OSError, subprocess.SubprocessError, AttributeError):
+            pass
+    try:
+        plist = oslayer.process_list()
+    except Exception:
+        plist = None
+    if plist is not None:
+        for p, _ppid, _age, cmd in plist:
+            if p == pid:
+                return _from_flat(cmd)
+    return "unknown"
+
+
+def _agy_pid_server_state(pid: int | None, procs=None, files_of=None, native_id: str | None = None) -> str:
+    """Classify an `agy` PID as `'shared'` (dedicated server/hub), `'multi'` (multi-lock/switched TUI), `'single'`, or `'unknown'`."""
+    state = _pid_cli_server_state(pid, _classify_agy_cmd, procs=procs, kind="agy")
+    if state != "single" or not pid or pid <= 1:
+        return state
+    files_fn = oslayer.open_files if files_of is None else files_of
+    try:
+        paths = files_fn(pid)
+    except Exception:
+        paths = []
+    if paths:
+        lock_convs = {c for p in paths for c in (adapters.agy._lock_conv_from_path(p),) if c}
+        if len(lock_convs) > 1 or (native_id and lock_convs and native_id not in lock_convs):
+            return "multi"
+    return "single"
+
+
+def _codex_pid_server_state(pid: int | None, procs=None, files_of=None, native_id: str | None = None,
+                            env=None) -> str:
+    """Classify a `codex` PID as `'shared'` (`codex app-server`), `'multi'` (multi-thread/switched TUI), `'single'`, or `'unknown'`."""
+    state = _pid_cli_server_state(pid, _classify_codex_cmd, procs=procs, kind="codex")
+    if state != "single" or not pid or pid <= 1:
+        return state
+    files_fn = oslayer.open_files if files_of is None else files_of
+    try:
+        paths = files_fn(pid)
+    except Exception:
+        paths = []
+    if paths:
+        tids = {t for p in paths for t in (adapters.codex.rollout_thread_id(p, env=env),) if t}
+        if len(tids) > 1 or (native_id and tids and native_id not in tids):
+            return "multi"
+    return "single"
+
+
+def _is_shared_agy_pid(pid: int | None, procs=None) -> bool:
+    """True when `pid` is a shared `agy server` / `agy --hub` process, or cannot be verified as single-chat."""
+    return _agy_pid_server_state(pid, procs=procs) != "single"
+def _is_herdr_comm(comm: str) -> bool:
+    name = comm.lower()
+    return name == "herdr" or name.startswith("herdr-") or name == "herdr.exe"
+
+
+def _is_tmux_comm(comm: str) -> bool:
+    name = comm.split(":", 1)[0].strip().lower()
+    return name in ("tmux", "tmux.exe")
+
+
+def _is_gui_term_comm(comm: str) -> bool:
+    name = comm.replace("\\", "/").rsplit("/", 1)[-1].split(":", 1)[0].strip().lower()
+    return (
+        name == "iterm2"
+        or name.startswith(("itermserver", "wezterm-mux-ser", "windowsterminal"))
+        or name in ("wezterm", "wezterm-gui", "wezterm-gui.exe")
+    )
+
+
+def _mux_between_caller_and(anc_entries: list[tuple[int, str]], outer_pid: int | None, pred,
+                            stop_pred=None) -> bool:
+    """True when an ancestor matching `pred(comm)` sits at or closer to the caller than `outer_pid`."""
+    saw = False
+    for pid, comm in anc_entries:
+        if stop_pred is not None and stop_pred(comm) and not pred(comm):
+            return saw
+        if pred(comm):
+            saw = True
+        if outer_pid is not None and pid == outer_pid:
+            return saw
+    return saw
+
+
+def _herdr_between_caller_and(anc_entries: list[tuple[int, str]], outer_pid: int | None,
+                              stop_at_tmux: bool = False) -> bool:
+    """True when a Herdr ancestor sits at or closer to the caller than `outer_pid` (stopping at tmux if requested)."""
+    return _mux_between_caller_and(
+        anc_entries, outer_pid, _is_herdr_comm, stop_pred=_is_tmux_comm if stop_at_tmux else None
+    )
+
+
+def _tmux_between_caller_and(anc_entries: list[tuple[int, str]], outer_pid: int | None,
+                             stop_at_herdr: bool = False) -> bool:
+    """True when a tmux ancestor sits at or closer to the caller than `outer_pid` (stopping at Herdr if requested)."""
+    return _mux_between_caller_and(
+        anc_entries, outer_pid, _is_tmux_comm, stop_pred=_is_herdr_comm if stop_at_herdr else None
+    )
+
+
+def _resolve_herdr_caller_pane(sock_path: str, env_pane: str, ancestors: list[int] | None = None,
+                               anc_complete: bool = True, rpc=None,
+                               timeout: float = 0.8) -> tuple[str, str | None, int | None]:
+    """Verify or re-resolve the caller's current Herdr pane ID (handles moved, stale, and slow panes).
+
+    Returns `(status, pane_id, matched_pid)`:
+    - `("matched", pane_id, pid)`: live Herdr server confirmed the caller runs in `pane_id`.
+    - `("unverifiable", env_pane, None)`: server unreachable, non-local, truncated ancestry, or
+      `env_pane` returned no conclusive `shell_pid` while still listed in snapshot -> env fallback is safe.
+    - `("miss", None, None)`: complete ancestry + complete server scan proved the caller is in NO pane
+      of this Herdr server -> caller returns no slot (refuses equally inherited GUI terminal env) and
+      clears a stale stored anchor when complete ancestry confirms no unresolved multiplexer ancestor.
+    - `("unknown", None, None)`: `env_pane` was contradicted (another shell owns it or it is absent),
+      but the scan for the moved pane was incomplete -> caller must NOT store stale `env_pane` AND
+      must NOT fall through to a shared outer terminal slot.
+    """
+    import time
+    use_default_rpc = rpc is None
+    if use_default_rpc:
+        if not _herdr_owned_socket(sock_path):
+            return "unverifiable", env_pane, None
+        rpc = lambda sp, m, p, timeout=0.4: herdr_socket_rpc(sp, m, p, timeout=timeout, return_error=True)
+    if ancestors is None:
+        anc_entries, anc_complete = _caller_ancestry()
+        ancestors = [p for p, _ in anc_entries]
+    anc_index = {pid: idx for idx, pid in enumerate(ancestors)}
+    if not anc_index:
+        return "unverifiable", env_pane, None
+    deadline = time.monotonic() + max(0.05, float(timeout))
+
+    def _is_not_found_error(res: object) -> bool:
+        if not isinstance(res, dict):
+            return False
+        err = res.get("_error") if isinstance(res.get("_error"), dict) else (
+            res.get("error") if isinstance(res.get("error"), dict) else None
+        )
+        if not isinstance(err, dict):
+            return False
+        code = str(err.get("code") or "").lower()
+        return code in ("pane_not_found", "workspace_not_found", "tab_not_found", "not_found")
+
+    def _query_pane(pid_str: str) -> tuple[bool, bool, str, int | None]:
+        """Return `(conclusive, not_found, actual_pane_id, matched_pid)`.
+
+        Foreground PID matches are accepted, but a non-match is conclusive only when `shell_pid`
+        is present (so a background agent with `shell_pid: null` is never treated as a verified miss).
+        An explicit `pane_not_found` error from Herdr sets `not_found=True`.
+        """
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False, False, pid_str, None
+        res = rpc(sock_path, "pane.process_info", {"pane_id": pid_str}, timeout=min(0.4, rem))
+        if _is_not_found_error(res):
+            return True, True, pid_str, None
+        info = res.get("process_info") if isinstance(res, dict) else None
+        if not isinstance(info, dict):
+            return False, False, pid_str, None
+        ret_pane = _clean_slot(info.get("pane_id"))
+        actual_pane = ret_pane if (ret_pane and not any(c.isspace() for c in ret_pane)) else pid_str
+        pids = _herdr_info_pids(info)
+        hits = [p for p in pids if p in anc_index]
+        if hits:
+            return True, False, actual_pane, min(hits, key=lambda p: anc_index[p])
+        has_shell = _valid_pid(info.get("shell_pid")) is not None
+        return has_shell, False, actual_pane, None
+
+    env_conclusive, env_not_found, env_actual, hit = _query_pane(env_pane)
+    if hit is not None:
+        return "matched", env_actual, hit
+    env_contradicted = env_not_found or (env_conclusive and anc_complete)
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return ("unknown", None, None) if env_contradicted else ("unverifiable", env_pane, None)
+    snap_res = rpc(sock_path, "session.snapshot", {}, timeout=min(0.4, rem))
+    snap = snap_res.get("snapshot") if isinstance(snap_res, dict) else None
+    panes = snap.get("panes") if isinstance(snap, dict) else None
+    if not isinstance(panes, list):
+        return ("unknown", None, None) if env_contradicted else ("unverifiable", env_pane, None)
+
+    pane_ids: list[str] = []
+    all_others_conclusive = True
+    for p in panes:
+        if not isinstance(p, dict):
+            all_others_conclusive = False
+            continue
+        cand = _clean_slot(p.get("pane_id"))
+        if not cand or any(c.isspace() for c in cand):
+            all_others_conclusive = False
+            continue
+        pane_ids.append(cand)
+
+    env_in_snapshot = (not env_not_found) and (env_pane in pane_ids)
+    for cand in pane_ids:
+        if cand == env_pane:
+            continue
+        ok, nf, actual_cand, hit = _query_pane(cand)
+        if hit is not None:
+            return "matched", actual_cand, hit
+        if not ok or nf:
+            all_others_conclusive = False
+
+    if (not env_conclusive or not anc_complete) and env_in_snapshot:
+        # `env_pane` still exists in Herdr and could not be conclusively disproven: keep env fallback.
+        return "unverifiable", env_pane, None
+    if anc_complete and all_others_conclusive and (env_conclusive or not env_in_snapshot):
+        return "miss", None, None
+    return "unknown", None, None
+
+
+def _detect_term_slot_status(env=None, run_tmux=None, resolve_herdr=None, chain=None,
+                             meta_out: dict | None = None) -> tuple[str | None, bool, bool]:
+    """Detect `(term_slot, clear_anchor, unverified)` for the calling shell.
+
+    `clear_anchor` is True when `term_slot` is None because the caller is provably not in a tracked terminal
+    (plain untracked terminal or conclusively disproved tmux/Herdr env), so a re-joining session should clear any
+    stale anchor. It is False when a multiplexer probe transiently failed, a moved-pane scan was incomplete,
+    environment variables were stripped inside a tracked terminal, or the caller sits inside an unresolved inner
+    multiplexer.
+    `unverified` is True when `term_slot` comes from an unverified Herdr env fallback (RPC timeout/unreachable),
+    so re-joining must not overwrite a conflicting verified anchor already saved on the node.
     """
     import os
     import subprocess
     env = os.environ if env is None else env
+
+    anc_cache: tuple[list[tuple[int, str]], bool] | None = None
+
+    def _ancestry() -> tuple[list[tuple[int, str]], bool]:
+        nonlocal anc_cache
+        if anc_cache is None:
+            anc_cache = _caller_ancestry(chain=chain)
+        return anc_cache
+
+    tmux_slot, tmux_pid, tmux_failed, tmux_disproved = None, None, False, False
     if env.get("TMUX") and env.get("TMUX_PANE"):
         pane = env["TMUX_PANE"]
         try:
             if run_tmux is not None:
                 out = run_tmux(pane)
+                if isinstance(out, tuple) and len(out) == 2:
+                    tmux_pid, out = _valid_pid(out[0]), out[1]
             else:
+                tmux_bin = oslayer.which("tmux") or "tmux"
                 r = subprocess.run(
-                    ["tmux", "display-message", "-p", "-t", pane, "#{session_name}:#{window_index}.#{pane_index}"],
+                    [tmux_bin, "-u", "display-message", "-p", "-t", pane,
+                     "#{pane_pid} #{session_name}:#{window_index}.#{pane_index}"],
                     capture_output=True, encoding="utf-8", errors="replace", timeout=2,
                 )
-                out = r.stdout.strip() if r.returncode == 0 else None
+                raw = r.stdout.strip() if r.returncode == 0 else ""
+                parts = raw.split(None, 1)
+                if len(parts) == 2 and parts[0].isdigit():
+                    tmux_pid, out = int(parts[0]), parts[1]
+                else:
+                    out = None  # missing target (e.g. closed pane -> " :.") or malformed output
         except (OSError, subprocess.SubprocessError):
             out = None
         cleaned = _clean_slot(out)
-        if cleaned:
-            return f"tmux:{cleaned}"
+        if not cleaned:
+            tmux_failed = True
+        else:
+            if tmux_pid is not None:
+                anc_entries, complete = _ancestry()
+                if complete and not any(p == tmux_pid for p, _ in anc_entries):
+                    # Complete ancestry proves TMUX_PANE is not our pane. Mark `tmux_failed=True` so
+                    # the inner-tmux boundary check below still blocks shared outer slots if the caller
+                    # actually sits beneath an inner tmux server, while allowing detached Herdr panes.
+                    cleaned = None
+                    tmux_failed = True
+                    tmux_disproved = True
+            if cleaned:
+                tmux_slot = f"tmux:{cleaned}"
+
+    herdr_slot, herdr_pid, herdr_status = None, None, "miss"
+    herdr_pane = _clean_slot(env.get("HERDR_PANE_ID") or env.get("HERDR_PANE"))
+    herdr_sock = env.get("HERDR_SOCKET_PATH")
+    herdr_env_present = bool(herdr_pane and not any(c.isspace() for c in herdr_pane))
+    if herdr_env_present and herdr_sock:
+        resolved_pane: str | None = herdr_pane
+        herdr_status = "unverifiable"
+        if resolve_herdr is not None:
+            resolved = resolve_herdr(herdr_sock, herdr_pane)
+            if resolved is None:
+                herdr_status, resolved_pane = "miss", None
+            elif isinstance(resolved, tuple) and len(resolved) == 3:
+                herdr_status = str(resolved[0])
+                resolved_pane = _clean_slot(resolved[1]) if resolved[1] is not None else None
+                herdr_pid = _valid_pid(resolved[2])
+            elif isinstance(resolved, tuple) and len(resolved) == 2:
+                resolved_pane = _clean_slot(resolved[0]) if resolved[0] is not None else None
+                herdr_pid = _valid_pid(resolved[1])
+                herdr_status = "matched" if (resolved_pane and herdr_pid is not None) else (
+                    "unverifiable" if resolved_pane else "miss"
+                )
+            elif isinstance(resolved, str):
+                resolved_pane = _clean_slot(resolved)
+                herdr_status = "unverifiable" if resolved_pane else "miss"
+        else:
+            if chain is not None or _herdr_owned_socket(herdr_sock):
+                anc_entries, complete = _ancestry()
+                herdr_status, resolved_pane, herdr_pid = _resolve_herdr_caller_pane(
+                    herdr_sock, herdr_pane, ancestors=[p for p, _ in anc_entries], anc_complete=complete
+                )
+            else:
+                herdr_status, resolved_pane, herdr_pid = "unverifiable", herdr_pane, None
+        if resolved_pane:
+            herdr_slot = format_herdr_slot(resolved_pane, socket_path=herdr_sock)
+
+    def _record_inconclusive() -> None:
+        if meta_out is None:
+            return
+        inc: list[str] = []
+        if herdr_status == "unknown" and herdr_sock:
+            hsid = herdr_server_id(herdr_sock)
+            if hsid:
+                inc.append(f"herdr:{hsid}:")
+        if tmux_failed and not tmux_disproved:
+            inc.append("tmux:")
+        if inc:
+            meta_out["term_slot_inconclusive"] = inc
+
+    if tmux_slot:
+        anc_entries, complete = _ancestry()
+        if herdr_status in ("matched", "unverifiable", "unknown"):
+            anc_idx = {pid: idx for idx, (pid, _c) in enumerate(anc_entries)}
+            t_idx = anc_idx.get(tmux_pid) if tmux_pid is not None else None
+            h_idx = anc_idx.get(herdr_pid) if herdr_pid is not None else None
+            if herdr_slot and h_idx is not None and (t_idx is None or h_idx < t_idx):
+                if _tmux_between_caller_and(anc_entries, herdr_pid) or _herdr_between_caller_and(anc_entries, herdr_pid):
+                    # Unresolved inner tmux or inner Herdr sits between caller and matched Herdr pane.
+                    return None, False, False
+                return herdr_slot, False, False
+        if _herdr_between_caller_and(anc_entries, tmux_pid, stop_at_tmux=(tmux_pid is None)):
+            # Herdr is the inner multiplexer inside tmux: do not fall back to the shared outer tmux pane.
+            if (herdr_status == "unverifiable" and herdr_slot
+                    and not _tmux_between_caller_and(anc_entries, herdr_pid, stop_at_herdr=(herdr_pid is None))):
+                return herdr_slot, False, True
+            _record_inconclusive()
+            return None, False, False
+        if tmux_pid is not None and (complete or any(p == tmux_pid for p, _ in anc_entries)):
+            if _tmux_between_caller_and(anc_entries, tmux_pid):
+                # Unresolved inner tmux sits between caller and outer tmux pane.
+                return None, False, False
+        tmux_unverified = bool(
+            os.name == "posix"
+            and tmux_pid is not None
+            and not complete
+            and not any(p == tmux_pid for p, _ in anc_entries)
+        )
+        if meta_out is not None and tmux_pid is not None:
+            meta_out["tmux_pane_pid"] = tmux_pid
+        return tmux_slot, False, tmux_unverified
+    if tmux_failed:
+        anc_entries, complete = _ancestry()
+        if _tmux_between_caller_and(anc_entries, herdr_pid, stop_at_herdr=(herdr_slot is not None and herdr_pid is None)):
+            # Unresolved inner tmux sits closer than any Herdr/outer terminal: do not fall back to a shared outer slot.
+            _record_inconclusive()
+            return None, False, False
+        if not complete and herdr_pid is None:
+            # Cannot prove no inner tmux when ancestry is incomplete and Herdr was not PID-matched.
+            _record_inconclusive()
+            return None, False, False
+    if herdr_slot:
+        anc_entries, complete = _ancestry()
+        if _tmux_between_caller_and(anc_entries, herdr_pid, stop_at_herdr=(herdr_pid is None)):
+            # Caller sits beneath an inner tmux server even when TMUX env was cleared or Herdr socket is down.
+            return None, False, False
+        if herdr_pid is not None and (complete or any(p == herdr_pid for p, _ in anc_entries)):
+            if _herdr_between_caller_and(anc_entries, herdr_pid):
+                # Unresolved inner Herdr server sits between caller and matched outer Herdr pane.
+                return None, False, False
+        return herdr_slot, False, (herdr_status == "unverifiable")
+    if herdr_status == "unknown" or tmux_failed or herdr_env_present:
+        # A multiplexer variable was present and failed, was disproved, or had an incomplete moved-pane scan:
+        # do not fall through to an equally inherited GUI terminal ID (`ITERM_SESSION_ID` / `WEZTERM_PANE` / `WT_SESSION`).
+        # Clear any stale stored anchor only when the mux env was conclusively disproved and no unresolved mux
+        # ancestor sits above the caller (e.g. stripped TMUX inside tmux alongside inherited Herdr vars).
+        herdr_disproved = bool(herdr_env_present and herdr_sock and herdr_status == "miss")
+        clear = bool(herdr_disproved or (tmux_disproved and not herdr_env_present))
+        if clear:
+            anc_entries, complete = _ancestry()
+            if not complete or any(_is_tmux_comm(c) or _is_herdr_comm(c) for _p, c in anc_entries):
+                clear = False
+        if not clear:
+            _record_inconclusive()
+        return None, clear, False
+
     iterm = env.get("ITERM_SESSION_ID")
-    if iterm:
-        uid = iterm.split(":", 1)[1] if ":" in iterm else iterm
-        cleaned = _clean_slot(uid)
-        if cleaned:
-            return f"iterm:{cleaned}"
     wez_pane = _clean_slot(env.get("WEZTERM_PANE"))
-    if wez_pane:
-        import re
-        wez_sock = env.get("WEZTERM_UNIX_SOCKET") or ""
-        m = re.search(r"gui-sock-(\d+)", wez_sock)
-        return f"wezterm:{m.group(1)}:{wez_pane}" if m else f"wezterm:{wez_pane}"
     wt = _clean_slot(env.get("WT_SESSION"))
+    partial_mux_env = bool(env.get("TMUX") or env.get("TMUX_PANE") or env.get("HERDR_SOCKET_PATH") or env.get("HERDR_ENV"))
+    anc_for_gui: list[tuple[int, str]] | None = None
+    if iterm or wez_pane or wt:
+        # Before falling back to a GUI terminal tab/window, verify caller does not sit inside an unresolved
+        # tmux or Herdr multiplexer (or partial mux env with truncated ancestry).
+        anc_for_gui, complete = _ancestry()
+        if any(_is_tmux_comm(c) or _is_herdr_comm(c) for _p, c in anc_for_gui):
+            return None, False, False
+        if partial_mux_env and not complete:
+            return None, False, False
+    term_prog = (env.get("TERM_PROGRAM") or "").strip().lower()
+    in_ide_env = bool(env.get("VSCODE_PID") or env.get("VSCODE_IPC_HOOK_CLI") or env.get("CURSOR_TRACE_ID"))
+    gui_in_anc = bool(anc_for_gui and any(_is_gui_term_comm(c) for _p, c in anc_for_gui))
+    gui_contradicted = False
+    if iterm:
+        if (term_prog and term_prog != "iterm.app") or (in_ide_env and not gui_in_anc):
+            gui_contradicted = True
+        else:
+            uid = iterm.split(":", 1)[1] if ":" in iterm else iterm
+            cleaned = _clean_slot(uid)
+            if cleaned:
+                return f"iterm:{cleaned}", False, False
+    if wez_pane:
+        if (term_prog and term_prog != "wezterm") or (in_ide_env and not gui_in_anc):
+            gui_contradicted = True
+        else:
+            import re
+            wez_sock = env.get("WEZTERM_UNIX_SOCKET") or ""
+            m = re.search(r"gui-sock-(\d+)", wez_sock)
+            return (f"wezterm:{m.group(1)}:{wez_pane}" if m else f"wezterm:{wez_pane}"), False, False
     if wt:
-        return f"wt:{wt}"
-    return None
+        if (in_ide_env and not gui_in_anc) or (term_prog and term_prog not in ("windows terminal", "windowsterminal")):
+            gui_contradicted = True
+        else:
+            return f"wt:{wt}", False, False
+    if gui_contradicted:
+        anc_entries, complete = _ancestry()
+        in_tracked_term = any(
+            _is_tmux_comm(c) or _is_herdr_comm(c) or _is_gui_term_comm(c)
+            for _p, c in anc_entries
+        )
+        return None, bool(complete and not in_tracked_term), False
+    # No tracked terminal env vars: clear a stale anchor only when complete ancestry confirms no tracked terminal
+    # (so stripped env vars inside tmux/Herdr/iTerm2/WezTerm/WT, e.g. Codex shell_environment_policy, keep their anchor).
+    anc_entries, complete = _ancestry()
+    in_tracked_term = any(
+        _is_tmux_comm(c) or _is_herdr_comm(c) or _is_gui_term_comm(c)
+        for _p, c in anc_entries
+    )
+    return None, bool(complete and not in_tracked_term), False
 
 
-def shell_identity(bus: Bus, env=None, chain=None, allow_subagent: bool = False) -> dict:
+def detect_term_slot(env=None, run_tmux=None, resolve_herdr=None, chain=None) -> str | None:
+    """Stable terminal anchor of the calling shell (DESIGN.md 13.1), or None.
+
+    tmux: `tmux:<session>:<window_index>.<pane_index>` (survives tmux-resurrect; `%pane_id` does not).
+    herdr: `herdr:<server_id>:<pane_id>` (pane IDs like `w1:p1` survive herdr server restarts).
+    iTerm2: `iterm:<UUID>` (the UUID after `:` in ITERM_SESSION_ID, preserved across logout/reboot restore).
+    When both tmux and herdr are present, chooses the nearest multiplexer in process ancestry.
+    """
+    slot, _clear, _unv = _detect_term_slot_status(env=env, run_tmux=run_tmux, resolve_herdr=resolve_herdr, chain=chain)
+    return slot
+
+
+def attach_term_slot(ident: dict, env=None, chain=None) -> dict:
+    """Attach detected `term_slot` (or `clear_term_slot` / `term_slot_unverified` / `herdr_socket`) to `ident`."""
+    import os
+    meta: dict = {}
+    slot, clear_anchor, unverified = _detect_term_slot_status(env, chain=chain, meta_out=meta)
+    if slot:
+        out = {**ident, "term_slot": slot}
+        if unverified:
+            out["term_slot_unverified"] = True
+        if slot.startswith("tmux:") and "tmux_pane_pid" in meta:
+            out["tmux_pane_pid"] = meta["tmux_pane_pid"]
+        if slot.startswith("herdr:"):
+            e = os.environ if env is None else env
+            hsock = (e.get("HERDR_SOCKET_PATH") or "").strip()
+            if hsock and _herdr_owned_socket(hsock):
+                out["herdr_socket"] = os.path.abspath(hsock)
+        return out
+    if clear_anchor:
+        return {**ident, "clear_term_slot": True}
+    if meta.get("term_slot_inconclusive"):
+        return {**ident, "term_slot_inconclusive": meta["term_slot_inconclusive"]}
+    return ident
+
+
+def shell_identity(bus: Bus, env=None, chain=None, allow_subagent: bool = False,
+                   with_slot: bool = True) -> dict:
     """The agent session that runs this shell command (`bus join`, `bus lead`, `bus whoami`)."""
     kind, pid = adapters.shell_session(chain)
     ident = adapters.get(kind).shell_identity(bus, pid, env, allow_subagent)
-    if "term_slot" not in ident:
-        slot = detect_term_slot(env)
-        if slot:
-            ident = {**ident, "term_slot": slot}
+    if with_slot and "term_slot" not in ident:
+        if kind == "agy":
+            agy_state = _agy_pid_server_state(pid, native_id=ident.get("native_id"))
+            if agy_state == "shared":
+                return {**ident, "clear_term_slot": True}
+            if agy_state != "single":
+                return ident
+        elif kind == "codex":
+            codex_state = _codex_pid_server_state(pid, native_id=ident.get("native_id"), env=env)
+            if codex_state == "shared":
+                return {**ident, "clear_term_slot": True}
+            if codex_state != "single":
+                return ident
+        ident = attach_term_slot(ident, env=env, chain=chain)
     return ident
 
 

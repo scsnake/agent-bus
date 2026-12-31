@@ -299,7 +299,7 @@ F = [
  ("rb1 join ignores term_slot takeover", "agent_bus/ops.py", "    if not name and not me and take_over and ident.get(\"term_slot\"):", "    if False:", "test_rb1_join_stores_term_slot"),
  ("rb2 sweep ignores reboot grace", "agent_bus/sweep.py", "    in_grace = reboot_grace_active(bus, now, boot=boot_id, dry_run=dry_run)", "    in_grace = False", "test_rb2_sweep_reboot_grace"),
  ("rb2 dry run writes boot_id", "agent_bus/sweep.py", "    if prev != cur:\n        if not dry_run:", "    if prev != cur:\n        if True:", "test_rb2_sweep_dry_run"),
- ("rb3 codex app-server counted", "agent_bus/adapters/codex.py", "or \"app-server\" in parts[1:3]:", "or False:", "test_rb3_running_agy_and_codex"),
+ ("rb3 codex app-server counted", "agent_bus/adapters/codex.py", "        st = _classify_pid_cmd(pid, cmd, _classify_codex_cmd)", "        st = \"single\"", "test_rb3_running_agy_and_codex"),
  ("rb4 recover dry run mutates", "agent_bus/ops.py", "    if apply:\n        def _recover_ready(", "    if True:\n        def _recover_ready(", "test_rb4_recover_dry_run"),
  ("rb4 recover sends duplicate wake", "agent_bus/ops.py", "                if rb[\"reboot_at\"] is not None:\n                    already = bus.meta_get(meta_key) == marker", "                if rb[\"reboot_at\"] is not None:\n                    already = False", "test_rb4_recover_apply"),
  ("rb4 recover allows non-user", "agent_bus/ops.py", "    if not actor.startswith(\"user:\"):\n        raise BusError(\"only the user (from a terminal or restore hook) runs `bus recover`\")", "    if False:\n        raise BusError(\"only the user (from a terminal or restore hook) runs `bus recover`\")", "test_rb4_recover_cli"),

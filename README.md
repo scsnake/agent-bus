@@ -152,7 +152,7 @@ bus whoami                      # this session's address and node
 | `bus role NAME orchestrator\|worker` | The user converts another node (from a terminal) |
 | `bus team [LEAD] NAME \| --clear` | Set or clear a custom team display name on an orchestrator (default: leader's `@name`) |
 | `bus prune [--apply]` | Remove gone nodes with no open tasks (dry run unless `--apply`) |
-| `bus recover [--apply] [--no-wake] [--no-rebind]` | Post-reboot recovery: reconnect live nodes, flush queued messages, extend lapsed task leases, wake active tasks, and rebind gone nodes whose `term_slot` (tmux pane or iTerm2 tab) matches a fresh session (dry run unless `--apply`) |
+| `bus recover [--apply] [--no-wake] [--no-rebind]` | Post-reboot recovery: reconnect live nodes, flush queued messages, extend lapsed task leases, wake active tasks, and rebind gone nodes whose `term_slot` (tmux pane, Herdr pane, or iTerm2 tab) matches a fresh session (dry run unless `--apply`) |
 | `bus adopt [--apply] [--name ADDRESS=NAME]` | Make nodes of the sessions that did not join, from their open tasks: a session that gave tasks leads, the sessions that work on them join its group (dry run unless `--apply`) |
 | `bus task reassign ID TO [--force]` | Give a task to another session. A started task needs `--force`: it is cancelled and TO gets a copy |
 

@@ -327,6 +327,8 @@ def recover_text(r: dict) -> str:
     rb = r.get("reboot") or {}
     if rb.get("in_grace"):
         out.append("reboot grace window is active (orphaning and queued-message bounces paused)")
+    for w in r.get("warnings") or ():
+        out.append(f"warning: {w}")
     if r["reconnected"]:
         out.append("reconnected:")
         for x in r["reconnected"]:
@@ -353,7 +355,9 @@ def recover_text(r: dict) -> str:
     if r["rebindable"]:
         out.append("rebindable (same term_slot):")
         for x in r["rebindable"]:
-            status = "rebound" if x["rebound"] else "would rebind"
+            status = "rebound" if x["rebound"] else (
+                f"skipped: {x['skipped']}" if x.get("skipped") else "would rebind"
+            )
             out.append(f"  {x['address']:<16} {x['kind']:<6} {x['term_slot']}  "
                        f"{x['old_native_id'][:8]} -> {x['new_native_id'][:8]}  [{status}]")
     if r["missing"]:
@@ -745,7 +749,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
                 return NEED_LEAD
             out(r) if a.json else print(join_text(r))
         elif a.cmd == "whoami":
-            out(ops.whoami(b, shell_identity(b)))
+            out(ops.whoami(b, shell_identity(b, with_slot=False)))
         elif a.cmd == "ls":
             nodes, other = ops.list_nodes(b), ops.unjoined(b)
             rem = ops.list_remote_sessions(b) if b.settings.cross_device else []
@@ -766,7 +770,7 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             r = ops.adopt(b, who, a.apply, names, a.force, deliver=deliver)
             out(r) if a.json else print(adopt_text(r))
         elif a.cmd == "show":
-            out(ops.show_node(b, a.name or ops.whoami(b, shell_identity(b))["address"]))
+            out(ops.show_node(b, a.name or ops.whoami(b, shell_identity(b, with_slot=False))["address"]))
         elif a.cmd == "rename":
             if len(a.names) > 2:
                 raise BusError("bus rename [NAME] NEW")

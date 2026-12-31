@@ -1073,8 +1073,10 @@ class Server:
         if self.claude_pid:
             e = claude.entry_for_pid(self.claude_pid)
             if e and e.get("sessionId"):
-                return {"kind": "claude", "native_id": e["sessionId"], "cwd": e.get("cwd"),
-                        "raw": [f"claude:{e['name']}"] if e.get("name") else [], "display": e.get("name")}
+                from . import delivery
+                d = {"kind": "claude", "native_id": e["sessionId"], "cwd": e.get("cwd"),
+                     "raw": [f"claude:{e['name']}"] if e.get("name") else [], "display": e.get("name")}
+                return delivery.attach_term_slot(d)
         if is_node(me):
             n = self.bus.node(me[1:])
             return {"kind": n["kind"], "native_id": n["native_id"], "cwd": n["cwd"], "raw": [], "display": me}
