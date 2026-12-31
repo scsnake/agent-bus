@@ -1545,21 +1545,19 @@ class Bus:
             if raw_after is not None and not isinstance(raw_after, (list, tuple)):
                 raise BusError("task_sync 'after' must be a list")
             norm_after = []
+            snap_auth = snap["authority"]
             for item in (raw_after or ()):
                 if isinstance(item, bool) or not isinstance(item, (int, str)):
                     raise BusError(f"bad task_sync 'after' item {item!r}")
                 if isinstance(item, int):
                     if item <= 0:
                         raise BusError(f"bad task_sync 'after' id {item!r}")
-                    norm_after.append(item)
+                    gref_item = f"{snap_auth}/{item}"
                 else:
                     dev_p, num_p = parse_task_ref(item)
-                    if dev_p is None:
-                        norm_after.append(num_p)
-                    else:
-                        gref_item = f"{dev_p}/{num_p}"
-                        dep_mir = self.task_by_global_id(gref_item)
-                        norm_after.append(dep_mir["id"] if dep_mir is not None else gref_item)
+                    gref_item = f"{dev_p or snap_auth}/{num_p}"
+                dep_mir = self.task_by_global_id(gref_item)
+                norm_after.append(dep_mir["id"] if dep_mir is not None else gref_item)
             after_json = json.dumps(norm_after)
             if cur is None:
                 c = self.db.execute(

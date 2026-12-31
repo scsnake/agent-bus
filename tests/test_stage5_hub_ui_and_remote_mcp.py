@@ -1,0 +1,1012 @@
+"""Stage 5 tests: Hub read-only mobile status UI (`/ui`, `/api/status`) and Streamable HTTP Remote MCP (`/mcp`)."""
+import base64
+import json
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from agent_bus import daemon, ops, sync
+from agent_bus.hub.server import init_hub, make_hub_server
+from agent_bus.relay import HubRelay
+from agent_bus.store import Bus
+
+
+class Clock:
+    def __init__(self, t: float = 1_767_180_000.0):
+        self.t = float(t)
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, dt: float) -> float:
+        self.t += float(dt)
+        return self.t
+
+
+@pytest.fixture
+def live_hub(tmp_path):
+    clk = Clock()
+    hub_dir = tmp_path / "hub"
+    init_hub(hub_dir, host="127.0.0.1", port=0, device_id="hub", apply=True)
+    srv = make_hub_server(hub_dir, host="127.0.0.1", port=0, allow_http=True, now=clk)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    th.start()
+    try:
+        yield {
+            "srv": srv,
+            "store": srv.store,
+            "url": f"http://127.0.0.1:{port}",
+            "port": port,
+            "clock": clk,
+            "dir": hub_dir,
+        }
+    finally:
+        srv.shutdown()
+        th.join(timeout=5.0)
+        srv.server_close()
+
+
+def _http_call(url: str, *, method: str = "GET", headers: dict | None = None, body: bytes | None = None):
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = e.read()
+        finally:
+            e.close()
+        return e.code, dict(e.headers.items()), err_body
+
+
+def _basic_header(user: str, token: str) -> str:
+    raw = f"{user}:{token}".encode("utf-8")
+    return "Basic " + base64.b64encode(raw).decode("ascii")
+
+
+def _mcp_post(base_url: str, token: str, payload, *, extra_headers: dict | None = None):
+    hdrs = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        **(extra_headers or {}),
+    }
+    raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+    return _http_call(f"{base_url}/mcp", method="POST", headers=hdrs, body=raw)
+
+
+def _make_peer_bus(tmp_path: Path, device_id: str, hub_url: str, token: str, clk: Clock) -> tuple[Bus, HubRelay]:
+    root = tmp_path / f"bus-{device_id}"
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps({
+        "settings": {"device_id": device_id, "cross_device": True, "wake_batch_s": 0},
+        "relay": {"pathway": "hub", "hub_url": hub_url, "allow_http": True, "hub_device": "hub"},
+    }), encoding="utf-8")
+    bus = Bus(root=root, now=clk)
+    relay = HubRelay(hub_url, token=token, allow_http=True)
+    return bus, relay
+
+
+# ---------------------------------------------------------------------------
+# 1. /ui and /api/status authentication, XSS safety, and 5-tier visibility
+# ---------------------------------------------------------------------------
+
+def test_stage5_ui_and_status_auth_headers_and_xss_escaping(live_hub):
+    store = live_hub["store"]
+    url = live_hub["url"]
+    owner_tok = store.auth.add_device("macbook", tier="owner")["token"]
+    revoked_tok = store.auth.add_device("old-phone", tier="readonly")["token"]
+    store.auth.revoke_device("old-phone")
+
+    # Unauthenticated /ui prompts HTTP Basic; /api/status returns JSON 401 without WWW-Authenticate modal.
+    code_ui, hdr_ui, _ = _http_call(f"{url}/ui")
+    assert code_ui == 401
+    assert 'Basic realm="agent-bus-hub"' in (hdr_ui.get("WWW-Authenticate") or "")
+
+    code_st, hdr_st, _ = _http_call(f"{url}/api/status")
+    assert code_st == 401
+    assert "WWW-Authenticate" not in hdr_st
+
+    # Malformed or revoked Basic / Bearer tokens are rejected.
+    for bad_auth in ("Basic !!!not-base64!!!", "Basic " + base64.b64encode(b"nocolon").decode(),
+                     _basic_header("phone", revoked_tok), f"Bearer {revoked_tok}"):
+        c1, _, _ = _http_call(f"{url}/ui", headers={"Authorization": bad_auth})
+        c2, _, _ = _http_call(f"{url}/api/status", headers={"Authorization": bad_auth})
+        assert c1 == 401 and c2 == 401
+
+    # Basic auth is strictly forbidden on /v1/* and /mcp (CSRF protection).
+    basic_ok = _basic_header("phone", owner_tok)
+    for path, method, body in (
+        ("/v1/presence", "GET", None),
+        ("/v1/envelopes", "GET", None),
+        ("/mcp", "POST", b'{"jsonrpc":"2.0","id":1,"method":"ping"}'),
+    ):
+        c_forb, _, _ = _http_call(
+            f"{url}{path}", method=method,
+            headers={"Authorization": basic_ok, "Content-Type": "application/json"},
+            body=body,
+        )
+        assert c_forb == 401
+
+    # Inject a hostile XSS task title via Remote MCP and verify /ui escapes </script> and HTML brackets.
+    store.publish_presence("macbook", {
+        "sessions": [{"address": "@lead", "kind": "agy", "role": "orchestrator", "team_name": "<team>"}],
+    })
+    xss_title = "</script><script>alert('xss')</script> & \u2028 end"
+    c_tc, _, b_tc = _mcp_post(url, owner_tok, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "task_create", "arguments": {"to": "macbook/@lead", "title": xss_title, "body": "SECRET_BODY"}},
+    })
+    assert c_tc == 200 and not json.loads(b_tc)["result"]["isError"]
+
+    # /ui/ redirects 302 -> /ui before Basic challenge so browser credential scope '/' covers /api/status.
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        opener.open(urllib.request.Request(f"{url}/ui/"), timeout=5)
+        raise AssertionError("expected 302 redirect")
+    except urllib.error.HTTPError as e:
+        assert e.code == 302 and e.headers.get("Location") == "/ui"
+        e.close()
+
+    # /ui (and /ui/ following redirect) returns CSP + Modern Web Guidance structure.
+    for ui_path in ("/ui", "/ui/"):
+        c_ok, h_ok, html_bytes = _http_call(f"{url}{ui_path}", headers={"Authorization": basic_ok})
+        assert c_ok == 200
+        assert "text/html" in (h_ok.get("Content-Type") or "")
+        assert "default-src 'none'" in (h_ok.get("Content-Security-Policy") or "")
+        assert h_ok.get("X-Frame-Options") == "DENY"
+        assert h_ok.get("X-Content-Type-Options") == "nosniff"
+        assert h_ok.get("Cache-Control") == "no-store"
+        html = html_bytes.decode("utf-8")
+        assert '<meta name="color-scheme" content="light dark">' in html
+        assert "@container (width < 600px)" in html
+        assert "</script><script>alert" not in html
+        assert "\\u003c/script\\u003e\\u003cscript\\u003ealert" in html
+        assert "SECRET_BODY" not in html
+
+    # /api/status works with both Basic and Bearer auth and omits task bodies and token hashes.
+    for auth_hdr in (basic_ok, f"Bearer {owner_tok}"):
+        c_api, _, raw_api = _http_call(f"{url}/api/status", headers={"Authorization": auth_hdr})
+        assert c_api == 200
+        snap = json.loads(raw_api)
+        assert snap["ok"] is True and snap["viewer_device"] == "macbook"
+        assert "SECRET_BODY" not in raw_api.decode("utf-8")
+        assert "token_hash" not in raw_api.decode("utf-8")
+        assert snap["counts"]["tasks_open"] == 1
+        assert snap["tasks"]["open"][0]["title"] == xss_title
+
+
+def test_stage5_status_snapshot_enforces_five_tier_visibility(live_hub):
+    store = live_hub["store"]
+    url = live_hub["url"]
+    mac_tok = store.auth.add_device("macbook", tier="owner")["token"]
+    gpu_tok = store.auth.add_device("cthgpu", tier="owner")["token"]
+    ro_tok = store.auth.add_device("phone", tier="readonly")["token"]
+    seg_tok = store.auth.add_device("segdev", tier="segmented", allow_targets=["cthgpu/@worker"])["token"]
+    bot_tok = store.auth.add_device("cloudbot", tier="bot", allow_targets=["cthgpu/@botbox"])["token"]
+
+    store.publish_presence("macbook", {
+        "sessions": [
+            {"address": "@lead", "kind": "agy", "role": "orchestrator", "team_name": "core",
+             "state": "idle", "cwd": "/Users/scsnake/proj", "expose": "all"},
+        ],
+    })
+    store.publish_presence("cthgpu", {
+        "sessions": [
+            {"address": "@worker", "kind": "codex", "role": "worker", "lead": "macbook/@lead",
+             "state": "working", "cwd": "/data/proj", "expose": "all"},
+            {"address": "@private", "kind": "claude", "role": "worker",
+             "state": "idle", "cwd": "/data/secret", "expose": "local"},
+            {"address": "@botbox", "kind": "codex", "role": "worker",
+             "state": "idle", "cwd": "/data/bot", "expose": "bot"},
+        ],
+        "node_exposures": {
+            "@worker": {"role": "worker", "lead": "macbook/@lead", "expose": "all"},
+            "@private": {"role": "worker", "lead": None, "expose": "local"},
+            "@botbox": {"role": "worker", "lead": None, "expose": "bot"},
+        },
+    })
+    store.publish_presence("segdev", {
+        "sessions": [{"address": "@segw", "kind": "claude", "role": "worker", "state": "idle"}],
+    })
+
+    # Task 1: macbook/@lead -> cthgpu/@worker (public team task, then marked blocked by cthgpu/@worker).
+    _, _, b1 = _mcp_post(url, mac_tok, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "task_create", "arguments": {"me": "@lead", "to": "cthgpu/@worker", "title": "Team GPU job"}},
+    })
+    t1_gid = json.loads(json.loads(b1)["result"]["content"][0]["text"])["id"]
+    _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "task_claim", "arguments": {"me": "@worker", "task_id": t1_gid}},
+    })
+    _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "task_update", "arguments": {"me": "@worker", "task_id": t1_gid, "state": "blocked", "note": "Need dataset path"}},
+    })
+
+    # Task 2: macbook/@lead -> cthgpu/@private (expose='local': hidden from non-owners!).
+    _, _, b2 = _mcp_post(url, mac_tok, {
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "task_create", "arguments": {"me": "@lead", "to": "cthgpu/@private", "title": "Local-only secret job"}},
+    })
+    t2_gid = json.loads(json.loads(b2)["result"]["content"][0]["text"])["id"]
+
+    # Task 3: macbook/@lead -> segdev/@segw (assigned to segmented device).
+    _, _, b3 = _mcp_post(url, mac_tok, {
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "task_create", "arguments": {"me": "@lead", "to": "segdev/@segw", "title": "Segmented assignment"}},
+    })
+    t3_gid = json.loads(json.loads(b3)["result"]["content"][0]["text"])["id"]
+
+    # Task 4: cloudbot/@mcp -> cthgpu/@botbox (expose='bot').
+    _, _, b4 = _mcp_post(url, bot_tok, {
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {"name": "task_create", "arguments": {"to": "cthgpu/@botbox", "title": "Bot triage"}},
+    })
+    t4_gid = json.loads(json.loads(b4)["result"]["content"][0]["text"])["id"]
+
+    # Owner sees all 4 tasks, attention includes blocked t1_gid, and teams includes macbook/@lead ("core").
+    _, _, raw_owner = _http_call(f"{url}/api/status", headers={"Authorization": f"Bearer {mac_tok}"})
+    s_owner = json.loads(raw_owner)
+    assert {t["id"] for t in s_owner["tasks"]["open"]} == {t1_gid, t2_gid, t3_gid, t4_gid}
+    assert [t["id"] for t in s_owner["tasks"]["attention"]] == [t1_gid]
+    assert any(tm["lead"] == "macbook/@lead" and tm["team_name"] == "core" and tm["blocked_tasks"] == 1
+               for tm in s_owner["teams"])
+
+    # Readonly phone sees t1, t3, t4, but NOT expose='local' t2 or @private session, and cwd is stripped!
+    _, _, raw_ro = _http_call(f"{url}/api/status", headers={"Authorization": _basic_header("phone", ro_tok)})
+    s_ro = json.loads(raw_ro)
+    assert s_ro["viewer_tier"] == "readonly"
+    assert {t["id"] for t in s_ro["tasks"]["open"]} == {t1_gid, t3_gid, t4_gid}
+    ro_addrs = {s["full_address"] for d in s_ro["devices"] for s in d["sessions"]}
+    assert "cthgpu/@private" not in ro_addrs
+    assert all(s["cwd"] is None for d in s_ro["devices"] for s in d["sessions"])
+
+    # Segmented device sees ONLY t3_gid (assigned to segdev/@segw).
+    _, _, raw_seg = _http_call(f"{url}/api/status", headers={"Authorization": f"Bearer {seg_tok}"})
+    s_seg = json.loads(raw_seg)
+    assert {t["id"] for t in s_seg["tasks"]["open"]} == {t3_gid}
+
+    # Bot device sees ONLY t4_gid (created by cloudbot/@mcp), with [UNTRUSTED bot cloudbot] prefix.
+    _, _, raw_bot = _http_call(f"{url}/api/status", headers={"Authorization": f"Bearer {bot_tok}"})
+    s_bot = json.loads(raw_bot)
+    assert [t["id"] for t in s_bot["tasks"]["open"]] == [t4_gid]
+    assert s_bot["tasks"]["open"][0]["title"].startswith("[UNTRUSTED bot cloudbot] ")
+
+
+# ---------------------------------------------------------------------------
+# 2. Streamable HTTP protocol, Origin/Host checks, sessions, and hub.json config
+# ---------------------------------------------------------------------------
+
+def test_stage5_remote_mcp_protocol_sessions_and_origin_guards(live_hub, tmp_path):
+    store = live_hub["store"]
+    url = live_hub["url"]
+    port = live_hub["port"]
+    tok_a = store.auth.add_device("dev-a", tier="owner")["token"]
+    tok_b = store.auth.add_device("dev-b", tier="peer")["token"]
+
+    # Origin & Host DNS-rebinding guards.
+    c_rebind, _, _ = _mcp_post(
+        url, tok_a, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        extra_headers={"Host": f"rebind.attacker.example:{port}"},
+    )
+    assert c_rebind == 403
+
+    for bad_origin in ("https://evil.example", "null", "http://127.0.0.1:9999"):
+        c_orig, _, _ = _mcp_post(
+            url, tok_a, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            extra_headers={"Origin": bad_origin},
+        )
+        assert c_orig == 403
+
+    # Exact same-origin on bound loopback host:port succeeds.
+    c_same, _, _ = _mcp_post(
+        url, tok_a, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        extra_headers={"Origin": f"http://127.0.0.1:{port}"},
+    )
+    assert c_same == 200
+
+    # Content-Type 415, Accept 406, bad MCP-Protocol-Version 400, bad JSON -32700.
+    c_415, _, _ = _http_call(
+        f"{url}/mcp", method="POST",
+        headers={"Authorization": f"Bearer {tok_a}", "Content-Type": "text/plain"},
+        body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+    )
+    assert c_415 == 415
+
+    c_406, _, _ = _mcp_post(url, tok_a, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                            extra_headers={"Accept": "text/html"})
+    assert c_406 == 406
+
+    c_ver, _, _ = _mcp_post(url, tok_a, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                            extra_headers={"MCP-Protocol-Version": "2099-01-01"})
+    assert c_ver == 400
+
+    c_parse, _, b_parse = _mcp_post(url, tok_a, b"{not-json")
+    assert c_parse == 400 and json.loads(b_parse)["error"]["code"] == -32700
+
+    # Full stateful MCP 2025-06-18 lifecycle: initialize -> Mcp-Session-Id -> notification 202 -> GET 405 -> DELETE 200 -> 404.
+    c_init, h_init, b_init = _mcp_post(url, tok_a, {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+    })
+    assert c_init == 200
+    sid = h_init.get("Mcp-Session-Id")
+    assert sid and all(0x21 <= ord(ch) <= 0x7E for ch in sid)
+    assert json.loads(b_init)["result"]["protocolVersion"] == "2025-06-18"
+
+    # Notification returns 202 Accepted with empty body.
+    c_notif, _, b_notif = _mcp_post(
+        url, tok_a, {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        extra_headers={"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"},
+    )
+    assert c_notif == 202 and b_notif == b""
+
+    # 2025-06-18 rejects JSON-RPC batch arrays, whereas 2025-03-26 supports them.
+    c_batch_618, _, _ = _mcp_post(
+        url, tok_a, [{"jsonrpc": "2.0", "id": 1, "method": "ping"}],
+        extra_headers={"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"},
+    )
+    assert c_batch_618 == 400
+
+    c_batch_326, _, b_batch_326 = _mcp_post(
+        url, tok_a, [
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+        ],
+        extra_headers={"MCP-Protocol-Version": "2025-03-26"},
+    )
+    assert c_batch_326 == 200
+    parsed_batch = json.loads(b_batch_326)
+    assert isinstance(parsed_batch, list) and len(parsed_batch) == 1 and parsed_batch[0]["id"] == 7
+
+    # GET /mcp returns 405 Method Not Allowed per spec.
+    c_get, h_get, _ = _http_call(f"{url}/mcp", headers={"Authorization": f"Bearer {tok_a}", "Mcp-Session-Id": sid})
+    assert c_get == 405 and "POST" in (h_get.get("Allow") or "")
+
+    # Device B cannot hijack or delete Device A's Mcp-Session-Id.
+    c_hijack, _, _ = _mcp_post(url, tok_b, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                               extra_headers={"Mcp-Session-Id": sid})
+    assert c_hijack == 403
+    c_del_hijack, _, _ = _http_call(f"{url}/mcp", method="DELETE",
+                                    headers={"Authorization": f"Bearer {tok_b}", "Mcp-Session-Id": sid})
+    assert c_del_hijack == 403
+
+    # Device A terminates session via DELETE /mcp; next call with sid returns 404 Not Found.
+    c_del, _, _ = _http_call(f"{url}/mcp", method="DELETE",
+                             headers={"Authorization": f"Bearer {tok_a}", "Mcp-Session-Id": sid})
+    assert c_del == 200
+    c_after_del, _, _ = _mcp_post(url, tok_a, {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+                                  extra_headers={"Mcp-Session-Id": sid})
+    assert c_after_del == 404
+
+    # hub.json validation fails closed on bad mcp config.
+    bad_dir = tmp_path / "bad-hub"
+    init_hub(bad_dir, host="127.0.0.1", port=0, apply=True)
+    cfg = json.loads((bad_dir / "hub.json").read_text(encoding="utf-8"))
+    cfg["mcp"] = {"unknown_option": True}
+    (bad_dir / "hub.json").write_text(json.dumps(cfg), encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown key"):
+        make_hub_server(bad_dir, allow_http=True)
+
+
+# ---------------------------------------------------------------------------
+# 3. End-to-End Gate: Remote MCP client <-> HubServer <-> Peer Worker Daemon
+# ---------------------------------------------------------------------------
+
+def test_stage5_end_to_end_remote_mcp_with_live_worker_daemon(live_hub, tmp_path):
+    store = live_hub["store"]
+    url = live_hub["url"]
+    clk = live_hub["clock"]
+
+    desktop_tok = store.auth.add_device("desktop", tier="peer")["token"]
+    gpu_tok = store.auth.add_device("cthgpu", tier="owner")["token"]
+    bot_tok = store.auth.add_device("duet", tier="bot", allow_targets=["cthgpu/@worker"])["token"]
+    ro_tok = store.auth.add_device("viewer", tier="readonly")["token"]
+
+    gpu_bus, gpu_relay = _make_peer_bus(tmp_path, "cthgpu", url, gpu_tok, clk)
+    gpu_wakes: list[tuple[str, str]] = []
+    try:
+        gpu_bus.add_node("worker", "codex", "00000000-0000-4000-8000-000000000101",
+                         "worker", None, cwd=str(tmp_path))
+        sync.publish_local_presence(gpu_bus, gpu_relay)
+
+        # 1. Remote MCP client lists tools and calls bus_list -> discovers cthgpu/@worker.
+        _, h_init, _ = _mcp_post(url, desktop_tok, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        })
+        sid = h_init["Mcp-Session-Id"]
+        hdrs = {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"}
+
+        _, _, b_tools = _mcp_post(url, desktop_tok, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                                  extra_headers=hdrs)
+        tool_names = {t["name"] for t in json.loads(b_tools)["result"]["tools"]}
+        assert {"bus_whoami", "bus_list", "bus_send", "bus_inbox", "bus_ack",
+                "task_create", "task_get", "task_list", "task_claim", "task_update", "task_cancel"} <= tool_names
+
+        _, _, b_list = _mcp_post(url, desktop_tok, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "bus_list", "arguments": {"me": "@desk"}},
+        }, extra_headers=hdrs)
+        listed = json.loads(json.loads(b_list)["result"]["content"][0]["text"])
+        assert any(s["full_address"] == "cthgpu/@worker" for s in listed["remote_sessions"])
+
+        # Bare "@worker" gives an actionable hint naming "cthgpu/@worker".
+        _, _, b_hint = _mcp_post(url, desktop_tok, {
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "task_create", "arguments": {"me": "@desk", "to": "@worker", "title": "Check"}},
+        }, extra_headers=hdrs)
+        res_hint = json.loads(b_hint)["result"]
+        assert res_hint["isError"] is True and "cthgpu/@worker" in res_hint["content"][0]["text"]
+
+        # 2. Bot device cannot create tasks for expose='all' worker, and peer cannot spoof me="user:admin".
+        _, _, b_bot_deny = _mcp_post(url, bot_tok, {
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "task_create", "arguments": {"to": "cthgpu/@worker", "title": "Bot task"}},
+        })
+        assert json.loads(b_bot_deny)["result"]["isError"] is True
+        assert "expose='bot'" in json.loads(b_bot_deny)["result"]["content"][0]["text"]
+
+        _, _, b_spoof = _mcp_post(url, desktop_tok, {
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "bus_whoami", "arguments": {"me": "user:admin"}},
+        }, extra_headers=hdrs)
+        assert json.loads(b_spoof)["result"]["isError"] is True
+
+        # Readonly device cannot call task_create or bus_send.
+        _, _, b_ro_deny = _mcp_post(url, ro_tok, {
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "task_create", "arguments": {"to": "cthgpu/@worker", "title": "Nope"}},
+        })
+        assert json.loads(b_ro_deny)["result"]["isError"] is True
+
+        # 3. Remote MCP client creates authoritative task hub/1 for cthgpu/@worker.
+        _, _, b_create = _mcp_post(url, desktop_tok, {
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {
+                "name": "task_create",
+                "arguments": {
+                    "me": "@desk",
+                    "to": "cthgpu/@worker",
+                    "title": "Run Stage 5 verification",
+                    "body": "Execute test suite and return full report.",
+                },
+            },
+        }, extra_headers=hdrs)
+        created = json.loads(json.loads(b_create)["result"]["content"][0]["text"])
+        gid = created["id"]
+        assert gid == "hub/1" and created["creator"] == "desktop/@desk" and created["assignee"] == "cthgpu/@worker"
+
+        # 4. cthgpu sync daemon pulls hub/1, wakes @worker, claims, completes with a >4 KB report, and syncs back.
+        daemon.run_once(
+            gpu_bus, gpu_relay,
+            deliver=lambda to, body, frm: gpu_wakes.append((to, body)) or "ok",
+            allow_devices={"hub", "desktop"},
+        )
+        assert any("New task hub/1" in body for _, body in gpu_wakes)
+
+        claimed = ops.claim_task(gpu_bus, "@worker", gid)
+        assert claimed["body"] == "Execute test suite and return full report."
+        long_report = "STAGE5_HEADER\n" + ("line-of-report-data\n" * 260) + "STAGE5_FOOTER"
+        ops.update_task(gpu_bus, "@worker", gid, "done", note="682 passed", report=long_report)
+        daemon.run_once(
+            gpu_bus, gpu_relay,
+            deliver=lambda to, body, frm: gpu_wakes.append((to, body)) or "ok",
+            allow_devices={"hub", "desktop"},
+        )
+
+        # 5. Remote MCP client checks bus_inbox (sees completion notice) and reads paginated report via task_get.
+        _, _, b_inb = _mcp_post(url, desktop_tok, {
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "bus_inbox", "arguments": {"me": "@desk", "ack": False}},
+        }, extra_headers=hdrs)
+        inb = json.loads(json.loads(b_inb)["result"]["content"][0]["text"])
+        assert inb["count"] == 1 and "task hub/1 done: 682 passed" in inb["messages"][0]["body"]
+
+        _, _, b_get1 = _mcp_post(url, desktop_tok, {
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": "task_get", "arguments": {"me": "@desk", "task_id": gid, "max_report_chars": 2000}},
+        }, extra_headers=hdrs)
+        got1 = json.loads(json.loads(b_get1)["result"]["content"][0]["text"])
+        assert got1["state"] == "done" and got1["note"] == "682 passed"
+        assert "report_path" not in got1
+        assert got1["report"].startswith("STAGE5_HEADER\n")
+        assert got1["report_has_more"] is True
+
+        # Fetch remaining report pages and verify exact reconstruction.
+        chunks = [got1["report"]]
+        offset = got1["next_report_offset"]
+        while offset is not None:
+            _, _, b_page = _mcp_post(url, desktop_tok, {
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "task_get",
+                    "arguments": {"me": "@desk", "task_id": gid, "report_offset": offset, "max_report_chars": 2000},
+                },
+            }, extra_headers=hdrs)
+            g_page = json.loads(json.loads(b_page)["result"]["content"][0]["text"])
+            chunks.append(g_page["report"])
+            offset = g_page.get("next_report_offset") if g_page["report_has_more"] else None
+        assert "".join(chunks) == long_report
+
+        # Creator's task_get automatically acknowledged the completion report notice in bus_inbox!
+        _, _, b_inb2 = _mcp_post(url, desktop_tok, {
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {"name": "bus_inbox", "arguments": {"me": "@desk"}},
+        }, extra_headers=hdrs)
+        assert json.loads(json.loads(b_inb2)["result"]["content"][0]["text"])["count"] == 0
+
+        # 6. Direct bus_send from cthgpu/@worker -> desktop/@desk and from desktop/@desk -> cthgpu/@worker.
+        ops.send_message(gpu_bus, "@worker", "desktop/@desk", "Ping from GPU worker")
+        daemon.run_once(gpu_bus, gpu_relay, allow_devices={"hub", "desktop"})
+
+        _, _, b_inb3 = _mcp_post(url, desktop_tok, {
+            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+            "params": {"name": "bus_inbox", "arguments": {"me": "@desk", "ack": True}},
+        }, extra_headers=hdrs)
+        inb3 = json.loads(json.loads(b_inb3)["result"]["content"][0]["text"])
+        assert inb3["count"] == 1 and "Ping from GPU worker" in inb3["messages"][0]["body"]
+
+        _, _, b_send = _mcp_post(url, desktop_tok, {
+            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+            "params": {"name": "bus_send", "arguments": {"me": "@desk", "to": "cthgpu/@worker", "text": "Reply from Remote MCP"}},
+        }, extra_headers=hdrs)
+        assert not json.loads(b_send)["result"]["isError"]
+
+        daemon.run_once(
+            gpu_bus, gpu_relay,
+            deliver=lambda to, body, frm: gpu_wakes.append((to, body)) or "ok",
+            allow_devices={"hub", "desktop"},
+        )
+        worker_msgs = ops.inbox(gpu_bus, "@worker", ack=True)
+        assert any("Reply from Remote MCP" in m["body"] for m in worker_msgs)
+    finally:
+        gpu_relay.close()
+        gpu_bus.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Round-1 Dual-Review Security, Ack, and Protocol Regression Tests
+# ---------------------------------------------------------------------------
+
+def test_stage5_mirror_bare_actors_revocation_report_acl_and_ack_invariants(live_hub, tmp_path):
+    from agent_bus.envelope import make_envelope
+
+    store = live_hub["store"]
+    url = live_hub["url"]
+    port = live_hub["port"]
+
+    lap_tok = store.auth.add_device("laptop", tier="owner")["token"]
+    gpu_tok = store.auth.add_device("cthgpu", tier="owner")["token"]
+    peer_tok = store.auth.add_device("peerdev", tier="peer")["token"]
+    ro_tok = store.auth.add_device("phone", tier="readonly")["token"]
+    bot_tok = store.auth.add_device("botdev", tier="bot", allow_targets=["cthgpu/@worker"])["token"]
+
+    # Publish presence including a malformed open_tasks="n/a" value and an expose='local' bare @priv node on laptop.
+    store.publish_presence("laptop", {
+        "sessions": [
+            {"address": "@priv", "kind": "claude", "role": "worker", "expose": "local", "open_tasks": "n/a"},
+            {"address": "@lead", "kind": "agy", "role": "orchestrator", "expose": "all", "open_tasks": -5},
+        ],
+        "node_exposures": {
+            "@priv": {"role": "worker", "lead": None, "expose": "local"},
+            "@lead": {"role": "orchestrator", "lead": None, "expose": "all"},
+        },
+    })
+    store.publish_presence("cthgpu", {
+        "sessions": [{"address": "@worker", "kind": "codex", "role": "worker", "expose": "all", "open_tasks": "bad"}],
+    })
+
+    # Sync a bare-actor mirror task `laptop/7` assigned to `@priv` (`expose='local'`) onto Hub's board!
+    store.push("laptop", make_envelope(
+        kind="task_sync",
+        from_device="laptop",
+        to_device="hub",
+        sender="laptop/bus",
+        recipient="hub/bus",
+        task="laptop/7",
+        payload={
+            "global_id": "laptop/7",
+            "authority": "laptop",
+            "version": 1,
+            "title": "Private laptop prerequisite",
+            "body": "TOP_SECRET_MIRROR_BODY",
+            "creator": "@lead",
+            "assignee": "@priv",
+            "owner": None,
+            "state": "queued",
+            "note": "",
+            "after": [],
+        },
+    ))
+
+    # Create a public hub task `hub/1` that depends on `laptop/7` (`after=["laptop/7"]`).
+    _, _, b_pub = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "task_create",
+            "arguments": {
+                "me": "@lead",
+                "to": "cthgpu/@worker",
+                "title": "Public downstream task",
+                "body": "CONFIDENTIAL_TASK_BODY",
+                "after": ["laptop/7"],
+            },
+        },
+    })
+    pub_created = json.loads(json.loads(b_pub)["result"]["content"][0]["text"])
+    pub_gid = pub_created["id"]
+    assert pub_gid == "hub/2" and pub_created["after"] == ["laptop/7"]
+
+    # Non-owner peer & readonly viewers MUST NOT see `laptop/7` via /api/status, task_list, task_get, task_claim, or task_update!
+    _, _, raw_st_peer = _http_call(f"{url}/api/status", headers={"Authorization": f"Bearer {peer_tok}"})
+    st_peer = json.loads(raw_st_peer)
+    assert [t["id"] for t in st_peer["tasks"]["open"]] == [pub_gid]
+    assert st_peer["tasks"]["open"][0]["after"] == ["laptop/7"]
+
+    for tool_name, extra in (
+        ("task_get", {}),
+        ("task_claim", {}),
+        ("task_update", {"state": "running", "note": "probe"}),
+    ):
+        _, _, b_probe = _mcp_post(url, peer_tok, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": tool_name, "arguments": {"task_id": "laptop/7", **extra}},
+        })
+        res_p = json.loads(b_probe)["result"]
+        assert res_p["isError"] is True
+        assert "no task laptop/7" in res_p["content"][0]["text"]
+        assert "TOP_SECRET_MIRROR_BODY" not in res_p["content"][0]["text"]
+
+    # Finish `laptop/7` on laptop so `pub_gid` can be claimed, then complete `pub_gid` with a >300 KiB report via /mcp!
+    store.push("laptop", make_envelope(
+        kind="task_sync",
+        from_device="laptop",
+        to_device="hub",
+        sender="laptop/bus",
+        recipient="hub/bus",
+        task="laptop/7",
+        payload={
+            "global_id": "laptop/7",
+            "authority": "laptop",
+            "version": 2,
+            "title": "Private laptop prerequisite",
+            "body": "TOP_SECRET_MIRROR_BODY",
+            "creator": "@lead",
+            "assignee": "@priv",
+            "owner": "@priv",
+            "state": "done",
+            "note": "prereq done",
+            "after": [],
+        },
+    ))
+
+    # Send a passive FYI (wake=False) to cthgpu/@worker on pub_gid; task_claim & task_update must NOT ack passive FYIs!
+    _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {
+            "name": "bus_send",
+            "arguments": {"me": "@lead", "to": "cthgpu/@worker", "task_id": pub_gid, "wake": False, "text": "PASSIVE_FYI"},
+        },
+    })
+
+    # Rejected claim by wrong worker does NOT consume cthgpu/@worker's task wake!
+    _, _, b_bad_claim = _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "task_claim", "arguments": {"me": "@other", "task_id": pub_gid}},
+    })
+    assert json.loads(b_bad_claim)["result"]["isError"] is True
+
+    # Valid claim + 320 KiB report via POST /mcp (exceeding old 256 KiB MAX_JSON_BODY!).
+    _, _, b_claim = _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "task_claim", "arguments": {"me": "@worker", "task_id": pub_gid}},
+    })
+    assert not json.loads(b_claim)["result"]["isError"]
+
+    big_report = "BIG_REPORT_START\n" + ("R" * (320 * 1024)) + "\nBIG_REPORT_END"
+    _, _, b_upd = _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {
+            "name": "task_update",
+            "arguments": {"me": "@worker", "task_id": pub_gid, "state": "done", "note": "big ok", "report": big_report},
+        },
+    })
+    assert not json.loads(b_upd)["result"]["isError"]
+
+    # Passive FYI is STILL unread in cthgpu/@worker's inbox!
+    _, _, b_w_inb = _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "bus_inbox", "arguments": {"me": "@worker", "ack": False}},
+    })
+    w_msgs = json.loads(json.loads(b_w_inb)["result"]["content"][0]["text"])["messages"]
+    assert any("PASSIVE_FYI" in m["body"] for m in w_msgs)
+
+    # Unrelated peer / readonly can view pub_gid status, but CANNOT read its report or body!
+    for viewer_t in (peer_tok, ro_tok):
+        _, _, b_tg = _mcp_post(url, viewer_t, {
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "task_get", "arguments": {"task_id": pub_gid, "include_body": True}},
+        })
+        tg = json.loads(json.loads(b_tg)["result"]["content"][0]["text"])
+        assert tg["state"] == "done" and tg["has_report"] is True and tg["after"] == ["laptop/7"]
+        assert tg["report"] is None and "body" not in tg and tg["body_chars"] == len("CONFIDENTIAL_TASK_BODY")
+
+    # Owner with explicit include_body=False gets body_chars (not body) even on a reportless task.
+    _, _, b_t2 = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": {"name": "task_create", "arguments": {"me": "@lead", "to": "cthgpu/@worker", "title": "T2", "body": "BODY2"}},
+    })
+    t2_gid = json.loads(json.loads(b_t2)["result"]["content"][0]["text"])["id"]
+    _, _, b_t2_get = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": {"name": "task_get", "arguments": {"me": "@lead", "task_id": t2_gid, "include_body": False}},
+    })
+    t2_got = json.loads(json.loads(b_t2_get)["result"]["content"][0]["text"])
+    assert "body" not in t2_got and t2_got["body_chars"] == 5
+
+    # Complete T2 so laptop/@lead has 2 completion notices (hub/1 and hub/2); task_list(mine=True, limit=1) acks ONLY 1!
+    _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {"name": "task_claim", "arguments": {"me": "@worker", "task_id": t2_gid}},
+    })
+    _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": {"name": "task_update", "arguments": {"me": "@worker", "task_id": t2_gid, "state": "done", "note": "t2 ok"}},
+    })
+    # offset=0, limit=1 returns row 1 (laptop/7), so NEITHER hub/2 nor hub/3 notice is acked (count == 2);
+    # offset=1, limit=1 returns row 2 (hub/2), acking ONLY hub/2's notice and leaving hub/3 unread (count == 1)!
+    _, _, b_tl0 = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+        "params": {"name": "task_list", "arguments": {"me": "@lead", "mine": True, "limit": 1, "offset": 0}},
+    })
+    tl0 = json.loads(json.loads(b_tl0)["result"]["content"][0]["text"])
+    assert tl0["count"] == 1 and tl0["tasks"][0]["id"] == "laptop/7" and tl0["has_more"] is True
+    _, _, b_lead_inb0 = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+        "params": {"name": "bus_inbox", "arguments": {"me": "@lead", "ack": False}},
+    })
+    assert json.loads(json.loads(b_lead_inb0)["result"]["content"][0]["text"])["count"] == 2
+
+    _, _, b_tl1 = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 141, "method": "tools/call",
+        "params": {"name": "task_list", "arguments": {"me": "@lead", "mine": True, "limit": 1, "offset": 1}},
+    })
+    tl1 = json.loads(json.loads(b_tl1)["result"]["content"][0]["text"])
+    assert tl1["count"] == 1 and tl1["tasks"][0]["id"] == pub_gid
+    _, _, b_lead_inb = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 142, "method": "tools/call",
+        "params": {"name": "bus_inbox", "arguments": {"me": "@lead", "ack": False}},
+    })
+    assert json.loads(json.loads(b_lead_inb)["result"]["content"][0]["text"])["count"] == 1
+
+    # Daemon control envelopes (file rejection ack to `<dev>/bus`, lead_update) stay invisible to bus_inbox(all=True, ack=True)!
+    ctrl_ack = make_envelope(
+        kind="ack", from_device="cthgpu", to_device="laptop",
+        sender="cthgpu/bus", recipient="laptop/bus",
+        payload={"ok": False, "file": "f123", "error": "refused"},
+    )
+    store.push("cthgpu", ctrl_ack)
+    _, _, b_all_inb = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+        "params": {"name": "bus_inbox", "arguments": {"all": True, "ack": True}},
+    })
+    all_msgs = json.loads(json.loads(b_all_inb)["result"]["content"][0]["text"])["messages"]
+    assert all(m["id"] != ctrl_ack["id"] for m in all_msgs)
+    pulled_envs, _ = store.pull("laptop")
+    assert any(e["id"] == ctrl_ack["id"] for e in pulled_envs)
+
+    # Boolean validation rejects string "false"; bot bus_send(wake=True) to expose='all' reports state="passive".
+    _, _, b_bad_bool = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+        "params": {"name": "bus_inbox", "arguments": {"ack": "false"}},
+    })
+    assert json.loads(b_bad_bool)["result"]["isError"] is True
+
+    _, _, b_bot_msg = _mcp_post(url, bot_tok, {
+        "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+        "params": {"name": "bus_send", "arguments": {"to": "cthgpu/@worker", "text": "hello", "wake": True}},
+    })
+    bot_sent = json.loads(json.loads(b_bot_msg)["result"]["content"][0]["text"])
+    assert bot_sent["state"] == "passive"
+
+    # Revoking `laptop` does NOT expose `laptop/7` (`expose='local'`) to `peer` or `readonly`!
+    store.auth.revoke_device("laptop")
+    store.cleanup()
+    _, _, raw_after_rev = _http_call(f"{url}/api/status", headers={"Authorization": f"Bearer {ro_tok}"})
+    st_after_rev = json.loads(raw_after_rev)
+    all_vis_ids = {
+        t["id"]
+        for group in st_after_rev["tasks"].values()
+        for t in group
+    }
+    assert "laptop/7" not in all_vis_ids
+
+    # Malformed Host (`[::1`), Accept: text/event-stream-only, and Accept: application/json;q=0 are rejected cleanly.
+    c_bad_host, _, _ = _mcp_post(url, gpu_tok, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                                 extra_headers={"Host": f"[::1:{port}"})
+    assert c_bad_host == 403
+    for bad_acc in ("text/event-stream", "application/json;q=0, */*;q=0.8", "application/*;q=0"):
+        c_acc, _, _ = _mcp_post(url, gpu_tok, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                                extra_headers={"Accept": bad_acc})
+        assert c_acc == 406
+
+    # CORS preflight + allowed_origins + allowed_hosts work end-to-end when configured in hub.json.
+    cors_dir = tmp_path / "cors-hub"
+    init_hub(cors_dir, host="127.0.0.1", port=0, apply=True)
+    cors_cfg = json.loads((cors_dir / "hub.json").read_text(encoding="utf-8"))
+    cors_cfg["mcp"] = {
+        "enabled": True,
+        "allowed_origins": ["https://inspector.example"],
+        "allowed_hosts": ["cthgpu.tailf518cf.ts.net"],
+    }
+    (cors_dir / "hub.json").write_text(json.dumps(cors_cfg), encoding="utf-8")
+    cors_srv = make_hub_server(cors_dir, host="127.0.0.1", port=0, allow_http=True)
+    cors_port = cors_srv.server_address[1]
+    cors_th = threading.Thread(target=cors_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    cors_th.start()
+    try:
+        c_tok = cors_srv.store.auth.add_device("macbook", tier="owner")["token"]
+        cors_url = f"http://127.0.0.1:{cors_port}"
+        c_opt, h_opt, _ = _http_call(
+            f"{cors_url}/mcp", method="OPTIONS",
+            headers={"Origin": "https://inspector.example", "Host": f"cthgpu.tailf518cf.ts.net:{cors_port}"},
+        )
+        assert c_opt == 204
+        assert h_opt.get("Access-Control-Allow-Origin") == "https://inspector.example"
+        c_p, h_p, _ = _mcp_post(
+            cors_url, c_tok, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            extra_headers={"Origin": "https://inspector.example", "Host": f"cthgpu.tailf518cf.ts.net:{cors_port}"},
+        )
+        assert c_p == 200 and h_p.get("Access-Control-Allow-Origin") == "https://inspector.example"
+    finally:
+        cors_srv.shutdown()
+        cors_th.join(timeout=5.0)
+        cors_srv.server_close()
+
+
+def test_stage5_round2_regressions_mirror_int_deps_cors_401_and_wake_matching(live_hub, tmp_path):
+    from agent_bus.envelope import make_envelope
+
+    store = live_hub["store"]
+    url = live_hub["url"]
+
+    lap_tok = store.auth.add_device("laptop", tier="owner")["token"]
+    gpu_tok = store.auth.add_device("cthgpu", tier="owner")["token"]
+    seg_tok = store.auth.add_device("segdev", tier="segmented")["token"]
+
+    store.publish_presence("laptop", {
+        "sessions": [{"address": "@lead", "kind": "agy", "role": "orchestrator", "expose": "all"}],
+    })
+    store.publish_presence("cthgpu", {
+        "sessions": [{"address": "@worker", "kind": "codex", "role": "worker", "expose": "all"}],
+    })
+    store.publish_presence("segdev", {
+        "sessions": [{"address": "@segw", "kind": "claude", "role": "worker", "expose": "all"}],
+    })
+
+    # Create hub/1 first so row 1 on Hub's board is hub/1.
+    _, _, b_h1 = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "task_create", "arguments": {"me": "@lead", "to": "cthgpu/@worker", "title": "Hub row 1"}},
+    })
+    assert json.loads(json.loads(b_h1)["result"]["content"][0]["text"])["id"] == "hub/1"
+
+    # Now push mirror `laptop/8` with bare creator `@lead`, assignee `segdev/@segw`, and raw integer `after=[1]`:
+    # `after=[1]` must resolve to `laptop/1` (NOT `hub/1`!), and `segdev` must see `laptop/@lead` in `bus_list`!
+    store.push("laptop", make_envelope(
+        kind="task_sync",
+        from_device="laptop",
+        to_device="hub",
+        sender="laptop/bus",
+        recipient="hub/bus",
+        task="laptop/8",
+        payload={
+            "global_id": "laptop/8",
+            "authority": "laptop",
+            "version": 1,
+            "title": "Laptop mirror with bare int dep",
+            "body": "mirror body",
+            "creator": "@lead",
+            "assignee": "segdev/@segw",
+            "owner": None,
+            "state": "queued",
+            "note": "",
+            "after": [1],
+        },
+    ))
+
+    _, _, b_tg = _mcp_post(url, seg_tok, {
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "task_get", "arguments": {"me": "@segw", "task_id": "laptop/8"}},
+    })
+    got_mir = json.loads(json.loads(b_tg)["result"]["content"][0]["text"])
+    assert got_mir["after"] == ["laptop/1"]
+
+    _, _, b_seg_list = _mcp_post(url, seg_tok, {
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "bus_list", "arguments": {"me": "@segw"}},
+    })
+    seg_listed = json.loads(json.loads(b_seg_list)["result"]["content"][0]["text"])
+    assert any(s["full_address"] == "laptop/@lead" for s in seg_listed["remote_sessions"])
+
+    # Ordinary chat starting with "New task ..." on hub/1 is NOT acked when cthgpu/@worker claims hub/1!
+    _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {
+            "name": "bus_send",
+            "arguments": {"me": "@lead", "to": "cthgpu/@worker", "task_id": "hub/1", "text": "New task requirements changed!"},
+        },
+    })
+    _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "task_claim", "arguments": {"me": "@worker", "task_id": "hub/1"}},
+    })
+    _, _, b_w_inb = _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {"name": "bus_inbox", "arguments": {"me": "@worker", "ack": False}},
+    })
+    w_inb = json.loads(json.loads(b_w_inb)["result"]["content"][0]["text"])["messages"]
+    assert any("New task requirements changed!" in m["body"] for m in w_inb)
+
+    # Explicit JSON null for boolean arg (`wake: null`) is rejected, and 450 KiB UTF-8 non-ASCII report (>1.3 MiB ASCII JSON) succeeds!
+    _, _, b_null_bool = _mcp_post(url, lap_tok, {
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "bus_send", "arguments": {"to": "cthgpu/@worker", "text": "hi", "wake": None}},
+    })
+    assert json.loads(b_null_bool)["result"]["isError"] is True
+
+    unicode_report = "繁體中文報告\n" + ("測試資料" * 35000)  # ~420 KiB UTF-8, >1.6 MiB with ensure_ascii=True
+    _, _, b_uni = _mcp_post(url, gpu_tok, {
+        "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+        "params": {
+            "name": "task_update",
+            "arguments": {"me": "@worker", "task_id": "hub/1", "state": "done", "note": "unicode ok", "report": unicode_report},
+        },
+    })
+    assert not json.loads(b_uni)["result"]["isError"]
+
+    # IPv6 `[::1]` in allowed_hosts + `tailscale serve` HTTPS Origin without allowed_origins + CORS header on 401!
+    ts_dir = tmp_path / "ts-serve-hub"
+    init_hub(ts_dir, host="127.0.0.1", port=0, apply=True)
+    ts_cfg = json.loads((ts_dir / "hub.json").read_text(encoding="utf-8"))
+    ts_cfg["mcp"] = {
+        "enabled": True,
+        "allowed_origins": ["https://inspector.example"],
+        "allowed_hosts": ["[::1]", "cthgpu.tailf518cf.ts.net"],
+    }
+    (ts_dir / "hub.json").write_text(json.dumps(ts_cfg), encoding="utf-8")
+    ts_srv = make_hub_server(ts_dir, host="127.0.0.1", port=0, allow_http=True)
+    ts_port = ts_srv.server_address[1]
+    ts_th = threading.Thread(target=ts_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    ts_th.start()
+    try:
+        ts_tok = ts_srv.store.auth.add_device("macbook", tier="owner")["token"]
+        ts_url = f"http://127.0.0.1:{ts_port}"
+        # Same-origin HTTPS via tailscale serve (`allowed_hosts`, NOT in `allowed_origins`) passes!
+        c_ts, _, _ = _mcp_post(
+            ts_url, ts_tok, {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            extra_headers={"Host": "cthgpu.tailf518cf.ts.net:8795", "Origin": "https://cthgpu.tailf518cf.ts.net:8795"},
+        )
+        assert c_ts == 200
+        # 401 auth failure for an approved `allowed_origins` entry preserves Access-Control-Allow-Origin!
+        c_401, h_401, _ = _mcp_post(
+            ts_url, "invalid-token", {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            extra_headers={"Origin": "https://inspector.example"},
+        )
+        assert c_401 == 401 and h_401.get("Access-Control-Allow-Origin") == "https://inspector.example"
+    finally:
+        ts_srv.shutdown()
+        ts_th.join(timeout=5.0)
+        ts_srv.server_close()
+

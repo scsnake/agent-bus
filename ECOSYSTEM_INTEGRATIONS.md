@@ -57,18 +57,17 @@ Each layer works on its own. `agent-bus` does not require `herdr` or `agent-hove
   - Users often move an investigation from one CLI vendor to another (`claude` ↔ `codex` ↔ `agy`) and need structured context packaging.
   - Unattended runs benefit from push chat alerts (Discord or Telegram) when a task enters `blocked` or `orphaned`.
   - A compact web status page lets users check active sessions from a phone.
-- **What we integrated (`agent-bus` Stage 4, `1b52697`):**
+- **What we integrated (`agent-bus` Stage 4 `1b52697` & Stage 5):**
   - Added `bus handoff` in [ops.py](agent_bus/ops.py) and [cli.py](agent_bus/cli.py) to package summary, context, prior task state/report excerpt, optional Git status/diff snapshot, and file attachments into a new task (with optional `--release-locks`).
   - Added stdlib-only Discord and Telegram webhook notifications in [alerts.py](agent_bus/alerts.py), wired into [daemon.py](agent_bus/daemon.py) and [board.py](agent_bus/hub/board.py) with SQLite deduplication (`task_alerts`) on `blocked` and `orphaned` transitions.
-- **Planned next (Stage 5):**
-  - Read-only mobile web status view (`/ui` and `/api/status`) on the Tailscale HTTPS hub ([server.py](agent_bus/hub/server.py)).
+  - Added a read-only mobile web status view (`/ui` and `/api/status`) in [ui.py](agent_bus/hub/ui.py) and [server.py](agent_bus/hub/server.py).
 
 ### 2.5 `agent-of-empires/agent-of-empires` (`aoe`) and `mixpeek/amux`
 - **Repositories:** <https://github.com/agent-of-empires/agent-of-empires> (Rust, MIT), <https://github.com/mixpeek/amux> (Rust)
 - **What we learned:**
   - A token-gated, read-only mobile status page over Tailscale gives instant cross-device visibility without installing a custom phone app.
-- **Planned next (Stage 5):**
-  - Add `/ui` and `/api/status` to `agent_bus/hub/server.py` alongside Streamable HTTP Remote MCP (see [DESKTOP_AND_REMOTE_EVAL.md](DESKTOP_AND_REMOTE_EVAL.md)).
+- **What we integrated (`agent-bus` Stage 5):**
+  - Added token-gated `/ui` and `/api/status` endpoints in [ui.py](agent_bus/hub/ui.py) and [server.py](agent_bus/hub/server.py) alongside Streamable HTTP Remote MCP (`/mcp`) in [remote_mcp.py](agent_bus/hub/remote_mcp.py) (see [DESKTOP_AND_REMOTE_EVAL.md](DESKTOP_AND_REMOTE_EVAL.md)).
 
 ---
 

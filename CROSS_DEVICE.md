@@ -111,6 +111,13 @@ Use this setup when you have one always-on machine (Linux server, Mac mini, or V
 
 > **Optional `tailscale serve` variant:** If you prefer automatic Let's Encrypt HTTPS (`https://<hub-host>.<tailnet>.ts.net:8795`) without copying `hub.crt`, initialize the hub on loopback (`bus hub init --host 127.0.0.1 --port 8795 --apply`), install with `bus hub install --allow-http --apply`, and publish it to your tailnet only with `tailscale serve --bg --https=8795 http://127.0.0.1:8795`. On multi-user Linux hosts, direct TLS on the Tailscale IP with pinned `hub.crt` is safer.
 
+### 2.1 Mobile status page (`/ui`) and Streamable HTTP Remote MCP (`/mcp`)
+
+The HTTPS hub also serves two token-gated endpoints on the same private bind address and port:
+
+- **Read-only mobile status page (`GET /ui` and `GET /api/status`):** Open `https://<hub-tailscale-ip>:8795/ui` from a phone or browser on your tailnet. Enter any username and a device bearer token (for example a dedicated `--tier readonly` token from `bus hub add-device phone --tier readonly`) when prompted. The view shows online devices, teams, agent states, and open or blocked tasks filtered by that token's permission tier.
+- **Streamable HTTP Remote MCP (`POST /mcp` and `DELETE /mcp`):** Desktop apps and remote MCP clients can connect to `https://<hub-tailscale-ip>:8795/mcp` with `Authorization: Bearer <token>`. Issue a dedicated device ID and token for each Remote MCP client (for example `bus hub add-device desktop-mcp --tier peer`) so it does not share an envelope queue with a host sync daemon. Every tool call (`bus_whoami`, `bus_list`, `bus_send`, `bus_inbox`, `bus_ack`, `task_create`, `task_get`, `task_list`, `task_claim`, `task_update`, `task_cancel`) enforces the token's 5-tier device policy and `Origin` / `Host` checks. Optional `hub.json` `"mcp"` settings: `{"enabled": true, "allowed_origins": [], "allowed_hosts": [], "require_session": false}` (set `"allowed_hosts"` when fronting a loopback hub with `tailscale serve`).
+
 ### 3. Disable or roll back at any time
 
 ```sh

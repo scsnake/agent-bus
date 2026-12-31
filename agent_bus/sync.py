@@ -117,12 +117,14 @@ def _envelope_sender(addr: str | None, my_dev: str) -> str:
 def _task_snapshot(bus: Bus, t: dict) -> dict:
     after_out = []
     for d_id in (t.get("after") or []):
-        if isinstance(d_id, int):
+        if isinstance(d_id, int) and not isinstance(d_id, bool):
             try:
                 d_row = bus.task(d_id)
-                after_out.append(d_row["global_id"] if d_row.get("global_id") else d_id)
+                after_out.append(bus.task_global_id(d_row))
             except BusError:
-                after_out.append(d_id)
+                auth_dev = t.get("authority")
+                eff_dev = auth_dev if (isinstance(auth_dev, str) and auth_dev and auth_dev != "local") else bus.settings.device_id
+                after_out.append(f"{eff_dev}/{d_id}")
         else:
             after_out.append(d_id)
     out = {

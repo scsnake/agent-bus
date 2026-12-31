@@ -4,6 +4,8 @@ Listens only on a private/loopback/CGNAT IP unless explicitly overridden with al
 TLS handshakes run inside per-connection worker threads with a finite timeout so a stalled client
 cannot block other devices. Plain HTTP is refused unless allow_http=True on loopback.
 """
+import base64
+import binascii
 import ipaddress
 import json
 import os
@@ -21,9 +23,13 @@ from ..address import check_device_id
 from ..envelope import SHA256_RE
 from ..store import MAX_REPORT_CHARS, BusError
 from .board import HubForbidden, HubFull, HubStore
+from .remote_mcp import HubRemoteMcp, McpHttpError, validate_mcp_config
+from .ui import UI_CSP, build_status_snapshot, render_status_html
 
 # 256 KiB comfortably holds a 16,384-char Unicode task body + JSON escaping + envelope metadata.
 MAX_JSON_BODY = 256 * 1024
+# Remote MCP `task_update` accepts up to MAX_REPORT_CHARS (512 KiB) UTF-8 report + worst-case `\uXXXX` JSON escaping.
+MAX_MCP_BODY = MAX_REPORT_CHARS * 6 + 64 * 1024
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 PUBLIC_BINDS = ("0.0.0.0", "::", "")
 CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")  # RFC 6598 (Tailscale / private mesh)
@@ -121,8 +127,11 @@ class HubServer(ThreadingHTTPServer):
 
     def __init__(self, server_address, store: HubStore, ssl_context: ssl.SSLContext | None = None,
                  handshake_timeout: float = 15.0, cleanup_every: float = 60.0,
-                 auto_refresh: bool = False, refresh_every: float = 15.0, watcher=None):
+                 auto_refresh: bool = False, refresh_every: float = 15.0, watcher=None,
+                 mcp_config: dict | None = None):
         self.store = store
+        self.bind_host = str(server_address[0])
+        self.remote_mcp = HubRemoteMcp(store, config=mcp_config)
         self.ssl_context = ssl_context
         self.handshake_timeout = float(handshake_timeout)
         self.refresh_requested = False
@@ -197,19 +206,30 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return True
         return "keep-alive" in conn_hdr
 
-    def _send_json(self, code: int, obj: dict, *, force_close: bool = False) -> None:
-        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    def _send_bytes(self, code: int, raw: bytes, *, content_type: str | None = "application/json; charset=utf-8",
+                    extra_headers: dict[str, str] | None = None, force_close: bool = False) -> None:
         keep = (not force_close) and self._should_keep_alive()
         self.close_connection = not keep
         try:
             self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if content_type:
+                self.send_header("Content-Type", content_type)
+            for hk, hv in (extra_headers or {}).items():
+                if hk.lower() not in ("content-type", "content-length", "connection"):
+                    self.send_header(hk, hv)
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Connection", "keep-alive" if keep else "close")
             self.end_headers()
-            self.wfile.write(raw)
+            if raw:
+                self.wfile.write(raw)
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
             self.close_connection = True
+
+    def _send_json(self, code: int, obj: dict, *, extra_headers: dict[str, str] | None = None,
+                   force_close: bool = False) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(code, raw, content_type="application/json; charset=utf-8",
+                         extra_headers=extra_headers, force_close=force_close)
 
     def _read_body(self, limit: int) -> bytes:
         try:
@@ -226,11 +246,124 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return None
         return self.server.store.auth.verify(hdr[7:].strip())
 
+    def _auth_read_viewer(self) -> str | None:
+        """Authenticate read-only `/ui` and `/api/status` via `Bearer <token>` or HTTP `Basic <user>:<token>`."""
+        dev = self._auth_device()
+        if dev:
+            return dev
+        hdr = self.headers.get("Authorization") or ""
+        if not hdr.startswith("Basic "):
+            return None
+        try:
+            decoded = base64.b64decode(hdr[6:].strip(), validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            return None
+        if ":" not in decoded:
+            return None
+        _, token = decoded.split(":", 1)
+        return self.server.store.auth.verify(token.strip())
+
+    @staticmethod
+    def _security_headers(*, is_html: bool = False) -> dict[str, str]:
+        hdrs = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+        }
+        if is_html:
+            hdrs["Content-Security-Policy"] = UI_CSP
+        return hdrs
+
+    def _has_unread_request_body(self) -> bool:
+        if self.headers.get("Transfer-Encoding"):
+            return True
+        cl = (self.headers.get("Content-Length") or "").strip()
+        return bool(cl and cl != "0")
+
+    def _mcp_auth_or_reject(self, *, force_close: bool) -> tuple[str | None, dict[str, str] | None]:
+        try:
+            cors_hdrs = self.server.remote_mcp.check_origin_and_host(
+                self.headers,
+                server_host=self.server.bind_host,
+                server_port=int(self.server.server_address[1]),
+                is_tls=(self.server.ssl_context is not None),
+            )
+        except McpHttpError as e:
+            self._send_mcp_http_error(e, force_close=force_close)
+            return None, None
+        dev = self._auth_device()
+        if not dev:
+            self._send_json(
+                401, {"error": "unauthorized"},
+                extra_headers={**self._security_headers(), **cors_hdrs, "WWW-Authenticate": 'Bearer realm="agent-bus-hub"'},
+                force_close=force_close,
+            )
+            return None, None
+        return dev, cors_hdrs
+
+    def _send_mcp_http_error(self, err: McpHttpError, *, force_close: bool = False) -> None:
+        if err.jsonrpc_code is not None:
+            payload = {"jsonrpc": "2.0", "id": None, "error": {"code": err.jsonrpc_code, "message": err.message}}
+        else:
+            payload = {"error": err.message}
+        self._send_json(err.status, payload, extra_headers=err.headers, force_close=force_close)
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/health":
             return self._send_json(200, {"ok": True, "device_id": self.server.store.device_id,
                                          "files": True})
+        if parsed.path == "/ui/":
+            return self._send_bytes(
+                302, b"",
+                content_type=None,
+                extra_headers={**self._security_headers(), "Location": "/ui"},
+            )
+        if parsed.path == "/ui":
+            viewer = self._auth_read_viewer()
+            if not viewer:
+                hdrs = {
+                    **self._security_headers(),
+                    "WWW-Authenticate": 'Basic realm="agent-bus-hub", charset="UTF-8"',
+                }
+                return self._send_json(401, {"error": "unauthorized"}, extra_headers=hdrs)
+            try:
+                snap = build_status_snapshot(self.server.store, viewer)
+                html = render_status_html(snap)
+            except HubForbidden as e:
+                return self._send_json(403, {"error": str(e)[:300]}, extra_headers=self._security_headers())
+            return self._send_bytes(
+                200, html,
+                content_type="text/html; charset=utf-8",
+                extra_headers=self._security_headers(is_html=True),
+            )
+        if parsed.path == "/api/status":
+            viewer = self._auth_read_viewer()
+            if not viewer:
+                return self._send_json(401, {"error": "unauthorized"}, extra_headers=self._security_headers())
+            try:
+                snap = build_status_snapshot(self.server.store, viewer)
+            except HubForbidden as e:
+                return self._send_json(403, {"error": str(e)[:300]}, extra_headers=self._security_headers())
+            return self._send_json(200, snap, extra_headers=self._security_headers())
+        if parsed.path == "/mcp":
+            if not self.server.remote_mcp.enabled:
+                return self._send_json(404, {"error": "not found"})
+            dev, _ = self._mcp_auth_or_reject(force_close=self._has_unread_request_body())
+            if not dev:
+                return
+            try:
+                code, hdrs, raw = self.server.remote_mcp.handle_get(
+                    dev, self.headers,
+                    server_host=self.server.bind_host,
+                    server_port=int(self.server.server_address[1]),
+                    is_tls=(self.server.ssl_context is not None),
+                )
+                return self._send_bytes(code, raw, content_type=hdrs.get("Content-Type"),
+                                        extra_headers=hdrs, force_close=self._has_unread_request_body())
+            except McpHttpError as e:
+                return self._send_mcp_http_error(e, force_close=self._has_unread_request_body())
         dev = self._auth_device()
         if not dev:
             return self._send_json(401, {"error": "unauthorized"})
@@ -267,6 +400,31 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/mcp":
+            if not self.server.remote_mcp.enabled:
+                return self._send_json(404, {"error": "not found"}, force_close=True)
+            dev, _ = self._mcp_auth_or_reject(force_close=True)
+            if not dev:
+                return
+            read_done = False
+            try:
+                raw_body = self._read_body(MAX_MCP_BODY)
+                read_done = True
+                code, hdrs, raw = self.server.remote_mcp.handle_post(
+                    dev, self.headers, raw_body,
+                    server_host=self.server.bind_host,
+                    server_port=int(self.server.server_address[1]),
+                    is_tls=(self.server.ssl_context is not None),
+                )
+                return self._send_bytes(
+                    code, raw,
+                    content_type=hdrs.get("Content-Type"),
+                    extra_headers={**self._security_headers(), **hdrs},
+                )
+            except McpHttpError as e:
+                return self._send_mcp_http_error(e, force_close=not read_done)
+            except BusError as e:
+                return self._send_json(400, {"error": str(e)[:300]}, force_close=not read_done)
         dev = self._auth_device()
         if not dev:
             return self._send_json(401, {"error": "unauthorized"}, force_close=True)
@@ -315,6 +473,54 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         return self._send_json(404, {"error": "not found"}, force_close=True)
 
 
+    def do_OPTIONS(self):
+        close_unread = self._has_unread_request_body()
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/mcp" and self.server.remote_mcp.enabled:
+            try:
+                code, hdrs, raw = self.server.remote_mcp.handle_options(
+                    self.headers,
+                    server_host=self.server.bind_host,
+                    server_port=int(self.server.server_address[1]),
+                    is_tls=(self.server.ssl_context is not None),
+                )
+                return self._send_bytes(
+                    code, raw,
+                    content_type=hdrs.get("Content-Type"),
+                    extra_headers={**self._security_headers(), **hdrs},
+                    force_close=close_unread,
+                )
+            except McpHttpError as e:
+                return self._send_mcp_http_error(e, force_close=close_unread)
+        return self._send_json(404, {"error": "not found"}, force_close=close_unread)
+
+    def do_DELETE(self):
+        close_unread = self._has_unread_request_body()
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/mcp":
+            if not self.server.remote_mcp.enabled:
+                return self._send_json(404, {"error": "not found"}, force_close=True)
+            dev, _ = self._mcp_auth_or_reject(force_close=True)
+            if not dev:
+                return
+            try:
+                code, hdrs, raw = self.server.remote_mcp.handle_delete(
+                    dev, self.headers,
+                    server_host=self.server.bind_host,
+                    server_port=int(self.server.server_address[1]),
+                    is_tls=(self.server.ssl_context is not None),
+                )
+                return self._send_bytes(
+                    code, raw,
+                    content_type=hdrs.get("Content-Type"),
+                    extra_headers={**self._security_headers(), **hdrs},
+                    force_close=close_unread,
+                )
+            except McpHttpError as e:
+                return self._send_mcp_http_error(e, force_close=close_unread)
+        return self._send_json(404, {"error": "not found"}, force_close=True)
+
+
 def make_hub_server(hub_dir: Path, host: str | None = None, port: int | None = None,
                     allow_public: bool = False, allow_http: bool = False, now=None,
                     handshake_timeout: float = 15.0, cleanup_interval: float = 60.0,
@@ -322,9 +528,12 @@ def make_hub_server(hub_dir: Path, host: str | None = None, port: int | None = N
     """Create a configured HTTPS (or loopback-only HTTP) HubServer ready for serve_forever()."""
     root = Path(hub_dir)
     cfg = json.loads((root / "hub.json").read_text(encoding="utf-8")) if (root / "hub.json").exists() else {}
-    if isinstance(cfg, dict) and "alerts" in cfg:
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{root / 'hub.json'}: hub.json must be a JSON object")
+    if "alerts" in cfg:
         from .. import alerts
         alerts.validate_alerts_config(cfg.get("alerts"), str(root / "hub.json"))
+    mcp_cfg = validate_mcp_config(cfg.get("mcp"), str(root / "hub.json"))
     bind_host = check_bind_host(host if host is not None else cfg.get("host", "127.0.0.1"),
                                 allow_public=allow_public or bool(cfg.get("allow_public")))
     bind_port = int(port if port is not None else cfg.get("port", 8765))
@@ -348,7 +557,8 @@ def make_hub_server(hub_dir: Path, host: str | None = None, port: int | None = N
     try:
         return HubServer((bind_host, bind_port), store, ssl_context=ctx,
                          handshake_timeout=handshake_timeout, cleanup_every=cleanup_interval,
-                         auto_refresh=auto_refresh, refresh_every=refresh_every)
+                         auto_refresh=auto_refresh, refresh_every=refresh_every,
+                         mcp_config=mcp_cfg)
     except BaseException:
         store.close()
         raise

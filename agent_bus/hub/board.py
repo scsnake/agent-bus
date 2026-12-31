@@ -981,6 +981,11 @@ class HubStore:
                     alert_cfg, alert_items = None, []
         self._spawn_hub_alerts(alert_cfg, alert_items, log_fn=board_log)
 
+    def status_snapshot(self, viewer_device: str) -> dict:
+        """Return a read-only, tier-filtered status snapshot for `viewer_device` (`/api/status` and `/ui`)."""
+        from .ui import build_status_snapshot
+        return build_status_snapshot(self, viewer_device)
+
     def close(self) -> None:
         self.wait_alerts(timeout=1.0)
         with self._board_lock:
