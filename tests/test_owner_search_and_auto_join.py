@@ -320,6 +320,32 @@ def test_hooks_auto_join_safety_guards(tmp_path, monkeypatch):
             "prompt": "hi",
         })), out_cdx, bus=b)
         assert b.node("nested") is not None and b.node("nested")["native_id"] == child_tid
+
+        # Codex subagent event (`agent_id` set) must NOT auto-join or claim the launch token.
+        monkeypatch.setenv(ops.AUTO_JOIN_ENV, "subagent-cdx:none")
+        monkeypatch.setenv(ops.AUTO_JOIN_TOKEN_ENV, "codex:sub-tok-1")
+        out_sub_cdx = io.StringIO()
+        hooks.run("prompt", io.StringIO(json.dumps({
+            "session_id": "00000000-0000-0000-0000-000000000003",
+            "agent_id": "sub-1",
+            "prompt": "subtask",
+        })), out_sub_cdx, bus=b)
+        assert b.node("subagent-cdx") is None
+        assert b.meta_get("auto_join_token:codex:sub-tok-1") is None
+
+        # Codex `session-start` hook auto-joins immediately on launch with zero prompts.
+        start_tid = "00000000-0000-0000-0000-000000000004"
+        monkeypatch.setenv(ops.AUTO_JOIN_ENV, "idle-cdx:none")
+        monkeypatch.setenv(ops.AUTO_JOIN_TOKEN_ENV, "codex:start-tok-1")
+        out_ss = io.StringIO()
+        hooks.run("session-start", io.StringIO(json.dumps({
+            "hook_event_name": "SessionStart",
+            "session_id": start_tid,
+            "transcript_path": f"/Users/me/.codex/sessions/2027/01/01/rollout-2027-{start_tid}.jsonl",
+            "cwd": "/work/codex",
+        })), out_ss, bus=b)
+        assert b.node("idle-cdx") is not None and b.node("idle-cdx")["native_id"] == start_tid
+        assert b.node("idle-cdx")["cwd"] == "/work/codex"
     finally:
         b.close()
 

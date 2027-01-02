@@ -469,7 +469,9 @@ def _hook_auto_join(bus: Bus | None, kind: str, data: dict, deliver=None) -> tup
             if res and res.get("warning"):
                 return f"[agent-bus] Auto-joined as {res['address']} (unassigned: {res['warning']}).", bus
             return "", bus
-        if kind == "prompt":
+        if kind in ("prompt", "session-start"):
+            if data.get("agent_id"):
+                return "", bus  # do not auto-join Codex subagent hooks
             sid = data.get("session_id")
             ev_tid = data.get("thread_id") if isinstance(data.get("thread_id"), str) and data.get("thread_id") else None
             tpath = data.get("transcript_path") if isinstance(data.get("transcript_path"), str) else ""
@@ -519,6 +521,8 @@ def _hook_auto_join(bus: Bus | None, kind: str, data: dict, deliver=None) -> tup
                 if res and res.get("warning"):
                     return f"[agent-bus] Auto-joined as {res['address']} (unassigned: {res['warning']}).", bus
                 return "", bus
+            if kind == "session-start":
+                return "", bus  # wait for prompt or first MCP call if SessionStart had no thread id
             # Fallback for Codex prompt hooks when no thread ID is exposed yet (only for codex token or unknown token).
             if tok_kind and tok_kind != "codex":
                 return "", bus
@@ -574,6 +578,12 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
             if plan:
                 b = b or Bus()
                 stop(b, data, deliver=deliver, plan=plan)
+        elif kind == "session-start":
+            aj_text, b = _hook_auto_join(b, kind, data, deliver=deliver)
+            if aj_text:
+                stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                                                "additionalContext": aj_text}},
+                                        ensure_ascii=False) + "\n")
         elif kind == "prompt":
             parts: list[str] = []
             aj_text, b = _hook_auto_join(b, kind, data, deliver=deliver)
