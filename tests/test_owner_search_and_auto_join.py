@@ -551,15 +551,33 @@ def test_bash_wrappers_bus_flag_and_rename(tmp_path):
         r = subprocess.run([str(ai_bin / wrapper), *args], cwd=tmp_path, env=env, capture_output=True, text=True)
         assert r.returncode == 0, f"{wrapper} failed: {r.stderr}"
 
-    # Empty, whitespace-only, and flag-like --bus values are rejected with exit 2.
+    # Empty, whitespace-only, flag-like, reserved, and invalid --bus names are rejected with exit 2.
     for wrapper, bad_args in (
         ("cld", ["--bus="]),
         ("cld", ["--bus", "   "]),
+        ("cld", ["--bus", "Bad Name:boss"]),
+        ("cld", ["--bus", "lead:lead"]),
         ("cdx", ["--bus", "--"]),
+        ("cdx", ["--bus", "all:none"]),
         ("agi", ["--bus", "--hub"]),
+        ("agi", ["--bus", "lead:none"]),
     ):
         r_bad = subprocess.run([str(ai_bin / wrapper), *bad_args], cwd=tmp_path, env=env, capture_output=True, text=True)
         assert r_bad.returncode == 2, f"{wrapper} {bad_args} should fail with 2, got {r_bad.returncode}"
+
+    # Zero-arg calls (Bash 3.2 set -u empty array safety), repeated @, spaces around ':', subcommands, flag values.
+    for wrapper, ok_args in (
+        ("cld", []),
+        ("cdx", []),
+        ("cld", ["--bus", "@@multi", "--append-system-prompt", "--name", "prompt"]),
+        ("cld", ["--bus", "lead: foo", "hi"]),
+        ("cld", ["--bus", "api : boss", "hi"]),
+        ("cld", ["--bus", "subskip", "mcp", "list"]),
+        ("cdx", ["-m", "--bus=notbus", "hi"]),
+        ("cdx", ["--bus", "subskip", "mcp", "list"]),
+    ):
+        r_ok = subprocess.run([str(ai_bin / wrapper), *ok_args], cwd=tmp_path, env=env, capture_output=True, text=True)
+        assert r_ok.returncode == 0, f"{wrapper} {ok_args} failed: {r_ok.stderr}"
 
     # Nested wrapper without --bus clears inherited AGENT_BUS_AUTO_JOIN, and agi --version skips bus setup/rename.
     inherited_env = {**env, "AGENT_BUS_AUTO_JOIN": "lead:parent", "AGENT_BUS_AUTO_JOIN_TOKEN": "claude:p1"}
@@ -572,6 +590,15 @@ def test_bash_wrappers_bus_flag_and_rename(tmp_path):
     # cld: renamed herdr pane to 'api', passed -n api, stripped --bus before --, preserved literal --bus after --.
     assert any(l.startswith("herdr|ENV=api:cthgpu/@boss|ARGS=pane rename pane-42 api") for l in lines)
     assert any(l.startswith("claude|ENV=api:cthgpu/@boss|ARGS=") and " -n api " in l and " -- --bus literal" in l for l in lines)
+    # Repeated @ stripped completely; --append-system-prompt --name did not suppress -n multi.
+    assert any(l.startswith("herdr|ENV=@@multi|ARGS=pane rename pane-42 multi") for l in lines)
+    assert any(l.startswith("claude|ENV=@@multi|ARGS=") and " -n multi " in l for l in lines)
+    # Spaces around ':' trimmed for session and pane name.
+    assert any(l.startswith("herdr|ENV=lead: foo|ARGS=pane rename pane-42 foo") for l in lines)
+    assert any(l.startswith("herdr|ENV=api : boss|ARGS=pane rename pane-42 api") for l in lines)
+    # Subcommands skip bus setup/rename; -m --bus=notbus kept verbatim.
+    assert not any("subskip" in l for l in lines)
+    assert any(l.startswith("codex|ENV=|ARGS=") and " -m --bus=notbus hi" in l for l in lines)
     # Nested cld without --bus cleared inherited env.
     assert any(l.startswith("claude|ENV=|ARGS=") and l.endswith(" hi") for l in lines)
     # agi --version did not rename pane or export AGENT_BUS_AUTO_JOIN.
