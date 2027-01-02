@@ -402,6 +402,18 @@ def test_claude_entry_falls_back_to_session_id(monkeypatch):
     assert hit is not None and hit["sessionId"] == "11111111-2222-3333-4444-555555555555"
 
 
+def test_agy_identity_uses_nearest_ancestor_only(tmp_path, monkeypatch):
+    from agent_bus import oslayer
+    b = _make_bus(tmp_path, "mac", cross=False)
+    try:
+        # Child agy (pid 200) inside outer grandparent agy (pid 100): must NOT inherit grandparent's conv!
+        monkeypatch.setattr(oslayer, "parent_chain", lambda *a, **k: [(300, "python"), (200, "agy"), (150, "zsh"), (100, "agy"), (1, "launchd")])
+        monkeypatch.setattr(agy_ad, "_daemon_identity_hits", lambda pids: [("conv-grandparent", {})] if "100" in pids else [])
+        assert agy_ad.identity(b) is None
+    finally:
+        b.close()
+
+
 @pytest.mark.parametrize("spec,expected", [
     ("lead", {"role": "orchestrator", "name": None, "lead": None}),
     ("lead:", {"role": "orchestrator", "name": None, "lead": None}),

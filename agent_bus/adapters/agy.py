@@ -461,7 +461,9 @@ def identity(bus: Bus | None = None) -> str | None:
     """
     if bus is None:
         return None
-    pids = {str(p) for p, comm in oslayer.parent_chain() if comm.endswith("agy")}
+    # Use only the nearest agy ancestor so a nested agy session never inherits a grandparent agy conversation.
+    nearest = next((str(p) for p, comm in oslayer.parent_chain() if comm.endswith("agy")), None)
+    pids = {nearest} if nearest else set()
     hits: list[tuple[str, dict]] = []
     seen: set[str] = set()
     for f in sorted((bus.root / "agy").glob("*.env")) if (bus.root / "agy").is_dir() else []:
