@@ -646,6 +646,9 @@ def test_bash_wrappers_bus_flag_and_rename(tmp_path):
         ("cld", ["--bus", "subskip", "mcp", "list"]),
         ("cdx", ["-m", "--bus=notbus", "hi"]),
         ("cdx", ["--bus", "subskip", "mcp", "list"]),
+        ("cdx", ["--bus", "idlejoin:boss"]),
+        ("cdx", ["--bus", "flagjoin:boss", "--enable", "foo"]),
+        ("cdx", ["--bus", "execjoin:boss", "exec", "hi"]),
     ):
         r_ok = subprocess.run([str(ai_bin / wrapper), *ok_args], cwd=tmp_path, env=env, capture_output=True, text=True)
         assert r_ok.returncode == 0, f"{wrapper} {ok_args} failed: {r_ok.stderr}"
@@ -675,9 +678,22 @@ def test_bash_wrappers_bus_flag_and_rename(tmp_path):
     # agi --version did not rename pane or export AGENT_BUS_AUTO_JOIN.
     assert not any("lead:ignored" in l for l in lines)
     assert any(l.startswith("agy|ENV=|ARGS=") and "--version" in l for l in lines)
-    # cdx: renamed herdr pane to 'review', exported AGENT_BUS_AUTO_JOIN=review:none.
+    # cdx: renamed herdr pane to 'review', exported AGENT_BUS_AUTO_JOIN=review:none, no added prompt when prompt given.
     assert any(l.startswith("herdr|ENV=review:none|ARGS=pane rename pane-42 review") for l in lines)
-    assert any(l.startswith("codex|ENV=review:none|ARGS=") and l.endswith(" hello") for l in lines)
+    assert any(
+        l.startswith("codex|ENV=review:none|ARGS=") and l.endswith(" hello") and "Wait for tasks." not in l
+        for l in lines
+    )
+    # cdx --bus without prompt/subcommand adds "Wait for tasks." before caller flags; exec does not.
+    assert any(l.startswith("codex|ENV=idlejoin:boss|ARGS=") and l.endswith(" Wait for tasks.") for l in lines)
+    assert any(
+        l.startswith("codex|ENV=flagjoin:boss|ARGS=") and " Wait for tasks. --enable foo" in l
+        for l in lines
+    )
+    assert any(
+        l.startswith("codex|ENV=execjoin:boss|ARGS=") and l.endswith(" exec hi") and "Wait for tasks." not in l
+        for l in lines
+    )
     # agi: renamed herdr pane to 'boss', kept -p '--bus=docs' verbatim instead of consuming it as --bus!
     assert any(l.startswith("herdr|ENV=lead:boss|ARGS=pane rename pane-42 boss") for l in lines)
     assert any(l.startswith("agy|ENV=lead:boss|ARGS=") and " -p --bus=docs" in l for l in lines)

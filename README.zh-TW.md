@@ -324,7 +324,7 @@ timeout = 5
 ```
 
 - **每台主機需一次性信任 hook：** Codex 會在 `~/.codex/config.toml`（`[hooks.state]`）為每個 hook 記錄 `trusted_hash`。新增或修改 hook 後，先在每台主機手動開啟一次互動式 Codex 並確認信任對話框，再讓無人值守的執行者啟動。
-- **閒置工作階段限制：** 尚未送出任何提示的互動式 Codex TUI 還不會加入匯流排。若要讓新執行者立刻能以 `@名稱` 接收任務，啟動時帶一則初始提示（例如 `cdx --bus api:boss "Wait for tasks."`）。
+- **閒置工作階段限制：** Codex 只在送出第一則提示時才執行這些 hook，開啟 TUI 時不會觸發。以 `AGENT_BUS_AUTO_JOIN` 直接啟動的 `codex` 在收到第一則提示前還不會加入匯流排。`cdx --bus <spec>` wrapper 在沒有提供提示與子命令時會自動加上 `"Wait for tasks."` 來立即加入（`cdx --bus <spec> resume` 不會自動加提示）。
 - 提示中沒有 `$裝置/名稱` 且不需要自動加入時，`bus hook prompt` 不輸出任何內容。同一個命令也能當作 Claude Code 的 `UserPromptSubmit` hook。在 agy 中，`bus hook agy-pre` 也會做這件事。
 
 ## 清理

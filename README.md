@@ -324,7 +324,7 @@ timeout = 5
 ```
 
 - **One-time hook trust per host:** Codex stores a `trusted_hash` per hook in `~/.codex/config.toml` (`[hooks.state]`). Start interactive Codex once on each host after adding or changing these hooks and approve the review dialog before running unattended workers.
-- **Idle sessions:** An interactive Codex TUI with zero prompts does not join until the first prompt is submitted. To make a new worker reachable by `@name` right away, pass an initial prompt (for example `cdx --bus api:boss "Wait for tasks."`).
+- **Idle sessions:** Codex runs these hooks only when the first prompt is submitted, not when the TUI opens. Plain `codex` started with `AGENT_BUS_AUTO_JOIN` does not join until you send a prompt. The `cdx --bus <spec>` wrapper avoids this by passing `"Wait for tasks."` automatically when you give no prompt and no subcommand (`cdx --bus <spec> resume` gets no added prompt).
 - `bus hook prompt` writes nothing when the prompt has no `$device/name` and no auto-join applies. The same command works as a `UserPromptSubmit` hook in Claude Code. In agy, `bus hook agy-pre` does this too.
 
 ## Cleanup
