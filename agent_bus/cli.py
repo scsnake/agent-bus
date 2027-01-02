@@ -63,6 +63,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("whoami", help="this session's address and node")
     s = sub.add_parser("ls", help="the nodes as a tree of groups, with their state now; then the sessions that "
                                   "did not join but have open tasks")
+    s.add_argument("--all", dest="include_unjoined", action="store_true",
+                   help="also show unjoined live local and remote sessions")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("find", help="search local and remote sessions by name, id, title, or folder")
+    s.add_argument("query", nargs="?", default="", help="substring to match (name, id, title, cwd, device)")
+    s.add_argument("--device", help="limit to one device id")
+    s.add_argument("--kind", choices=("claude", "codex", "agy"), help="limit to one CLI kind")
+    s.add_argument("--joined-only", action="store_true", help="only search joined @node sessions")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("complete", help="sessions whose name matches a `$name` or `$device/name` token (read only; "
                                         "quote the $ in a shell)")
@@ -799,14 +807,53 @@ def run(argv=None, bus: Bus | None = None, deliver=None) -> int:
             out(ops.whoami(b, shell_identity(b, with_slot=False)))
         elif a.cmd == "ls":
             nodes, other = ops.list_nodes(b), ops.unjoined(b)
-            rem = ops.list_remote_sessions(b) if b.settings.cross_device else []
+            rem = ops.list_remote_sessions(b, include_unjoined=bool(a.include_unjoined)) if b.settings.cross_device else []
             if a.json:
                 res = {"nodes": nodes, "not_joined": other}
                 if b.settings.cross_device:
                     res["remote_sessions"] = rem
+                if a.include_unjoined:
+                    res["unjoined_local"] = [
+                        r for r in ops.search_sessions(b, device=b.settings.device_id, include_unjoined=True)
+                        if not r["joined"]
+                    ]
                 out(res)
             else:
-                print(tree_text(b, nodes, other, rem))
+                text = tree_text(b, nodes, other, rem)
+                if a.include_unjoined:
+                    unjoined_local = [
+                        r for r in ops.search_sessions(b, device=b.settings.device_id, include_unjoined=True)
+                        if not r["joined"]
+                    ]
+                    if unjoined_local:
+                        lines = [text, "", "live unjoined (local):"]
+                        for r in unjoined_local:
+                            title = f"  [{r['title']}]" if r.get("title") else ""
+                            wake = "" if r.get("wakeable", True) else "  [no wake]"
+                            lines.append(
+                                f"  {r['full_address']:<28} {r['kind']:<6} {r['state'] or '-':<8} "
+                                f"{r.get('model') or '-':<24} {short_path(r.get('cwd'))}{title}{wake}"
+                            )
+                        text = "\n".join(lines)
+                print(text)
+        elif a.cmd == "find":
+            matches = ops.search_sessions(
+                b, query=a.query or None, device=a.device, kind=a.kind,
+                include_unjoined=not a.joined_only,
+            )
+            if a.json:
+                out({"matches": matches, "count": len(matches)})
+            elif not matches:
+                print("(no matching sessions)")
+            else:
+                for r in matches:
+                    tag = r["role"] or ("unjoined" if not r["joined"] else "-")
+                    title = f"  [{r['title']}]" if r.get("title") else ""
+                    wake = "" if r.get("wakeable", True) else "  [no wake]"
+                    print(
+                        f"{r['full_address']:<28} {r['kind']:<6} {tag:<12} {r['state'] or '-':<8} "
+                        f"{r.get('model') or '-':<24} {short_path(r.get('cwd'))}{title}{wake}"
+                    )
         elif a.cmd == "adopt":
             names = {}
             for x in a.name:

@@ -10,12 +10,14 @@ A crash between 1 and 2 loses nothing: the sweep tries queued messages again, an
 queued tasks whose start was never handled.
 """
 import inspect
+import os
 import re
 from pathlib import Path
 
 from . import adapters, delivery, files, oslayer, servers
-from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, check_node_name, is_node,
-                      is_remote_address, parse_address, parse_peer_address, parse_task_ref, routable, split_address)
+from .address import (NODE_PREFIX, NODE_RE, RESERVED_NODE_NAMES, check_address, check_device_id, check_node_name,
+                      is_node, is_remote_address, parse_address, parse_peer_address, parse_task_ref, routable,
+                      split_address)
 from .delivery import (CUT_MARK, attempt, native_address_of, native_model, node_cwd, node_model, node_state,
                        queue_message, send)
 from .store import (ACTIVE_TASK_STATES, FINAL_TASK_STATES, INLINE_REPORT_CHARS, MAX_MESSAGE_CHARS,
@@ -79,9 +81,146 @@ def daemon_lock_active(bus: Bus) -> bool:
     return bus.daemon_lock_active()
 
 
-def list_remote_sessions(bus: Bus) -> list[dict]:
+def list_remote_sessions(bus: Bus, include_unjoined: bool = False) -> list[dict]:
     """Live remote sessions reported by peer devices through a cross-device relay."""
-    return bus.remote_sessions_list()
+    return bus.remote_sessions_list(include_unjoined=include_unjoined)
+
+
+def search_sessions(bus: Bus, query: str | None = None, device: str | None = None,
+                    kind: str | None = None, include_unjoined: bool = False,
+                    live_fn=None) -> list[dict]:
+    """Search local and (when cross_device is on) remote sessions by query, device, and kind."""
+    from . import sync as _sync_mod
+    my_dev = bus.settings.device_id
+    cross = bool(bus.settings.cross_device)
+    q = (query or "").strip().lower()
+    dev_f = (device or "").strip() or None
+    kind_f = (kind or "").strip().lower() or None
+    if kind_f and kind_f not in ("claude", "codex", "agy"):
+        raise BusError(f"bad kind {kind!r}: pick claude, codex, or agy")
+
+    rows: list[dict] = []
+    bound_keys: set[tuple[str, str]] = set()
+
+    # Local joined nodes.
+    if dev_f is None or dev_f == my_dev:
+        node_map = {n["name"]: n for n in bus.nodes()}
+        for n in list_nodes(bus):
+            raw_n = node_map.get(n["name"])
+            if raw_n:
+                bound_keys.add((raw_n["kind"], raw_n["native_id"]))
+            if kind_f and n["kind"] != kind_f:
+                continue
+            addr = n["address"]
+            full = f"{my_dev}/{addr}" if cross else addr
+            title = _sync_mod._adapter_title(bus, raw_n["kind"], raw_n["native_id"]) if raw_n else None
+            rows.append({
+                "device": my_dev,
+                "address": addr,
+                "full_address": full,
+                "kind": n["kind"],
+                "role": n["role"],
+                "lead": n.get("lead"),
+                "label": n.get("label") or "",
+                "team_name": n.get("team_name"),
+                "state": n.get("state") or "gone",
+                "model": n.get("model"),
+                "cwd": n.get("cwd"),
+                "title": title,
+                "joined": True,
+                "wakeable": n.get("state") not in (None, "gone", "no token"),
+                "open_tasks": n.get("open_tasks", []),
+                "_native_id": raw_n["native_id"] if raw_n else "",
+            })
+        if include_unjoined:
+            local_ex = None if (Path(bus.root) / "config.json").exists() else ([], True)
+            for u in _sync_mod._unjoined_presence_entries(
+                bus, bound_keys, live_fn=live_fn, include_native_id=True, exclude_info=local_ex,
+            ):
+                if kind_f and u["kind"] != kind_f:
+                    continue
+                addr = u["address"]
+                full = f"{my_dev}/{addr}" if cross else addr
+                rows.append({
+                    "device": my_dev,
+                    "address": addr,
+                    "full_address": full,
+                    "kind": u["kind"],
+                    "role": "",
+                    "lead": None,
+                    "label": "",
+                    "team_name": None,
+                    "state": u.get("state") or "live",
+                    "model": u.get("model"),
+                    "cwd": u.get("cwd"),
+                    "title": u.get("title"),
+                    "joined": False,
+                    "wakeable": bool(u.get("wakeable", True)),
+                    "open_tasks": [],
+                    "_native_id": u.get("_native_id") or "",
+                })
+
+    # Remote sessions from presence cache.
+    if cross:
+        for r in bus.remote_sessions_list(include_unjoined=include_unjoined):
+            rdev = r["device"]
+            if rdev == my_dev:
+                continue
+            if dev_f and rdev != dev_f:
+                continue
+            if kind_f and (r.get("kind") or "") != kind_f:
+                continue
+            addr = r["address"]
+            full = f"{rdev}/{addr}"
+            rows.append({
+                "device": rdev,
+                "address": addr,
+                "full_address": full,
+                "kind": r.get("kind") or "",
+                "role": r.get("role") or "",
+                "lead": r.get("lead"),
+                "label": "",
+                "team_name": r.get("team_name"),
+                "state": r.get("state") or "",
+                "model": r.get("model"),
+                "cwd": r.get("cwd"),
+                "title": r.get("title"),
+                "joined": bool(r.get("joined", 1)),
+                "wakeable": bool(r.get("wakeable", 1)),
+                "open_tasks": [],
+            })
+
+    def _match_rank(row: dict) -> int | None:
+        if not q:
+            return 0
+        addr_l = (row["address"] or "").lower()
+        full_l = (row["full_address"] or "").lower()
+        bare = addr_l.lstrip("@").split(":", 1)[-1]
+        title_l = (row.get("title") or "").lower()
+        label_l = (row.get("label") or "").lower()
+        team_l = (row.get("team_name") or "").lower()
+        cwd_l = (row.get("cwd") or "").lower()
+        cwd_base = Path(row["cwd"]).name.lower() if row.get("cwd") else ""
+        nid_l = (row.get("_native_id") or "").lower()
+        if bare == q or addr_l == q or full_l == q or (nid_l and nid_l == q):
+            return 0
+        if bare.startswith(q) or addr_l.startswith(q) or full_l.startswith(q) or title_l.startswith(q) or (nid_l and nid_l.startswith(q)):
+            return 1
+        hay = (addr_l, full_l, title_l, label_l, team_l, cwd_base, cwd_l, nid_l, (row["device"] or "").lower())
+        if any(q in h for h in hay if h):
+            return 2
+        return None
+
+    matched: list[tuple[tuple, dict]] = []
+    for row in rows:
+        rank = _match_rank(row)
+        if rank is None:
+            continue
+        clean = {k: v for k, v in row.items() if not k.startswith("_")}
+        key = (rank, 0 if clean["joined"] else 1, 0 if clean["wakeable"] else 1, clean["full_address"])
+        matched.append((key, clean))
+    matched.sort(key=lambda x: x[0])
+    return [row for _, row in matched]
 
 
 def _hub_authority(bus: Bus) -> str | None:
@@ -992,7 +1131,7 @@ def _pick_lead(bus: Bus, name: str, lead: str | None, me: dict | None) -> str | 
 
 def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", lead: str | None = None,
          label: str | None = None, take_over: bool = False, expose: str | None = None,
-         deliver=None) -> dict:
+         deliver=None, _expect_takeover: tuple[str, str] | None = None) -> dict:
     """This session (ident, from delivery.shell_identity) becomes node @name with this role.
 
     One transaction: the node row, the open rows that used the session's native address now name @name,
@@ -1075,6 +1214,8 @@ def join(bus: Bus, ident: dict, name: str | None = None, role: str = "worker", l
         alive = _alive(bus, taken)
         if alive:
             raise BusError(f"@{name} is taken by a live {taken['kind']} session: pick another name")
+        if _expect_takeover is not None and (taken["kind"], taken["native_id"]) != _expect_takeover:
+            raise BusError(f"@{name} was taken over concurrently: pick another name")
         if not take_over:
             why = "liveness unknown (Codex)" if alive is None else "its session is gone"
             raise BusError(f"@{name} belongs to another session ({why}): add --take-over to take its name, "
@@ -1185,6 +1326,196 @@ def _convert(bus: Bus, old: dict | None, node: dict, renewed: bool = False) -> l
                     lead_update={"expected": q_lead, "new": None})
         if bus.settings.cross_device:
             bus.rewrite_remote_lead(q_lead, None)
+    return out
+
+
+AUTO_JOIN_ENV = "AGENT_BUS_AUTO_JOIN"
+AUTO_JOIN_TOKEN_ENV = "AGENT_BUS_AUTO_JOIN_TOKEN"
+
+
+def _is_lead_resolution_error(err: BusError) -> bool:
+    msg = str(err)
+    return (
+        "is not an orchestrator" in msg
+        or "is not a live remote orchestrator" in msg
+        or "remote lead requires cross-device mode" in msg
+        or "a node cannot be its own orchestrator" in msg
+    )
+
+
+def parse_auto_join_spec(spec: str) -> dict:
+    """Parse a `--bus <spec>` / `AGENT_BUS_AUTO_JOIN` value into `{role, name, lead}`.
+
+    Supported forms:
+      lead                 -> orchestrator, auto-name (<folder>-<cli>)
+      lead:<name>          -> orchestrator @<name> (leading '@' optional)
+      <name>               -> worker @<name> (auto-pick sole live lead, else unassigned)
+      <name>:<lead>        -> worker @<name> under <lead> (boss, @boss, dev/@boss, dev/boss, or none)
+      :<lead>              -> worker, auto-name, under <lead>
+      :                    -> worker, auto-name, auto-pick sole live lead else unassigned
+    """
+    if not isinstance(spec, str) or not spec.strip():
+        raise BusError("empty --bus spec: use lead[:name], <name>[:<lead>], or :<lead>")
+    raw = spec.strip()
+    if raw == "lead":
+        return {"role": "orchestrator", "name": None, "lead": None}
+    if ":" in raw:
+        left, right = raw.split(":", 1)
+        left = left.strip()
+        right = right.strip()
+        if left == "lead":
+            if not right:
+                return {"role": "orchestrator", "name": None, "lead": None}
+            name = check_node_name(right.lstrip(NODE_PREFIX))
+            return {"role": "orchestrator", "name": name, "lead": None}
+        name = check_node_name(left.lstrip(NODE_PREFIX)) if left else None
+        if not right:
+            return {"role": "worker", "name": name, "lead": None}
+        if right == "none":
+            return {"role": "worker", "name": name, "lead": "none"}
+        if "/" in right:
+            dev, lpart = right.split("/", 1)
+            check_device_id(dev)
+            lname = check_node_name(lpart.lstrip(NODE_PREFIX))
+            return {"role": "worker", "name": name, "lead": f"{dev}/@{lname}"}
+        lname = check_node_name(right.lstrip(NODE_PREFIX))
+        return {"role": "worker", "name": name, "lead": lname}
+    name = check_node_name(raw.lstrip(NODE_PREFIX))
+    return {"role": "worker", "name": name, "lead": None}
+
+
+def _claim_meta_once(bus: Bus, key: str, value: str) -> bool:
+    """Atomically claim `meta[key]` if unset; return True iff this caller inserted it."""
+    with bus.tx():
+        cur = bus.db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (key, value))
+        return cur.rowcount == 1
+
+
+def auto_join_already_handled(bus: Bus, kind: str, native: str, token: str | None = None) -> bool:
+    """Fast read check: True if this session or launch token has already been handled.
+
+    When the session itself was already handled in an earlier launch, also consumes any fresh launch
+    token so child processes cannot claim it.
+    """
+    tok = (os.environ.get(AUTO_JOIN_TOKEN_ENV, "") if token is None else token).strip()
+    if tok and bus.meta_get(f"auto_join_token:{tok}") is not None:
+        return True
+    if bus.meta_get(f"auto_joined:{kind}:{native}") is not None:
+        if tok:
+            _claim_meta_once(bus, f"auto_join_token:{tok}", f"reused:{kind}:{native}")
+        return True
+    return False
+
+
+def auto_join_from_env(bus: Bus, ident: dict, spec: str | None = None, deliver=None,
+                       auto_rename: bool = True, token: str | None = None) -> dict | None:
+    """Idempotently auto-join a session from `AGENT_BUS_AUTO_JOIN` (at most once per `(kind, native_id)`)."""
+    raw = (os.environ.get(AUTO_JOIN_ENV, "") if spec is None else spec).strip()
+    if not raw:
+        return None
+    kind = ident.get("kind")
+    native = ident.get("native_id")
+    if not kind or not native:
+        return None
+    # Launch token `<kind>:<unique>` prevents nested/child agents from claiming the parent wrapper's --bus.
+    tok = (os.environ.get(AUTO_JOIN_TOKEN_ENV, "") if token is None else token).strip()
+    tok_key = None
+    if tok:
+        if ":" in tok:
+            t_kind, t_id = tok.split(":", 1)
+            if t_kind and t_kind != kind:
+                return None
+            if t_id:
+                tok_key = f"auto_join_token:{tok}"
+        else:
+            tok_key = f"auto_join_token:{tok}"
+    meta_key = f"auto_joined:{kind}:{native}"
+    if bus.meta_get(meta_key) is not None:
+        # Relaunched session already handled previously: still consume any new launch token so children cannot steal it.
+        if tok_key:
+            _claim_meta_once(bus, tok_key, f"reused:{kind}:{native}")
+        return None
+    existing_self = bus.node_by_native(kind, native)
+    if existing_self is not None:
+        # Mark handled so a later `bus leave` is never undone by stale AGENT_BUS_AUTO_JOIN.
+        bus.meta_set(meta_key, existing_self["name"])
+        if tok_key:
+            _claim_meta_once(bus, tok_key, existing_self["name"])
+        return None
+    # Atomically claim the launch token (and session auto_joined marker) before registration so two concurrent
+    # same-kind sessions cannot both register under one `--bus` launch.
+    if tok_key and not _claim_meta_once(bus, tok_key, f"claiming:{kind}:{native}"):
+        return None
+    if not _claim_meta_once(bus, meta_key, "claiming"):
+        return None
+    try:
+        parsed = parse_auto_join_spec(raw)
+        # Only allow automatic takeover when the existing node is confirmed dead (`_alive is False` and, for agy,
+        # no process holds its lock), and bind takeover to that exact `(kind, native_id)` inside `join()`'s tx.
+        allow_takeover = False
+        expect_takeover = None
+        if parsed["name"]:
+            taken = bus.node(parsed["name"])
+            if taken is not None and _alive(bus, taken) is False:
+                if taken["kind"] != "agy" or adapters.agy.process_running(taken["native_id"]) is None:
+                    allow_takeover = True
+                    expect_takeover = (taken["kind"], taken["native_id"])
+        warning = None
+        if parsed["role"] == "orchestrator":
+            res = join(bus, ident, name=parsed["name"], role="orchestrator", take_over=allow_takeover,
+                       deliver=deliver, _expect_takeover=expect_takeover)
+        else:
+            try:
+                res = join(bus, ident, name=parsed["name"], lead=parsed["lead"], take_over=allow_takeover,
+                           deliver=deliver, _expect_takeover=expect_takeover)
+            except NeedLead as e:
+                if bus.node_by_native(kind, native) is not None:
+                    return None
+                warning = f"{e} (choices: {', '.join(e.options) or 'none'})"
+                res = join(bus, ident, name=parsed["name"], lead="none", take_over=allow_takeover,
+                           deliver=deliver, _expect_takeover=expect_takeover)
+            except BusError as e:
+                if bus.node_by_native(kind, native) is not None:
+                    return None
+                if parsed["lead"] and parsed["lead"] != "none" and _is_lead_resolution_error(e):
+                    warning = str(e)
+                    bus.log("auto_join_lead_fallback", kind=kind, native=native, lead=parsed["lead"], error=warning[:200])
+                    res = join(bus, ident, name=parsed["name"], lead="none", take_over=allow_takeover,
+                               deliver=deliver, _expect_takeover=expect_takeover)
+                else:
+                    raise
+    except BusError as e:
+        # Leave meta_key / tok_key claimed with failure marker so hooks/MCP do not retry forever or steal later.
+        bus.meta_set(meta_key, f"failed:{e}"[:120])
+        if tok_key:
+            bus.meta_set(tok_key, f"failed:{e}"[:120])
+        raise
+    except Exception:
+        # Release transient 'claiming' markers if no node was created so a later retry can succeed.
+        try:
+            if bus.node_by_native(kind, native) is None:
+                with bus.tx():
+                    bus.db.execute("DELETE FROM meta WHERE key = ? AND value LIKE 'claiming%'", (meta_key,))
+                    if tok_key:
+                        bus.db.execute("DELETE FROM meta WHERE key = ? AND value LIKE 'claiming%'", (tok_key,))
+        except Exception:
+            pass
+        raise
+    joined_name = res.get("name") or (res.get("address") or "").lstrip(NODE_PREFIX)
+    if joined_name:
+        bus.meta_set(meta_key, joined_name)
+        if tok_key:
+            bus.meta_set(tok_key, joined_name)
+    renamed = False
+    if auto_rename and joined_name and kind == "agy":
+        try:
+            renamed = adapters.agy.rename_native(bus, native, joined_name)
+        except Exception:
+            renamed = False
+    out = dict(res)
+    out["auto_renamed"] = renamed
+    if warning:
+        out["warning"] = warning
     return out
 
 
@@ -2287,6 +2618,7 @@ def discover_live_sessions(bus: Bus, procs=None, files_of=None, hover_dir: Path 
             continue
         found[("claude", sid)] = {
             "kind": "claude", "native_id": sid, "cwd": e.get("cwd"), "pid": pid,
+            "name": e.get("name"), "state": e.get("status") or "live",
             "has_token": True, **sf,
         }
 

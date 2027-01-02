@@ -82,7 +82,9 @@ _TOOL_SPECS = [
      ("task_id", "state")),
     ("task_cancel", "Cancel task you created and notify worker.", {**TASK_ID, "note": {"type": "string"}},
      ("task_id",)),
-    ("bus_list", "List nodes and unjoined sessions with open tasks.", None, ()),
+    ("bus_list", "List or search nodes and sessions.",
+     {"query": {"type": "string"}, "device": {"type": "string"}, "kind": {"type": "string"},
+      "include_unjoined": {"type": "boolean"}}, ()),
     ("bus_join", "Join as @name (role: worker|orchestrator, lead: @name|dev/@name|none).",
      {"name": {"type": "string"}, "role": {"type": "string", "enum": ["worker", "orchestrator"]},
       "lead": {"type": "string"}, "label": {"type": "string"}, "expose": {"type": "string"},
@@ -864,6 +866,66 @@ class Server:
         self.detected = detect_identity(agent, self.bus)
         self.codex_host_verified = _codex_mcp_host_verified() if agent == "codex" else False
         self.codex_thread: str | None = None  # of the current call
+        self._auto_joined_keys: set[str] = set()
+
+    def _maybe_auto_join(self, bus: Bus | None = None) -> None:
+        """Auto-join this session once when launched with `--bus` (`AGENT_BUS_AUTO_JOIN`)."""
+        spec = os.environ.get(ops.AUTO_JOIN_ENV, "").strip()
+        if not spec:
+            return
+        tok = os.environ.get(ops.AUTO_JOIN_TOKEN_ENV, "").strip()
+        if tok and ":" in tok and tok.split(":", 1)[0] not in ("", self.agent):
+            return
+        b = bus or self.bus
+        key = None
+        ident = None
+        if self.agent == "claude":
+            if not self.claude_pid:
+                self.claude_pid = claude.claude_session_pid()
+            if self.claude_pid:
+                e = claude.entry_for_pid(self.claude_pid)
+                if e and e.get("sessionId"):
+                    key = f"claude:{e['sessionId']}"
+                    if key in self._auto_joined_keys:
+                        return
+                    from . import delivery
+                    d = {"kind": "claude", "native_id": e["sessionId"], "cwd": e.get("cwd"),
+                         "raw": [f"claude:{e['name']}"] if e.get("name") else [], "display": e.get("name")}
+                    ident = delivery.attach_term_slot_safe(d, pid=self.claude_pid)
+        elif self.agent == "agy":
+            det = self.verified_native() or detect_identity("agy", b)
+            if det and det.startswith("agy:"):
+                conv = det[4:]
+                key = f"agy:{conv}"
+                if key in self._auto_joined_keys:
+                    return
+                from . import delivery
+                ident = delivery.attach_term_slot_safe(
+                    {"kind": "agy", "native_id": conv, "cwd": os.getcwd(), "raw": [det], "display": conv}
+                )
+        elif self.agent == "codex" and self.codex_thread:
+            key = f"codex:{self.codex_thread}"
+            if key in self._auto_joined_keys:
+                return
+            from . import delivery
+            cwd = ops.adapters.codex.cwd_native(b, self.codex_thread) or os.getcwd()
+            ident = delivery.attach_term_slot_safe(
+                {"kind": "codex", "native_id": self.codex_thread, "cwd": cwd,
+                 "raw": [f"codex:{self.codex_thread}"], "display": self.codex_thread}
+            )
+        if not ident or not key:
+            return
+        try:
+            res = ops.auto_join_from_env(b, ident, spec=spec, deliver=self.deliver, token=tok)
+            if res and res.get("warning"):
+                b.log("auto_join_warning", agent=self.agent, address=res.get("address"), warning=res["warning"][:200])
+            self._auto_joined_keys.add(key)
+        except BusError as e:
+            # Record permanent failures (bad spec, occupied live name) so the timer does not retry forever.
+            self._auto_joined_keys.add(key)
+            b.log("auto_join_error", agent=self.agent, spec=spec[:80], error=str(e)[:200])
+        except Exception as e:
+            b.log("auto_join_error", agent=self.agent, spec=spec[:80], error=str(e)[:200])
 
     def start_timer(self) -> threading.Thread:
         """Option A (DESIGN.md 7.5): sweep at start, then every sweep_every while this session is open.
@@ -884,6 +946,7 @@ class Server:
                         if settings.wake_batch_s > 0:
                             wait_s = min(wait_s, max(1.0, float(settings.wake_batch_s)))
                         with self.sweeping:
+                            self._maybe_auto_join(bus)
                             if not ops.daemon_lock_active(bus):
                                 maybe_sweep(bus, deliver=self.deliver)
                             else:
@@ -921,6 +984,7 @@ class Server:
     def me(self, args, reading: bool = False) -> str:
         """reading: a verified Codex session can lose its name and still read (reader). Tools that change nodes or
         tasks need the correct name."""
+        self._maybe_auto_join()
         if self.agent == "claude" and not self.claude_pid:  # the session file can appear after the server starts
             self.claude_pid = claude.claude_session_pid()
             self.detected = self.detected or detect_identity(self.agent, self.bus)
@@ -1237,6 +1301,20 @@ class Server:
         if name == "task_cancel":
             return ops.cancel_task(b, me, args["task_id"], args.get("note", ""), deliver=d)
         if name == "bus_list":
+            q = args.get("query")
+            dev = args.get("device")
+            kind = args.get("kind")
+            inc_raw = args.get("include_unjoined")
+            has_filter = bool(
+                (isinstance(q, str) and q.strip())
+                or (isinstance(dev, str) and dev.strip())
+                or (isinstance(kind, str) and kind.strip())
+                or inc_raw is not None
+            )
+            if has_filter:
+                inc = bool(inc_raw) if inc_raw is not None else bool(isinstance(q, str) and q.strip())
+                matches = ops.search_sessions(b, query=q, device=dev, kind=kind, include_unjoined=inc)
+                return {"matches": matches, "count": len(matches)}
             out = {"nodes": [{k: n[k] for k in ("address", "kind", "role", "lead", "label", "state", "model",
                                                 "cwd", "open_tasks")} for n in ops.list_nodes(b)],
                    "not_joined": ops.unjoined(b)}

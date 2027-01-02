@@ -67,6 +67,8 @@ def no_real_claude_sessions(tmp_path_factory, monkeypatch):
     monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
     monkeypatch.delenv("WT_SESSION", raising=False)
     monkeypatch.delenv("AGENT_BUS_ALERTS", raising=False)
+    monkeypatch.delenv("AGENT_BUS_AUTO_JOIN", raising=False)
+    monkeypatch.delenv("AGENT_BUS_AUTO_JOIN_TOKEN", raising=False)
     monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)

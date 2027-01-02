@@ -9,6 +9,8 @@ class RelayOffline(Exception):
 class Relay(ABC):
     """Per-device client handle to a cross-device relay transport."""
 
+    filters_presence_by_tier: bool = False
+
     @abstractmethod
     def push(self, envelope: dict) -> None:
         """Send one validated envelope to the relay for `envelope['to_device']`."""

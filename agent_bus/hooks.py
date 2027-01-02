@@ -424,6 +424,129 @@ def mention_text(bus: Bus | None, prompt) -> tuple[str, Bus | None]:
     return complete.explain(bus, tokens), bus
 
 
+def _hook_auto_join(bus: Bus | None, kind: str, data: dict, deliver=None) -> tuple[str, Bus | None]:
+    """Handle `AGENT_BUS_AUTO_JOIN` inside a hook when the session has not auto-joined yet.
+
+    Always catches errors internally so callers keep the opened `bus` (for clean close) and never
+    lose `$device/name` mention expansion.
+    """
+    from . import delivery, ops as _ops
+    from .adapters import codex as _codex
+    spec = os.environ.get(_ops.AUTO_JOIN_ENV, "").strip()
+    if not spec:
+        return "", bus
+    tok = os.environ.get(_ops.AUTO_JOIN_TOKEN_ENV, "").strip()
+    tok_kind = tok.split(":", 1)[0] if ":" in tok else ""
+
+    def _safe_log(**kw) -> None:
+        if bus is not None:
+            try:
+                bus.log("hook_auto_join_error", **kw)
+            except Exception:
+                pass
+
+    try:
+        if kind == "agy-pre":
+            if tok_kind and tok_kind != "agy":
+                return "", bus
+            conv = data.get("conversationId")
+            root_conv = data.get("rootConversationId")
+            if not isinstance(conv, str) or not TARGET_RE["agy"].fullmatch(conv):
+                return "", bus
+            if isinstance(root_conv, str) and root_conv and root_conv != conv:
+                return "", bus  # do not auto-join subagent conversations
+            bus = bus or Bus()
+            if _ops.auto_join_already_handled(bus, "agy", conv, token=tok):
+                return "", bus
+            # Use require_lock=True so Windows captures a durable `.env` token instead of transient RUN_STATE_RUNNING.
+            if not agy.resolve_token(bus.root, conv, require_lock=True):
+                agy.auto_capture_from_ancestors(bus.root, conv)
+            ident = delivery.attach_term_slot_safe({
+                "kind": "agy", "native_id": conv, "cwd": os.getcwd(),
+                "raw": [f"agy:{conv}"], "display": conv,
+            })
+            res = _ops.auto_join_from_env(bus, ident, spec=spec, deliver=deliver, token=tok)
+            if res and res.get("warning"):
+                return f"[agent-bus] Auto-joined as {res['address']} (unassigned: {res['warning']}).", bus
+            return "", bus
+        if kind == "prompt":
+            sid = data.get("session_id")
+            ev_tid = data.get("thread_id") if isinstance(data.get("thread_id"), str) and data.get("thread_id") else None
+            tpath = data.get("transcript_path") if isinstance(data.get("transcript_path"), str) else ""
+            is_claude_tpath = bool(tpath and "/.claude/" in tpath.replace("\\", "/"))
+            rollout_tid = _codex.rollout_thread_id(tpath) if tpath else None
+            # Claude path: verified live Claude registry entry.
+            if isinstance(sid, str) and sid and not rollout_tid and not ev_tid:
+                e = claude.entry_by_session(sid)
+                if e is not None:
+                    if tok_kind and tok_kind != "claude":
+                        return "", bus
+                    bus = bus or Bus()
+                    if _ops.auto_join_already_handled(bus, "claude", sid, token=tok):
+                        return "", bus
+                    ident = delivery.attach_term_slot_safe({
+                        "kind": "claude", "native_id": sid, "cwd": e.get("cwd") or os.getcwd(),
+                        "raw": [f"claude:{e['name']}"] if e.get("name") else [],
+                        "display": e.get("name") or sid,
+                    }, pid=e.get("pid"))
+                    res = _ops.auto_join_from_env(bus, ident, spec=spec, deliver=deliver, token=tok)
+                    if res and res.get("warning"):
+                        return f"[agent-bus] Auto-joined as {res['address']} (unassigned: {res['warning']}).", bus
+                    return "", bus
+            if is_claude_tpath or tok_kind == "claude":
+                return "", bus  # Claude session whose socket/entry is unavailable: never register as Codex
+            # Positive Codex evidence only: prefer event thread_id -> rollout transcript -> codex-scoped session_id ->
+            # inherited CODEX_THREAD_ID env var last (so nested Codex does not bind to parent's thread).
+            env_tid = os.environ.get("CODEX_THREAD_ID") or None
+            codex_tid = (
+                ev_tid
+                or rollout_tid
+                or (sid if (tok_kind == "codex" and isinstance(sid, str) and sid) else None)
+                or env_tid
+            )
+            if codex_tid and TARGET_RE["codex"].fullmatch(codex_tid):
+                if tok_kind and tok_kind != "codex":
+                    return "", bus
+                bus = bus or Bus()
+                if _ops.auto_join_already_handled(bus, "codex", codex_tid, token=tok):
+                    return "", bus
+                cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and data.get("cwd") else os.getcwd()
+                ident = delivery.attach_term_slot_safe({
+                    "kind": "codex", "native_id": codex_tid, "cwd": cwd,
+                    "raw": [f"codex:{codex_tid}"], "display": codex_tid,
+                })
+                res = _ops.auto_join_from_env(bus, ident, spec=spec, deliver=deliver, token=tok)
+                if res and res.get("warning"):
+                    return f"[agent-bus] Auto-joined as {res['address']} (unassigned: {res['warning']}).", bus
+                return "", bus
+            # Fallback for Codex prompt hooks when no thread ID is exposed yet (only for codex token or unknown token).
+            if tok_kind and tok_kind != "codex":
+                return "", bus
+            if tok and (bus is not None or (bus_dir() / "bus.db").exists()):
+                bus = bus or Bus()
+                if bus.meta_get(f"auto_join_token:{tok}") is not None:
+                    return "", bus
+            parsed = _ops.parse_auto_join_spec(spec)
+            if parsed["role"] == "orchestrator":
+                cmd = f"bus lead {parsed['name']}" if parsed["name"] else "bus lead"
+            else:
+                parts = ["bus join"]
+                if parsed["name"]:
+                    parts.append(parsed["name"])
+                if parsed["lead"]:
+                    parts.extend(["--lead", parsed["lead"]])
+                cmd = " ".join(parts)
+            return (f"[agent-bus] This session was launched with --bus {spec!r}. "
+                    f"Run `{cmd}` in your shell tool (or call `bus_join`) if not joined yet."), bus
+        return "", bus
+    except BusError as e:
+        _safe_log(kind=kind, spec=spec[:80], error=str(e)[:200])
+        return f"[agent-bus] Auto-join (--bus {spec!r}) skipped: {e}", bus
+    except Exception as e:
+        _safe_log(kind=kind, spec=spec[:80], error=str(e)[:200])
+        return "", bus
+
+
 def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
     """Entry for `bus hook <kind>`. Always exit 0: a hook error must never stop the session.
     A Bus that this function opens, it closes (also after an error); the caller closes its own."""
@@ -452,14 +575,28 @@ def run(kind: str, stdin, stdout, bus: Bus | None = None, deliver=None) -> int:
                 b = b or Bus()
                 stop(b, data, deliver=deliver, plan=plan)
         elif kind == "prompt":
+            parts: list[str] = []
+            aj_text, b = _hook_auto_join(b, kind, data, deliver=deliver)
+            if aj_text:
+                parts.append(aj_text)
             text, b = mention_text(b, data.get("prompt"))
             if text:
+                parts.append(text)
+            if parts:
                 stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
-                                                                "additionalContext": text}}, ensure_ascii=False) + "\n")
+                                                                "additionalContext": " ".join(parts)}},
+                                        ensure_ascii=False) + "\n")
         elif kind == "agy-pre":
             plan = agy_pre_plan(data, b)
             out, b = agy_pre(b, data, plan=plan) if plan else ({}, b)
             if data.get("invocationNum", 0) == 0:  # the first model call of a turn
+                try:
+                    aj_text, b = _hook_auto_join(b, kind, data, deliver=deliver)
+                except Exception as e:
+                    aj_text = ""
+                    b.log("hook_error", kind=kind, error=str(e)[:300]) if b else None
+                if aj_text:
+                    out = {"injectSteps": [*out.get("injectSteps", ()), {"systemMessage": {"systemMessage": aj_text}}]}
                 try:
                     text, b = mention_text(b, data.get("lastUserInput"))
                 except Exception as e:  # `out` can hold messages that are marked as delivered: always write it

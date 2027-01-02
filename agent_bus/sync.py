@@ -1475,12 +1475,197 @@ def _cached_relay_file_limit(bus: Bus, relay: Relay) -> int | None:
     return limit
 
 
-def publish_local_presence(bus: Bus, relay: Relay, state_fn=None) -> dict:
+MAX_TITLE_CHARS = 120
+
+
+def _presence_exclude_dirs(bus: Bus) -> tuple[list[Path], bool]:
+    """Return `(exclude_dirs, ok)` from `<bus_dir>/config.json`. Fails closed (`ok=False`) on missing/invalid config."""
+    cfg_file = Path(bus.root) / "config.json"
+    if not cfg_file.is_file():
+        return [], False
+    try:
+        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], False
+    if not isinstance(cfg, dict):
+        return [], False
+    if "presence" not in cfg:
+        return [], True
+    pcfg = cfg.get("presence")
+    if not isinstance(pcfg, dict) or set(pcfg) - {"exclude_dirs"}:
+        return [], False
+    raw = pcfg.get("exclude_dirs", [])
+    if not isinstance(raw, list):
+        return [], False
+    out: list[Path] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            return [], False
+        p = Path(item).expanduser()
+        if not p.is_absolute():
+            return [], False
+        try:
+            out.append(p.resolve())
+        except OSError:
+            out.append(p)
+    return out, True
+
+
+def _cwd_excluded(cwd: str | None, exclude_dirs: list[Path]) -> bool:
+    if not exclude_dirs:
+        return False
+    if not cwd or not isinstance(cwd, str):
+        return True  # fail closed: withhold unknown-cwd sessions when exclusions are configured
+    p = Path(cwd).expanduser()
+    if not p.is_absolute():
+        return True  # fail closed: never resolve relative paths against the daemon's cwd
+    try:
+        cpath = p.resolve()
+    except OSError:
+        return True
+    for ex in exclude_dirs:
+        if cpath == ex or ex in cpath.parents:
+            return True
+    return False
+
+
+def _adapter_title(bus: Bus, kind: str, native_id: str) -> str | None:
+    try:
+        ad = delivery.adapters.get(kind)
+    except BusError:
+        return None
+    fn = getattr(ad, "title_native", None)
+    if callable(fn):
+        try:
+            t = fn(bus, native_id)
+            return t.strip()[:MAX_TITLE_CHARS] if isinstance(t, str) and t.strip() else None
+        except Exception:
+            return None
+    if kind == "codex":
+        try:
+            row = ad.thread_row(native_id) or {}
+            t = row.get("title")
+            return t.strip()[:MAX_TITLE_CHARS] if isinstance(t, str) and t.strip() else None
+        except Exception:
+            return None
+    return None
+
+
+def _unjoined_presence_entries(bus: Bus, bound_keys: set[tuple[str, str]],
+                               live_fn=None, *, include_native_id: bool = False,
+                               exclude_info: tuple[list[Path], bool] | None = None) -> list[dict]:
+    """Collect unjoined live local sessions for owner-visible cross-device search (opt-in)."""
+    from . import ops as _ops_mod
+    from .address import TARGET_RE
+    exclude_dirs, cfg_ok = _presence_exclude_dirs(bus) if exclude_info is None else exclude_info
+    if not cfg_ok:
+        bus.log("presence_config_error", detail="skipping unjoined presence due to unreadable or invalid config")
+        return []
+    live = live_fn() if live_fn is not None else _ops_mod.discover_live_sessions(bus)
+    if not isinstance(live, list):
+        return []
+    # Count live Claude session names so duplicate names fall back to unambiguous sessionId.
+    claude_name_counts: dict[str, int] = {}
+    for s in live:
+        if isinstance(s, dict) and s.get("kind") == "claude":
+            nm = s.get("name")
+            if isinstance(nm, str) and nm:
+                claude_name_counts[nm] = claude_name_counts.get(nm, 0) + 1
+    out: list[dict] = []
+    seen_addr: set[str] = set()
+    for s in live:
+        if not isinstance(s, dict):
+            continue
+        kind = s.get("kind")
+        native_id = s.get("native_id")
+        if not isinstance(kind, str) or not isinstance(native_id, str) or not native_id:
+            continue
+        if (kind, native_id) in bound_keys:
+            continue
+        cwd = s.get("cwd") if isinstance(s.get("cwd"), str) else None
+        if _cwd_excluded(cwd, exclude_dirs):
+            continue
+        wakeable = bool(s.get("has_token", True))
+        title = None
+        state = None
+        model = None
+        if kind == "claude":
+            nm = s.get("name") if isinstance(s.get("name"), str) and s.get("name").strip() else None
+            if nm and claude_name_counts.get(nm, 0) == 1 and TARGET_RE["claude"].fullmatch(nm):
+                target = nm
+            elif TARGET_RE["claude"].fullmatch(native_id):
+                target = native_id
+            else:
+                continue
+            title = nm[:MAX_TITLE_CHARS] if nm else None
+            state = s.get("state") if isinstance(s.get("state"), str) and s.get("state") else "live"
+            try:
+                model = delivery.adapters.claude.model_native(bus, native_id)
+            except Exception:
+                model = None
+        elif kind == "codex":
+            if not TARGET_RE["codex"].fullmatch(native_id):
+                continue
+            target = native_id
+            title = _adapter_title(bus, "codex", native_id)
+            state = "?"
+            try:
+                model = delivery.adapters.codex.model_native(bus, native_id)
+            except Exception:
+                model = None
+        elif kind == "agy":
+            if not TARGET_RE["agy"].fullmatch(native_id):
+                continue
+            target = native_id
+            title = _adapter_title(bus, "agy", native_id)
+            try:
+                state = delivery.adapters.agy.state_native(bus, native_id)
+            except Exception:
+                state = None
+            if not state:
+                state = "live" if wakeable else "no token"
+            try:
+                model = delivery.adapters.agy.model_native(bus, native_id)
+            except Exception:
+                model = None
+        else:
+            continue
+        addr = f"{kind}:{target}"
+        if addr in seen_addr:
+            continue
+        seen_addr.add(addr)
+        entry = {
+            "address": addr,
+            "kind": kind,
+            "role": "",
+            "lead": None,
+            "cwd": cwd,
+            "state": state,
+            "model": model,
+            "team_name": None,
+            "expose": "local",  # defense-in-depth: older hubs also hide expose='local' from non-owner viewers
+            "joined": False,
+            "wakeable": wakeable,
+            "title": title,
+        }
+        if include_native_id:
+            entry["_native_id"] = native_id
+        out.append(entry)
+    return out
+
+
+def publish_local_presence(bus: Bus, relay: Relay, state_fn=None, live_fn=None) -> dict:
     """Publish live local nodes to `relay` with a fresh `pub_id` so unchanged records do not renew TTL."""
     my_dev = _require_enabled(bus)
+    tier_filtered_relay = bool(getattr(relay, "filters_presence_by_tier", False))
+    allow_owner_metadata = bool(bus.settings.publish_unjoined and tier_filtered_relay)
+    exclude_info = _presence_exclude_dirs(bus) if allow_owner_metadata else ([], False)
+    exclude_dirs, cfg_ok = exclude_info
     sessions = []
     node_exposures: dict[str, dict] = {}
+    bound_keys: set[tuple[str, str]] = set()
     for n in bus.nodes():
+        bound_keys.add((n["kind"], n["native_id"]))
         raw_lead = n.get("lead")
         lead_val = (raw_lead if "/" in raw_lead else f"{my_dev}/@{raw_lead}") if raw_lead else None
         exp_val = n.get("expose") or "all"
@@ -1493,6 +1678,11 @@ def publish_local_presence(bus: Bus, relay: Relay, state_fn=None) -> dict:
             lnode = bus.node(raw_lead)
             if lnode is not None:
                 team_val = lnode.get("team_name")
+        pub_title = (
+            _adapter_title(bus, n["kind"], n["native_id"])
+            if (allow_owner_metadata and cfg_ok and not _cwd_excluded(n.get("cwd"), exclude_dirs))
+            else None
+        )
         sessions.append({
             "address": f"@{n['name']}",
             "kind": n["kind"],
@@ -1503,7 +1693,12 @@ def publish_local_presence(bus: Bus, relay: Relay, state_fn=None) -> dict:
             "model": delivery.node_model(bus, n),
             "team_name": team_val,
             "expose": exp_val,
+            "joined": True,
+            "wakeable": st != "no token",
+            "title": pub_title,
         })
+    if allow_owner_metadata:
+        sessions.extend(_unjoined_presence_entries(bus, bound_keys, live_fn=live_fn, exclude_info=exclude_info))
     rec = {
         "device": my_dev,
         "pub_id": str(uuid.uuid4()),

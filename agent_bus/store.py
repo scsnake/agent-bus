@@ -77,6 +77,7 @@ class Settings:
     strict_session_binding: bool = True
     file_lock_ttl: float = 3600  # advisory file reservation TTL in seconds
     wake_batch_s: float = 5.0  # quiet window to coalesce non-urgent wakes (0 disables batching)
+    publish_unjoined: bool = False  # opt-in: include unjoined live local sessions in owner-visible presence
 
     @classmethod
     def load(cls, root: Path) -> "Settings":
@@ -96,6 +97,15 @@ class Settings:
             if "alerts" in raw_cfg:
                 from . import alerts
                 alerts.validate_alerts_config(raw_cfg.get("alerts"), str(f))
+            if "presence" in raw_cfg:
+                pcfg = raw_cfg.get("presence")
+                if not isinstance(pcfg, dict) or set(pcfg) - {"exclude_dirs"}:
+                    raise ValueError(f"{f}: 'presence' takes only 'exclude_dirs'")
+                ex = pcfg.get("exclude_dirs", [])
+                if not isinstance(ex, list) or not all(isinstance(x, str) and x.strip() for x in ex):
+                    raise ValueError(f"{f}: presence.exclude_dirs must be a list of folder paths")
+                if not all(Path(x).expanduser().is_absolute() for x in ex):
+                    raise ValueError(f"{f}: presence.exclude_dirs needs full paths")
             data = raw_cfg.get("settings", {})
             if not isinstance(data, dict):
                 raise ValueError(f"{f}: 'settings' must be a JSON object")
@@ -270,6 +280,9 @@ class Bus:
                   ("remote_sessions", "lead", "TEXT"), ("remote_sessions", "model", "TEXT"),
                   ("remote_sessions", "team_name", "TEXT"),
                   ("remote_sessions", "expose", "TEXT NOT NULL DEFAULT 'all'"),
+                  ("remote_sessions", "joined", "INTEGER NOT NULL DEFAULT 1"),
+                  ("remote_sessions", "wakeable", "INTEGER NOT NULL DEFAULT 1"),
+                  ("remote_sessions", "title", "TEXT"),
                   ("messages", "expected_native", "TEXT"), ("messages", "task_ref", "TEXT"),
                   ("messages", "urgent", "INTEGER NOT NULL DEFAULT 1"),
                   ("messages", "wake_after", "REAL"),
@@ -1689,18 +1702,23 @@ class Bus:
                 model = s.get("model") if isinstance(s.get("model"), str) and s.get("model") else None
                 team_name = s.get("team_name") if isinstance(s.get("team_name"), str) and s.get("team_name") else None
                 expose = s.get("expose") if isinstance(s.get("expose"), str) and s.get("expose") in ("all", "team", "local", "bot") else "all"
+                joined = 0 if s.get("joined") is False else 1
+                wakeable = 0 if s.get("wakeable") is False else 1
+                title = s.get("title") if isinstance(s.get("title"), str) and s.get("title").strip() else None
                 self.db.execute(
                     "INSERT OR REPLACE INTO remote_sessions"
-                    " (device, address, kind, role, lead, cwd, state, model, team_name, expose, updated_at, expires_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (device, addr.strip(), kind, role, lead, cwd, state, model, team_name, expose, now, exp),
+                    " (device, address, kind, role, lead, cwd, state, model, team_name, expose, joined, wakeable, title, updated_at, expires_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (device, addr.strip(), kind, role, lead, cwd, state, model, team_name, expose, joined, wakeable, title, now, exp),
                 )
 
-    def remote_sessions_list(self) -> list[dict]:
+    def remote_sessions_list(self, include_unjoined: bool = False) -> list[dict]:
         now = self.now()
-        return [dict(r) for r in self.db.execute(
-            "SELECT * FROM remote_sessions WHERE expires_at >= ? ORDER BY device, address", (now,)
-        ).fetchall()]
+        if include_unjoined:
+            sql = "SELECT * FROM remote_sessions WHERE expires_at >= ? ORDER BY device, address"
+        else:
+            sql = "SELECT * FROM remote_sessions WHERE expires_at >= ? AND joined != 0 ORDER BY device, address"
+        return [dict(r) for r in self.db.execute(sql, (now,)).fetchall()]
 
     def remote_session(self, device: str, address: str) -> dict | None:
         now = self.now()
@@ -2019,6 +2037,9 @@ CREATE TABLE IF NOT EXISTS remote_sessions (
     model TEXT,
     team_name TEXT,
     expose TEXT NOT NULL DEFAULT 'all',
+    joined INTEGER NOT NULL DEFAULT 1,
+    wakeable INTEGER NOT NULL DEFAULT 1,
+    title TEXT,
     updated_at REAL NOT NULL,
     expires_at REAL NOT NULL,
     PRIMARY KEY (device, address)

@@ -55,8 +55,10 @@ _TASK_ID_PROP = {"task_id": {"type": ["integer", "string"], "description": "Task
 _REMOTE_TOOL_SPECS = (
     ("bus_whoami", "Show authenticated device, tier, allow_targets, and active bus address.",
      {**_ME_PROP}, (), True),
-    ("bus_list", "List visible devices and joined agent sessions across the hub.",
-     {**_ME_PROP}, (), True),
+    ("bus_list", "List or search visible devices and sessions across the hub.",
+     {"query": {"type": "string"}, "device": {"type": "string"},
+      "kind": {"type": "string", "enum": ["claude", "codex", "agy"]},
+      "include_unjoined": {"type": "boolean"}, **_ME_PROP}, (), True),
     ("bus_send", "Send message (<=4 KB) to '<device>/@node' (wake=false: passive FYI).",
      {"to": {"type": "string"}, "text": {"type": "string"}, **_TASK_ID_PROP,
       "wake": {"type": "boolean"}, "urgent": {"type": "boolean"}, **_ME_PROP},
@@ -810,6 +812,13 @@ class HubRemoteMcp:
                     raw_pres, auth_device, tier, ctx["allow_targets"],
                     viewer_leads=ctx["viewer_leads"], allowed_creators=ctx["allowed_creators"],
                 )
+            q = (args.get("query") or "").strip().lower() if isinstance(args.get("query"), str) else ""
+            dev_f = (args.get("device") or "").strip() if isinstance(args.get("device"), str) else ""
+            kind_f = (args.get("kind") or "").strip().lower() if isinstance(args.get("kind"), str) else ""
+            inc_raw = args.get("include_unjoined")
+            inc_unjoined = bool(inc_raw) if inc_raw is not None else bool(q)
+            if tier != "owner":
+                inc_unjoined = False
             open_by_addr: dict[str, int] = {}
             with self.store._board_lock:
                 board = self.store._get_board_locked(create=False)
@@ -829,26 +838,45 @@ class HubRemoteMcp:
             remote_sessions: list[dict] = []
             devices: list[dict] = []
             for dev in sorted(pres):
+                if dev_f and dev != dev_f:
+                    continue
                 rec = pres.get(dev) or {}
                 sess_list = rec.get("sessions") if isinstance(rec, dict) else ()
                 dev_sessions = 0
                 for s in (sess_list or ()):
                     if not isinstance(s, dict) or not isinstance(s.get("address"), str):
                         continue
+                    is_joined = s.get("joined") is not False
+                    if not is_joined and not inc_unjoined:
+                        continue
+                    skind = s.get("kind") or ""
+                    if kind_f and skind != kind_f:
+                        continue
                     addr = s["address"].strip()
                     full = f"{dev}/{addr}"
+                    title = s.get("title") if isinstance(s.get("title"), str) else None
+                    team_str = s.get("team_name") if isinstance(s.get("team_name"), str) else ""
+                    cwd_str = s.get("cwd") if isinstance(s.get("cwd"), str) else ""
+                    if q:
+                        hay = (addr.lower(), full.lower(), (title or "").lower(),
+                               team_str.lower(), cwd_str.lower(), dev.lower())
+                        if not any(q in h for h in hay if h):
+                            continue
                     dev_sessions += 1
                     remote_sessions.append({
                         "device": dev,
                         "address": addr,
                         "full_address": full,
-                        "kind": s.get("kind") or "",
+                        "kind": skind,
                         "role": s.get("role") or "",
                         "lead": s.get("lead"),
                         "team_name": s.get("team_name"),
                         "state": s.get("state") or "",
                         "model": s.get("model"),
                         "cwd": s.get("cwd"),
+                        "title": title,
+                        "joined": is_joined,
+                        "wakeable": s.get("wakeable") is not False,
                         "expose": s.get("expose") or "all",
                         "open_tasks": max(_safe_nonneg_int(s.get("open_tasks")), open_by_addr.get(full, 0)),
                     })

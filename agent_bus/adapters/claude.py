@@ -51,7 +51,9 @@ def claude_entry(name: str) -> dict | None:
     hits = find_entries(lambda e: e.get("name") == name and e.get("messagingSocketPath"))
     if len(hits) > 1:
         raise BusError(f"{len(hits)} live Claude sessions are named {name!r}: rename one")
-    return hits[0] if hits else None
+    if hits:
+        return hits[0]
+    return entry_by_session(name)
 
 
 def claude_key_file(pid, sock: str) -> Path:

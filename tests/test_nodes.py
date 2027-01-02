@@ -216,6 +216,8 @@ def test_n_claude_node_is_sent_by_session_id_after_rename(bus, registry, monkeyp
     registry("first-name", "sid-lead")
     ops.lead(bus, ad_claude.shell_identity(bus, os.getpid()), "boss")
     registry("renamed", "sid-lead")  # /rename: same sessionId
+    # Another live session whose /rename name equals sid-lead: send_native must still select by sessionId, not name.
+    registry("sid-lead", "sid-impostor", pid=os.getppid())
     assert ops.send_message(bus, "user:cli", "@boss", "hi")["state"] == "delivered" and posted == ["renamed"]
     assert ops.canonical(bus, "claude:renamed") == "@boss"
     assert delivery.node_state(bus, bus.node("boss")) == "idle"

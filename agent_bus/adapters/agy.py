@@ -27,15 +27,11 @@ RUN_STATE_MAP = {
 }
 
 
-def agy_run_state(vals: dict, conv: str, timeout: float = 0.5) -> str | None:
-    """Query the local agy language server for a conversation's runState (DESIGN.md 12.1).
-
-    Only loopback addresses are accepted and proxies are bypassed, so the CSRF token never leaves the host.
-    Returns RUN_STATE_RUNNING, RUN_STATE_IDLE, RUN_STATE_CANCELLING, or None when unreachable.
-    """
+def _loopback_ls_endpoint(vals: dict) -> tuple[str, str] | None:
+    """Return validated loopback `(addr, token)` from agy connection vals, or None."""
     addr = (vals.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
     token = (vals.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
-    if not addr or not token or not conv:
+    if not addr or not token:
         return None
     try:
         u = urllib.parse.urlsplit(f"http://{addr}")
@@ -45,6 +41,21 @@ def agy_run_state(vals: dict, conv: str, timeout: float = 0.5) -> str | None:
     if u.scheme != "http" or u.hostname not in LOOPBACK_HOSTS or port is None \
             or u.path or u.query or u.fragment or u.username is not None or u.password is not None:
         return None
+    return addr, token
+
+
+def agy_run_state(vals: dict, conv: str, timeout: float = 0.5) -> str | None:
+    """Query the local agy language server for a conversation's runState (DESIGN.md 12.1).
+
+    Only loopback addresses are accepted and proxies are bypassed, so the CSRF token never leaves the host.
+    Returns RUN_STATE_RUNNING, RUN_STATE_IDLE, RUN_STATE_CANCELLING, or None when unreachable.
+    """
+    if not conv:
+        return None
+    ep = _loopback_ls_endpoint(vals)
+    if ep is None:
+        return None
+    addr, token = ep
     req = urllib.request.Request(
         f"http://{addr}/product.v1.ConversationService/GetConversation",
         data=json.dumps({"conversationId": conv}).encode("utf-8"),
@@ -60,6 +71,40 @@ def agy_run_state(vals: dict, conv: str, timeout: float = 0.5) -> str | None:
         return None
     state = (data.get("state") or {}).get("runState") if isinstance(data, dict) else None
     return state if isinstance(state, str) else None
+
+
+def rename_conversation(vals: dict, conv: str, title: str, timeout: float = 1.5) -> bool:
+    """Set a custom title on an agy conversation via local Connect HTTP+JSON UpdateConversation."""
+    t = (title or "").strip()
+    if not conv or not t or not TARGET_RE["agy"].fullmatch(conv):
+        return False
+    ep = _loopback_ls_endpoint(vals)
+    if ep is None:
+        return False
+    addr, token = ep
+    req = urllib.request.Request(
+        f"http://{addr}/product.v1.ConversationService/UpdateConversation",
+        data=json.dumps({"conversationId": conv, "annotations": {"title": t}}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                 "x-antigravity-csrf-token": token},
+        method="POST",
+    )
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+
+
+def rename_native(bus: Bus, native_id: str, title: str, timeout: float = 1.5) -> bool:
+    """Best-effort rename of an agy conversation using its captured or discovered local daemon."""
+    if not TARGET_RE["agy"].fullmatch(native_id or ""):
+        return False
+    vals = resolve_token(bus.root, native_id)
+    if not vals:
+        return False
+    return rename_conversation(vals, native_id, title, timeout=timeout)
 
 
 def agy_token_file(root: Path, conv: str) -> Path:

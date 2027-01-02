@@ -1376,6 +1376,35 @@ def attach_term_slot(ident: dict, env=None, chain=None) -> dict:
     return ident
 
 
+def attach_term_slot_safe(ident: dict, pid: int | None = None, env=None, chain=None) -> dict:
+    """Attach `term_slot` with the same shared-host agy/codex guards as `shell_identity`."""
+    if "term_slot" in ident:
+        return ident
+    kind = ident.get("kind")
+    if pid is None:
+        try:
+            _, pid = adapters.shell_session(chain)
+        except Exception:
+            pid = None
+    if kind == "agy":
+        if not pid:
+            return ident
+        agy_state = _agy_pid_server_state(pid, native_id=ident.get("native_id"))
+        if agy_state == "shared":
+            return {**ident, "clear_term_slot": True}
+        if agy_state != "single":
+            return ident
+    elif kind == "codex":
+        if not pid:
+            return ident
+        codex_state = _codex_pid_server_state(pid, native_id=ident.get("native_id"), env=env)
+        if codex_state == "shared":
+            return {**ident, "clear_term_slot": True}
+        if codex_state != "single":
+            return ident
+    return attach_term_slot(ident, env=env, chain=chain)
+
+
 def shell_identity(bus: Bus, env=None, chain=None, allow_subagent: bool = False,
                    with_slot: bool = True) -> dict:
     """The agent session that runs this shell command (`bus join`, `bus lead`, `bus whoami`)."""

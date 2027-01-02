@@ -1667,6 +1667,43 @@ Not built: Windows. `execv` starts a second process there, and the CLI would los
 
 Tests: `tests/test_refresh.py`; fault rows `r *`.
 
+## 17. Owner session search, `--bus` wrapper auto-join, and future tier notes (2027-01-01)
+
+### 17.1 Implemented (`owner` tier)
+
+1. **Opt-in unjoined presence (`settings.publish_unjoined = false` by default).**
+   When `settings.publish_unjoined` is `true` in `~/.agent-bus/config.json` and the relay enforces per-tier presence filtering (`HubRelay`; never folder/Git relays), `publish_local_presence` appends unjoined live local sessions discovered by `ops.discover_live_sessions()` to the device presence snapshot (`joined: false`, `wakeable: bool`, `title: str | null` capped at 120 chars, `expose: "local"`). Optional `{"presence": {"exclude_dirs": ["/abs/path", ...]}}` omits sessions whose `cwd` is under a listed folder and fails closed on config errors or unknown `cwd`.
+2. **Strict `owner`-only visibility.**
+   `policy.filter_presence_for_viewer()` drops every `joined: false` entry and blanks `title` for all non-owner tiers (`peer`, `segmented`, `bot`, `readonly`), including own-device snapshots. Setting `expose: "local"` on unjoined entries gives defense-in-depth against older hub builds.
+3. **Filtered `bus_list` and CLI search (`bus find`, `bus ls --all`).**
+   - `bus_list()` with no filters keeps its compact joined-only output.
+   - `bus_list(query?, device?, kind?, include_unjoined?)` (both local MCP and Remote MCP) searches local and remote sessions by address, title, team name, folder, device, and (locally) native ID and label, returning full qualified `<device>/<address>` strings and `wakeable` flags.
+   - Unnamed unjoined Claude sessions (`claude:<sessionId>`) are addressable via `claude_entry()` falling back to `entry_by_session()`.
+4. **Wrapper `--bus <spec>` auto-join and auto-rename (`AGENT_BUS_AUTO_JOIN` + `AGENT_BUS_AUTO_JOIN_TOKEN`).**
+   - Value format: `lead`, `lead:<name>`, `<name>`, `<name>:<lead>`, `:<lead>`, or `:` (`<lead>` accepts `boss`, `@boss`, `<device>/@boss`, `<device>/boss`, or `none`). Colon (`:`) separates name and lead so `/` stays unambiguous for cross-device leads.
+   - `ops.auto_join_from_env()` joins idempotently once per `(kind, native_id)` (`bus.meta` key `auto_joined:<kind>:<native_id>`) and scopes each launch via `AGENT_BUS_AUTO_JOIN_TOKEN=<kind>:<id>` so nested child agents never inherit the parent's join. It only takes over a confirmed dead node (`_alive is False`), never a live or unknown-liveness session (such as Codex). Ambiguous (`NeedLead`) or unavailable leads fall back to unassigned (`none`) with a warning instead of failing startup.
+   - Auto-rename:
+     - Claude (`cld` / `cld.ps1`): passes `-n <name>` (unless caller supplied `-n`/`--name`), sets terminal title, and renames Herdr pane if `HERDR_PANE_ID` is set.
+     - Antigravity (`agi` / `agi.ps1`): `adapters.agy.rename_native()` calls local loopback `ConversationService/UpdateConversation` (`annotations.title`) on auto-join; wrapper also renames Herdr pane.
+     - Codex (`cdx` / `cdx.ps1`): renames Herdr pane; Codex CLI has no startup name flag or documented rename RPC (Rule 8 forbids writing Codex's SQLite directly).
+
+### 17.2 Future Notes: Non-`owner` Tiers and Finer Session Controls (Not Implemented Yet)
+
+Do not implement these until thoroughly planned and threat-modeled:
+
+- **Device tiers already cover coarse trust (`policy.py`):**
+  - `readonly`: search/list only (joined sessions), zero sends.
+  - `bot`: untrusted push only (`allow_targets`, `[UNTRUSTED bot]` prefix, `wake=false` unless target has `expose="bot"`).
+  - `segmented`: task/lead-scoped talk only (cannot browse unrelated sessions or create tasks).
+  - `peer`: scoped two-way talk (`allow_targets`).
+- **Open design questions before extending search or directionality to non-`owner` tiers:**
+  1. **Discovery on `peer` / `readonly` devices:** Should `peer` or `readonly` devices ever see unjoined sessions (even redacted without `cwd`/`title`), or stay joined-only permanently? Default recommendation: keep unjoined sessions `owner`-only.
+  2. **Interruption control (`expose="passive"` / "do not wake"):** Instead of one-way vs two-way device ACLs (which break `task_claim`/`task_update`/`bus_ack`), consider a session-level `expose="passive"` option that accepts inbox messages (`wake=false`) while refusing remote wakes into an interactive session.
+  3. **One-way announcement / notification channels:** If a non-`owner` device truly needs one-way send with no reply or listing, model it as a narrow `bot` or webhook-style intake node (`expose="bot"`, `wake=false`) rather than a per-device capability matrix.
+  4. **Audit & HUD toggles:** Consider letting `agent-hover` toggle a session's `expose` mode (`all` / `team` / `passive` / `local`) and show which sessions are currently discoverable across devices.
+
+Tests: `tests/test_owner_search_and_auto_join.py`.
+
 ## 14. Sources
 
 - Claude Code cross-session messaging: https://code.claude.com/docs/en/cross-session-messaging

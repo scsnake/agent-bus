@@ -607,6 +607,8 @@ def _format_device_sessions(device_id: str, raw_sessions, open_counts: dict[str,
     for s in raw_sessions:
         if not isinstance(s, dict) or not isinstance(s.get("address"), str):
             continue
+        if s.get("joined") is False:
+            continue
         addr = s["address"].strip()
         full = f"{device_id}/{addr}"
         lead_raw = s.get("lead") if isinstance(s.get("lead"), str) and s.get("lead") else None

@@ -73,6 +73,8 @@ class FakeHub:
 class FakeRelay(Relay):
     """Per-device client handle onto a `FakeHub`, with offline and dropped-ack toggles."""
 
+    filters_presence_by_tier: bool = True
+
     def __init__(self, hub: FakeHub, device: str):
         self.hub = hub
         self.device = device

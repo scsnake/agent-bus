@@ -374,15 +374,28 @@ def filter_presence_for_viewer(
         if not isinstance(rec, dict):
             continue
         clean_rec = {k: v for k, v in rec.items() if k != "node_exposures"}
-        if dev == viewer_device:
-            out[dev] = copy.deepcopy(clean_rec)
-            continue
         raw_sessions = clean_rec.get("sessions")
         if not isinstance(raw_sessions, list):
+            continue
+        if dev == viewer_device:
+            own_kept = []
+            for s in raw_sessions:
+                if not isinstance(s, dict) or not isinstance(s.get("address"), str):
+                    continue
+                if s.get("joined") is False:
+                    continue
+                s_own = copy.deepcopy(s)
+                if "title" in s_own:
+                    s_own["title"] = None
+                own_kept.append(s_own)
+            out[dev] = {**clean_rec, "sessions": own_kept}
             continue
         kept = []
         for s in raw_sessions:
             if not isinstance(s, dict) or not isinstance(s.get("address"), str):
+                continue
+            # Unjoined live sessions are strictly owner-only (never exposed to peer/segmented/bot/readonly).
+            if s.get("joined") is False:
                 continue
             exp = s.get("expose") or "all"
             if exp == "local":
@@ -391,7 +404,7 @@ def filter_presence_for_viewer(
             if t == "bot":
                 if exp == "team" or not targets or not target_matches(full_addr, targets, my_device=dev):
                     continue
-                s_clean = {**s, "cwd": None}
+                s_clean = {**s, "cwd": None, "title": None}
                 kept.append(s_clean)
             elif t == "segmented":
                 if not (
@@ -401,11 +414,11 @@ def filter_presence_for_viewer(
                     or full_addr in creators
                 ):
                     continue
-                kept.append({**s, "cwd": None})
+                kept.append({**s, "cwd": None, "title": None})
             else:  # peer or readonly
                 if targets and not target_matches(full_addr, targets, my_device=dev):
                     continue
-                s_clean = {**s, "cwd": None} if exp != "all" or t == "readonly" else dict(s)
+                s_clean = {**s, "cwd": None, "title": None} if exp != "all" or t == "readonly" else {**s, "title": None}
                 kept.append(s_clean)
         if kept or t in ("peer", "readonly"):
             out[dev] = {**clean_rec, "sessions": kept}

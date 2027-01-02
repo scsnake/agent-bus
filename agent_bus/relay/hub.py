@@ -25,6 +25,8 @@ FILE_LIMIT_TTL = 300.0
 class HubRelay(Relay):
     """Per-device HTTPS client handle to an agent-bus hub with HTTP/1.1 keep-alive connection pooling."""
 
+    filters_presence_by_tier: bool = True
+
     def __init__(self, url: str, token: str, cafile: str | Path | None = None,
                  timeout: float = 15.0, allow_http: bool = False):
         if not isinstance(url, str) or not url.strip():
