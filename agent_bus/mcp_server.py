@@ -1014,6 +1014,16 @@ class Server:
                 split_address(declared)  # same target rules as any address
             self.bus.log("self_declared", agent=self.agent, me=declared)
             return declared
+        if self.agent == "codex" and self.codex_thread and TARGET_RE["codex"].fullmatch(self.codex_thread):
+            # Codex sends the current thread id in MCP `_meta.threadId`. Honor explicit `me` above first
+            # (so mutating calls with an explicit invalid `me` still fail rather than acting on another node),
+            # then fall back to the thread's joined @node (or native address for a non-shell Codex host).
+            # Bound-record reads still require `verified_native()` (`self.codex_host_verified`).
+            cnode = self.bus.node_by_native("codex", self.codex_thread)
+            if cnode is not None:
+                return NODE_PREFIX + cnode["name"]
+            if self.codex_host_verified or (os.name == "nt" and not os.environ.get("CODEX_THREAD_ID")):
+                return f"codex:{self.codex_thread}"
         return f"{self.agent}:?"
 
     def reader(self, me: str, native: str | None) -> str:
@@ -1247,7 +1257,11 @@ class Server:
                        strict_bind: bool = True) -> object:
         if name == "bus_whoami":
             node = b.node(me[1:]) if is_node(me) else None
-            return {"address": me, "detected": bool(self.detected), "agent": self.agent, "bus_dir": str(b.root),
+            codex_det = bool(
+                self.agent == "codex" and self.codex_thread and not me.endswith(":?")
+                and not (args.get("me") or "").strip()
+            )
+            return {"address": me, "detected": bool(self.detected or codex_det), "agent": self.agent, "bus_dir": str(b.root),
                     "device": b.settings.device_id,
                     "node": {k: node[k] for k in ("name", "role", "lead", "label")} if node else None}
         if name == "bus_send":

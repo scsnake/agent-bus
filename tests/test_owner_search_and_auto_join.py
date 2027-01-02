@@ -414,6 +414,51 @@ def test_agy_identity_uses_nearest_ancestor_only(tmp_path, monkeypatch):
         b.close()
 
 
+def test_codex_mcp_auto_join_and_bus_whoami_from_meta_thread_id(tmp_path, monkeypatch):
+    b = _make_bus(tmp_path, "mac", cross=False)
+    tid = "00000000-0000-4000-8000-000000000042"
+    try:
+        monkeypatch.setenv(ops.AUTO_JOIN_ENV, "smoke-x:none")
+        monkeypatch.setenv(ops.AUTO_JOIN_TOKEN_ENV, "codex:tok-42")
+        srv = mcp_server.Server(bus=b, agent="codex", timer=False)
+        try:
+            # First MCP call carries _meta.threadId: auto-joins AND bus_whoami resolves @smoke-x (not codex:?).
+            resp = srv.handle({
+                "method": "tools/call",
+                "params": {"name": "bus_whoami", "arguments": {}, "_meta": {"threadId": tid}},
+            })
+            assert resp["isError"] is False
+            data = json.loads(resp["content"][0]["text"])
+            assert data["address"] == "@smoke-x"
+            assert data["detected"] is True
+            assert data["node"]["name"] == "smoke-x"
+
+            # Explicit invalid `me` still raises rather than silently acting on @smoke-x.
+            resp_bad = srv.handle({
+                "method": "tools/call",
+                "params": {"name": "bus_leave", "arguments": {"me": "@other"}, "_meta": {"threadId": tid}},
+            })
+            assert resp_bad["isError"] is True
+            assert b.node("smoke-x") is not None
+
+            # Unjoined verified Codex session resolves codex:<tid> instead of codex:?.
+            tid2 = "00000000-0000-4000-8000-000000000099"
+            srv.codex_host_verified = True
+            resp2 = srv.handle({
+                "method": "tools/call",
+                "params": {"name": "bus_whoami", "arguments": {}, "_meta": {"threadId": tid2}},
+            })
+            assert resp2["isError"] is False
+            data2 = json.loads(resp2["content"][0]["text"])
+            assert data2["address"] == f"codex:{tid2}"
+            assert data2["detected"] is True
+            assert data2["node"] is None
+        finally:
+            srv.close()
+    finally:
+        b.close()
+
+
 @pytest.mark.parametrize("spec,expected", [
     ("lead", {"role": "orchestrator", "name": None, "lead": None}),
     ("lead:", {"role": "orchestrator", "name": None, "lead": None}),
