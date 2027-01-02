@@ -305,11 +305,17 @@ In `~/.gemini/config/hooks.json`, add a `PreInvocation` hook that runs `bus hook
 
 On non-bus conversations, it writes `{}` without opening the bus for writing. On a bus conversation, it reminds the agent once per turn when the bus has no way to wake it while idle (`bus agy-capture`; mostly on Windows), and atomically injects queued messages over stdout with no process-argument exposure. `bus doctor` checks whether this hook is configured.
 
-#### Codex `UserPromptSubmit` hook
+#### Codex `SessionStart` and `UserPromptSubmit` hooks
 
-This hook explains `$device/name` in your prompt to the agent. Add it to `~/.codex/config.toml`, start Codex, and trust the hook when Codex asks:
+These hooks explain `$device/name` in your prompt to the agent and run `--bus` auto-join (`AGENT_BUS_AUTO_JOIN`) at the first prompt (even without a bus tool call). Add them to `~/.codex/config.toml`:
 
 ```toml
+[[hooks.SessionStart]]
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "/home/you/.local/bin/bus hook session-start"
+timeout = 5
+
 [[hooks.UserPromptSubmit]]
 [[hooks.UserPromptSubmit.hooks]]
 type = "command"
@@ -317,7 +323,9 @@ command = "/home/you/.local/bin/bus hook prompt"
 timeout = 5
 ```
 
-It writes nothing when the prompt has no such name. The same command works as a `UserPromptSubmit` hook in Claude Code. In agy, `bus hook agy-pre` does this too.
+- **One-time hook trust per host:** Codex stores a `trusted_hash` per hook in `~/.codex/config.toml` (`[hooks.state]`). Start interactive Codex once on each host after adding or changing these hooks and approve the review dialog before running unattended workers.
+- **Idle sessions:** An interactive Codex TUI with zero prompts does not join until the first prompt is submitted. To make a new worker reachable by `@name` right away, pass an initial prompt (for example `cdx --bus api:boss "Wait for tasks."`).
+- `bus hook prompt` writes nothing when the prompt has no `$device/name` and no auto-join applies. The same command works as a `UserPromptSubmit` hook in Claude Code. In agy, `bus hook agy-pre` does this too.
 
 ## Cleanup
 
